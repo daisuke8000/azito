@@ -3,19 +3,19 @@
 //! The rules follow `likeFunc` and `patternCompare` in `src/func.c` of SQLite, which is in the
 //! public domain. Text ends at its first NUL. Bytes that are not valid UTF-8 are not refused; they
 //! are split into characters the way sqlite3 does it.
+//!
+//! Text and blobs are UTF-8 here. The answers for a UTF-16 database can differ, because sqlite3 reads
+//! a blob as text of the database, so the caller must not pass values from one.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const TextEncoding = @import("header.zig").TextEncoding;
 const Value = @import("record.zig").Value;
 const real_text = @import("real_text.zig");
-const text_encoding = @import("text.zig");
 const testing = std.testing;
 
 /// The length in bytes of the longest pattern that is accepted. This is the default limit of
-/// sqlite3. The length is that of the UTF-8 text, or of the blob if the pattern is one, and bytes
-/// after a NUL count too.
+/// sqlite3. Bytes after a NUL count too.
 pub const max_pattern_len = 50_000;
 
 /// The reasons why sqlite3 refuses to match.
@@ -27,25 +27,22 @@ pub const Error = error{
 };
 
 /// The answer of `value LIKE pattern ESCAPE escape`. null means NULL, and NaN counts as NULL. ASCII
-/// letters match in either case. Without an `ESCAPE`, `escape` is null, which is not the same as the value `.null`.
-///
-/// Text and blobs are in `encoding`, the encoding of the database. `gpa` is used only during the
-/// call.
+/// letters match in either case. Without an `ESCAPE`, `escape` is null, which is not the same as the
+/// value `.null`. `gpa` is used only during the call.
 pub fn like(
     gpa: Allocator,
-    encoding: TextEncoding,
     value: Value,
     pattern: Value,
     escape: ?Value,
 ) (Error || Allocator.Error)!?bool {
-    const pattern_text: Text = try .init(gpa, encoding, pattern);
+    const pattern_text: Text = try .init(gpa, pattern);
     defer pattern_text.deinit(gpa);
     // sqlite3 refuses a bad pattern or escape even when the answer would be NULL.
-    try checkLength(pattern, pattern_text);
+    try checkLength(pattern_text);
 
     var syntax: Syntax = .{ .any_run = '%', .any_one = '_', .ignore_case = true };
     if (escape) |given| {
-        const escape_text: Text = try .init(gpa, encoding, given);
+        const escape_text: Text = try .init(gpa, given);
         defer escape_text.deinit(gpa);
         var reader: Reader = .init(escape_text.bytes orelse return null);
         const character = reader.next() orelse return error.InvalidEscape;
@@ -55,51 +52,47 @@ pub fn like(
         if (character == syntax.any_run) syntax.any_run = null;
         if (character == syntax.any_one) syntax.any_one = null;
     }
-    return matchValue(gpa, encoding, syntax, value, pattern_text);
+    return matchValue(gpa, syntax, value, pattern_text);
 }
 
 /// The answer of `value GLOB pattern`. null means NULL, and NaN counts as NULL. Upper and lower case
 /// differ.
 ///
-/// Text and blobs are in `encoding`, the encoding of the database. `gpa` is used only during the
-/// call. There is no escape, because sqlite3 has no `GLOB` that takes an `ESCAPE`.
+/// `gpa` is used only during the call. There is no escape, because sqlite3 has no `GLOB` that takes
+/// an `ESCAPE`.
 pub fn glob(
     gpa: Allocator,
-    encoding: TextEncoding,
     value: Value,
     pattern: Value,
 ) (Error || Allocator.Error)!?bool {
-    const pattern_text: Text = try .init(gpa, encoding, pattern);
+    const pattern_text: Text = try .init(gpa, pattern);
     defer pattern_text.deinit(gpa);
-    try checkLength(pattern, pattern_text);
-    return matchValue(gpa, encoding, .{ .any_run = '*', .any_one = '?', .set = '[' }, value, pattern_text);
+    try checkLength(pattern_text);
+    return matchValue(gpa, .{ .any_run = '*', .any_one = '?', .set = '[' }, value, pattern_text);
 }
 
-fn checkLength(pattern: Value, pattern_text: Text) Error!void {
-    const len = switch (pattern) {
-        .blob => |bytes| bytes.len,
-        else => if (pattern_text.bytes) |bytes| bytes.len else 0,
-    };
-    if (len > max_pattern_len) return error.PatternTooLong;
+fn checkLength(pattern: Text) Error!void {
+    const bytes = pattern.bytes orelse return;
+    if (bytes.len > max_pattern_len) return error.PatternTooLong;
 }
 
-fn matchValue(gpa: Allocator, encoding: TextEncoding, syntax: Syntax, value: Value, pattern: Text) Allocator.Error!?bool {
+fn matchValue(gpa: Allocator, syntax: Syntax, value: Value, pattern: Text) Allocator.Error!?bool {
     const pattern_bytes = pattern.bytes orelse return null;
-    const value_text: Text = try .init(gpa, encoding, value);
+    const value_text: Text = try .init(gpa, value);
     defer value_text.deinit(gpa);
     var pattern_reader: Reader = .init(pattern_bytes);
     var value_reader: Reader = .init(value_text.bytes orelse return null);
     return matches(syntax, &pattern_reader, &value_reader);
 }
 
-/// A value converted to UTF-8 text.
+/// A value converted to text.
 const Text = struct {
     /// null if the value is NULL or NaN.
     bytes: ?[]const u8,
     /// The part to free, if the bytes are not those of the value itself.
     owned: []const u8 = "",
 
-    fn init(gpa: Allocator, encoding: TextEncoding, value: Value) Allocator.Error!Text {
+    fn init(gpa: Allocator, value: Value) Allocator.Error!Text {
         switch (value) {
             .null => return .{ .bytes = null },
             .integer => |integer| return .fromOwned(try std.fmt.allocPrint(gpa, "{d}", .{integer})),
@@ -110,11 +103,8 @@ const Text = struct {
                 defer arena.deinit();
                 return .fromOwned(try gpa.dupe(u8, try real_text.format(arena.allocator(), real)));
             },
-            // sqlite3 reads the bytes of a blob as text of the database.
-            .text, .blob => |bytes| {
-                if (encoding == .utf8) return .{ .bytes = bytes };
-                return .fromOwned(try text_encoding.toUtf8(gpa, bytes, encoding));
-            },
+            // sqlite3 reads the bytes of a blob as text.
+            .text, .blob => |bytes| return .{ .bytes = bytes },
         }
     }
 
@@ -278,12 +268,12 @@ fn text(bytes: []const u8) Value {
 
 fn expectLike(expected: (Error || Allocator.Error)!?bool, value: Value, pattern: Value, escape: ?Value) !void {
     errdefer std.debug.print("{any} LIKE {any} ESCAPE {any}\n", .{ value, pattern, escape });
-    try testing.expectEqual(expected, like(testing.allocator, .utf8, value, pattern, escape));
+    try testing.expectEqual(expected, like(testing.allocator, value, pattern, escape));
 }
 
 fn expectGlob(expected: ?bool, value: []const u8, pattern: []const u8) !void {
     errdefer std.debug.print("'{s}' GLOB '{s}'\n", .{ value, pattern });
-    try testing.expectEqual(expected, try glob(testing.allocator, .utf8, text(value), text(pattern)));
+    try testing.expectEqual(expected, try glob(testing.allocator, text(value), text(pattern)));
 }
 
 test "like: LIKE ignores the case of ASCII letters only" {
@@ -316,8 +306,8 @@ test "like: NaN counts as NULL" {
     try expectLike(null, nan, text("a"), null);
     try expectLike(null, text("a"), nan, null);
     try expectLike(null, text("a"), text("a"), nan);
-    try testing.expectEqual(null, try glob(testing.allocator, .utf8, nan, text("a")));
-    try testing.expectEqual(null, try glob(testing.allocator, .utf8, text("a"), nan));
+    try testing.expectEqual(null, try glob(testing.allocator, nan, text("a")));
+    try testing.expectEqual(null, try glob(testing.allocator, text("a"), nan));
 }
 
 test "like: text ends at a NUL" {
@@ -348,7 +338,7 @@ test "like: a bad escape or a long pattern is refused before NULL is looked at" 
     try expectLike(true, text("a"), text(long[1..]), null);
     try expectLike(error.PatternTooLong, .null, text(&long), .null);
     try expectLike(error.PatternTooLong, text("a"), .{ .blob = &@as([max_pattern_len + 1]u8, @splat(0)) }, text("xx"));
-    try testing.expectError(error.PatternTooLong, glob(testing.allocator, .utf8, .null, text(&long)));
+    try testing.expectError(error.PatternTooLong, glob(testing.allocator, .null, text(&long)));
 }
 
 test "like: GLOB wildcards and sets" {
@@ -367,17 +357,6 @@ test "like: GLOB wildcards and sets" {
     try expectGlob(false, "abc", "*[");
     try expectGlob(false, "a", "[^b");
     try expectGlob(false, "a", "[a-");
-}
-
-test "like: UTF-16 text and blobs are read in the encoding of the database" {
-    const gpa = testing.allocator;
-    try testing.expectEqual(true, try like(gpa, .utf16le, .{ .blob = "a\x00" }, text("A\x00"), null));
-    try testing.expectEqual(true, try glob(gpa, .utf16be, text("\x00a\x00b"), text("\x00*\x00b")));
-    // The limit counts the bytes of a blob as it is, but the bytes of a text in UTF-8.
-    const long = try repeat(gpa, "", "a\x00", max_pattern_len / 2 + 1, "");
-    defer gpa.free(long);
-    try testing.expectEqual(false, try like(gpa, .utf16le, text("a\x00"), text(long), null));
-    try testing.expectError(error.PatternTooLong, like(gpa, .utf16le, text("a\x00"), .{ .blob = long }, null));
 }
 
 /// Matches `pattern` against `value`, and checks that the bytes read stay in proportion to the
@@ -443,8 +422,8 @@ fn repeat(gpa: Allocator, head: []const u8, unit: []const u8, count: usize, tail
 test "like: running out of memory is reported without a leak" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator) !void {
-            _ = try like(gpa, .utf16le, .{ .real = 1.5 }, text("1\x00%\x00"), text("\\\x00"));
-            _ = try glob(gpa, .utf16be, .{ .integer = 15 }, text("\x001\x00*"));
+            _ = try like(gpa, .{ .real = 1.5 }, .{ .integer = 1 }, .{ .integer = 2 });
+            _ = try glob(gpa, .{ .integer = 15 }, .{ .real = 1.5 });
         }
     }.run, .{});
 }

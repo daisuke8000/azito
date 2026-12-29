@@ -10,10 +10,9 @@ const oracle = @import("sqlite3.zig");
 const seeds = @import("seeds.zig");
 const statements = @import("statements.zig");
 const Workspace = @import("workspace.zig").Workspace;
-const TextEncoding = azito.header.TextEncoding;
 const Value = azito.record.Value;
 
-/// One use of `LIKE` or `GLOB`. Text and blobs are in the encoding of the database.
+/// One use of `LIKE` or `GLOB`.
 const Case = struct {
     operator: enum { like, glob } = .like,
     value: Value,
@@ -36,10 +35,10 @@ const Case = struct {
         return out.written();
     }
 
-    fn answer(self: Case, encoding: TextEncoding) !?bool {
+    fn answer(self: Case) !?bool {
         return switch (self.operator) {
-            .like => azito.like.like(testing.allocator, encoding, self.value, self.pattern, self.escape),
-            .glob => azito.like.glob(testing.allocator, encoding, self.value, self.pattern),
+            .like => azito.like.like(testing.allocator, self.value, self.pattern, self.escape),
+            .glob => azito.like.glob(testing.allocator, self.value, self.pattern),
         };
     }
 };
@@ -81,26 +80,19 @@ const Reading = enum {
     }
 };
 
-/// Checks that sqlite3 and azito give the same answer, or refuse for the same reason, in a database with text in `encoding`.
+/// Checks that sqlite3 and azito give the same answer, or refuse for the same reason.
 /// Only a case with `old_answer` has another expected answer, and only if `sqlite3` has the old reading.
-fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, reading: Reading, encoding: TextEncoding, cases: []const Case, seen: *Seen) !void {
+fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, reading: Reading, cases: []const Case, seen: *Seen) !void {
     var log: Io.Writer.Allocating = .init(arena);
     errdefer std.debug.print("{s}", .{log.written()});
 
-    const list = try arena.alloc(statements.Statement, cases.len + 1);
-    list[0] = .{ .columns = 0, .sql = switch (encoding) {
-        .utf8 => "PRAGMA encoding = 'UTF-8'",
-        .utf16le => "PRAGMA encoding = 'UTF-16le'",
-        .utf16be => "PRAGMA encoding = 'UTF-16be'",
-    } };
-    for (list[1..], cases) |*statement, case| statement.* = .{ .sql = try case.sql(arena), .columns = 1 };
+    const list = try arena.alloc(statements.Statement, cases.len);
+    for (list, cases) |*statement, case| statement.* = .{ .sql = try case.sql(arena), .columns = 1 };
     const answers = try statements.run(arena, space, sqlite3, ":memory:", list, &log.writer);
-    try testing.expectEqual(null, answers[0].refusal);
-
-    for (cases, list[1..], answers[1..]) |case, statement, expected| {
-        const actual: anyerror!?bool = if (reading == .old and case.old_answer != null) case.old_answer else case.answer(encoding);
-        errdefer std.debug.print("encoding: {t}\nstatement: {s}\nsqlite3: {any} {?s}\nexpected: {any}\n", .{
-            encoding, statement.sql[0..@min(statement.sql.len, 1000)], expected.rows, expected.refusal, actual,
+    for (cases, list, answers) |case, statement, expected| {
+        const actual: anyerror!?bool = if (reading == .old and case.old_answer != null) case.old_answer else case.answer();
+        errdefer std.debug.print("statement: {s}\nsqlite3: {any} {?s}\nexpected: {any}\n", .{
+            statement.sql[0..@min(statement.sql.len, 1000)], expected.rows, expected.refusal, actual,
         });
         if (actual) |answer| {
             try testing.expectEqual(null, expected.refusal);
@@ -120,16 +112,6 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, reading:
             seen.refused += 1;
         }
     }
-}
-
-/// Changes a text from UTF-8 to `encoding`. Other values stay as they are.
-fn encode(arena: Allocator, encoding: TextEncoding, value: Value) !Value {
-    if (value != .text) return value;
-    return .{ .text = switch (encoding) {
-        .utf8 => value.text,
-        .utf16le => try azito.text.utf8ToUtf16(arena, value.text, .little),
-        .utf16be => try azito.text.utf8ToUtf16(arena, value.text, .big),
-    } };
 }
 
 fn text(bytes: []const u8) Value {
@@ -194,7 +176,7 @@ const known_cases = [_]Case{
     .{ .value = text("\u{fffe}"), .pattern = text("\u{fffe}") },
     .{ .operator = .glob, .value = text("\u{ffff}"), .pattern = text("[^\u{fffd}]"), .old_answer = false },
     .{ .value = text("a"), .pattern = text("a"), .escape = text("\xc3\xa9\xa9") },
-    // Around the length limit. In UTF-16, that of a blob counts its own bytes, and that of a text those in UTF-8.
+    // Around the length limit.
     .{ .value = text("a"), .pattern = text(repeat("%", max_len)) },
     .{ .value = text("a"), .pattern = text(repeat("%", max_len + 1)) },
     .{ .value = text(""), .pattern = .{ .blob = repeat("\x00", max_len) } },
@@ -208,27 +190,17 @@ const known_cases = [_]Case{
     .{ .operator = .glob, .value = text(repeat("a", 5000)), .pattern = text(repeat("*[a]", 50) ++ "*[b]") },
 };
 
-/// Compares all of `known_cases` in a database with text in `encoding`.
-fn compareKnown(space: Workspace, sqlite3: oracle.Sqlite3, encoding: TextEncoding) !void {
+/// Compares all of `known_cases`.
+fn compareKnown(space: Workspace, sqlite3: oracle.Sqlite3) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cases = known_cases;
-    for (&cases) |*case| {
-        case.value = try encode(arena, encoding, case.value);
-        case.pattern = try encode(arena, encoding, case.pattern);
-        if (case.escape) |escape| case.escape = try encode(arena, encoding, escape);
-    }
     var seen: Seen = .{};
-    try compare(arena, space, sqlite3, try .of(arena, space, sqlite3), encoding, &cases, &seen);
+    try compare(arena, space, sqlite3, try .of(arena, space, sqlite3), &known_cases, &seen);
 }
 
 test "like: known statements have the answers of sqlite3" {
-    try oracle.forEach(struct {
-        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            for (std.enums.values(TextEncoding)) |encoding| try compareKnown(space, sqlite3, encoding);
-        }
-    }.run);
+    try oracle.forEach(compareKnown);
 }
 
 test "like: the old and the new reading of U+FFFF are told apart" {
@@ -259,10 +231,10 @@ test "like: known statements have the answers of a sqlite3 with the old reading"
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            // Puts U+FFFD in place of U+FFFE and U+FFFF, as the old reading does. This works on the UTF-8 bytes only.
+            // Puts U+FFFD in place of U+FFFE and U+FFFF, as the old reading does.
             const fake = try fake_sqlite3.create(arena, space, sqlite3, "sed 's/efbfb[ef]/efbfbd/g' | \"$REAL\" \"$@\"; exit");
             try testing.expectEqual(.old, try Reading.of(arena, space, fake));
-            try compareKnown(space, fake, .utf8);
+            try compareKnown(space, fake);
         }
     }.run);
 }
@@ -271,7 +243,6 @@ test "like: known statements have the answers of a sqlite3 with the old reading"
 const Generator = struct {
     arena: Allocator,
     random: std.Random,
-    encoding: TextEncoding,
 
     /// The last three are not valid UTF-8: a character cut short, a continuation byte alone, and a long form of `a`.
     const characters = [_][]const u8{ "a", "b", "c", "A", "B", "-", "]", "^", "é", "É", "列", "\u{1f600}", "\xe5\x88", "\x80", "\xc1\xa1" };
@@ -290,11 +261,11 @@ const Generator = struct {
         const value = if (self.random.boolean()) try self.string(&.{ "a", "b" }, 10) else try self.expand(pattern);
         var case: Case = .{
             .operator = if (is_like) .like else .glob,
-            .value = try self.operand(value),
-            .pattern = try self.operand(pattern),
+            .value = self.operand(value),
+            .pattern = self.operand(pattern),
         };
         if (is_like and self.random.boolean()) {
-            case.escape = try self.operand(switch (self.random.uintLessThan(u8, 8)) {
+            case.escape = self.operand(switch (self.random.uintLessThan(u8, 8)) {
                 0 => try self.string(&like_marks, 2),
                 1 => self.pick(&characters),
                 else => self.pick(&like_marks),
@@ -331,16 +302,14 @@ const Generator = struct {
     }
 
     /// Mostly the text itself, and sometimes a value of another type.
-    fn operand(self: Generator, utf8: []const u8) !Value {
-        const encoded = try encode(self.arena, self.encoding, text(utf8));
+    fn operand(self: Generator, bytes: []const u8) Value {
         return switch (self.random.uintLessThan(u8, 40)) {
             0 => .null,
             1 => .{ .integer = self.random.intRangeAtMost(i64, -20, 20) },
             // Versions of sqlite3 differ in the last digits of the text of a real, so use only short ones.
             2 => .{ .real = @as(f64, @floatFromInt(self.random.intRangeAtMost(i64, -20, 20))) / 4 },
-            3, 4 => .{ .blob = encoded.text },
-            5 => .{ .blob = utf8 },
-            else => encoded,
+            3, 4, 5 => .{ .blob = bytes },
+            else => text(bytes),
         };
     }
 };
@@ -357,15 +326,13 @@ test "like: random patterns and values have the answers of sqlite3" {
                 var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer arena_state.deinit();
                 var prng: std.Random.DefaultPrng = .init(seed);
-                const encodings = std.enums.values(TextEncoding);
                 const generator: Generator = .{
                     .arena = arena_state.allocator(),
                     .random = prng.random(),
-                    .encoding = encodings[seed % encodings.len],
                 };
                 var cases: [400]Case = undefined;
                 for (&cases) |*case| case.* = try generator.make();
-                try compare(generator.arena, space, sqlite3, reading, generator.encoding, &cases, &seen);
+                try compare(generator.arena, space, sqlite3, reading, &cases, &seen);
             }
             // The comparison means little if one kind of answer is rare.
             errdefer std.debug.print("{any}\n", .{seen});
