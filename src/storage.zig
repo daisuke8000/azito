@@ -13,6 +13,9 @@ pub const Storage = struct {
         /// A read, write, sync, or lock operation failed.
         InputOutput,
         FileNotFound,
+        /// The path given for the main file leads to a directory. A directory in the place of a
+        /// sibling file is `InputOutput`.
+        IsDir,
         AccessDenied,
         NoSpaceLeft,
         /// An offset or size is beyond what the implementation can handle.

@@ -402,6 +402,7 @@ fn explain(err: Error) []const u8 {
     return switch (err) {
         error.WriteFailed => unreachable, // The caller handles this earlier.
         error.FileNotFound => "no such file",
+        error.IsDir => "is a directory",
         error.AccessDenied => "permission denied",
         error.InputOutput => "input/output error",
         error.OutOfMemory => "out of memory",
