@@ -12,6 +12,7 @@ const blobValue = @import("create_table.zig").blobValue;
 const dequote = @import("create_table.zig").dequote;
 const keywords = @import("create_table.zig").keywords;
 const readNumber = @import("sql_token.zig").readNumber;
+const Span = @import("sql_token.zig").Span;
 const Tag = @import("sql_token.zig").Tag;
 const Token = @import("sql_token.zig").Token;
 const Tokenizer = @import("sql_token.zig").Tokenizer;
@@ -358,7 +359,8 @@ fn writeIdentifier(out: *Io.Writer, identifier: Identifier) Io.Writer.Error!void
     }
 }
 
-fn writeQuoted(out: *Io.Writer, quote: u8, text: []const u8) Io.Writer.Error!void {
+/// Writes `text` between two `quote`, so that it reads back as the same text.
+pub fn writeQuoted(out: *Io.Writer, quote: u8, text: []const u8) Io.Writer.Error!void {
     try out.writeByte(quote);
     for (text) |byte| {
         if (byte == quote) try out.writeByte(quote);
@@ -372,7 +374,10 @@ fn writeQuoted(out: *Io.Writer, quote: u8, text: []const u8) Io.Writer.Error!voi
 pub fn parse(arena: Allocator, source: []const u8) Error!Expression {
     const end = std.mem.findScalar(u8, source, 0) orelse source.len;
     var parser: Parser = .{ .arena = arena, .tokenizer = .{ .source = source[0..end] } };
-    return parser.read();
+    parser.advance();
+    const operand = parser.read() catch |err| return parser.refine(err);
+    if (!parser.isAtEnd()) return parser.refine(error.Syntax);
+    return operand.expression;
 }
 
 /// How strongly operators bind, from the weakest. Those of the same strength group from the left.
@@ -437,43 +442,93 @@ const Pending = union(enum) {
     }
 };
 
+/// The words that go on with an expression after a complete operand, wherever the expression is.
+const operator_words = std.static_string_map.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{"AND"},     .{"OR"},     .{"NOT"},  .{"IS"},   .{"ISNULL"}, .{"NOTNULL"}, .{"BETWEEN"},
+    .{"COLLATE"}, .{"ESCAPE"}, .{"LIKE"}, .{"GLOB"}, .{"IN"},     .{"MATCH"},   .{"REGEXP"},
+});
+
+/// Reads the expressions inside a longer text, such as a statement, token by token. Whoever reads the
+/// text around them uses the same tokens.
+///
 /// Keeps what is not complete in lists instead of calling itself, so that no input can use up the
 /// stack, however deep its parentheses are.
-const Parser = struct {
+pub const Parser = struct {
     arena: Allocator,
     tokenizer: Tokenizer,
-    /// The next token to read. null at the end.
+    /// The next token to read. null before the first `advance` and at the end. It is also null where the
+    /// text cannot be split into tokens, and `refine` tells the two apart. So a mistake in the tokens
+    /// before that place is found first, as in sqlite3.
     current: ?Token = null,
+    /// The kind of the token before `current`.
+    previous: ?Tag = null,
+    /// The token that `error.Syntax` or `error.Unreadable` is about, if it is not `current`.
+    refused: ?Token = null,
     /// The operands that are complete, but not yet part of a larger one.
     operands: std.ArrayList(Operand) = .empty,
     pending: std.ArrayList(Pending) = .empty,
 
-    const Operand = struct {
+    /// An expression and the depth of its tree.
+    pub const Operand = struct {
         expression: Expression,
         depth: usize,
     };
 
-    fn read(self: *Parser) Error!Expression {
-        try self.advance();
+    /// Reads one expression that starts at `current`. The first token that cannot be a part of it is
+    /// `current` then. Pass an error on to `refine`.
+    pub fn read(self: *Parser) Error!Operand {
         while (true) {
             while (!try self.startOperand()) {}
-            while (self.current) |token| {
+            while (true) {
+                if (!self.isAtOperator()) {
+                    try self.complete(.weakest);
+                    if (self.pending.items.len == 0) return self.pop();
+                }
+                // At the end, a `(` has no `)`, a `BETWEEN` no `AND`, or a `CASE` no `END`.
+                const token = self.current orelse return error.Syntax;
                 if (try self.continueOperand(token)) break;
-            } else {
-                try self.complete(.weakest);
-                // Something is left only if a `(` has no `)`, a `BETWEEN` no `AND`, or a `CASE` no `END`.
-                if (self.pending.items.len > 0) return error.Syntax;
-                return self.operands.items[0].expression;
             }
         }
+    }
+
+    /// The reason to give for `err`: it is not the grammar if the tokens end at a place that cannot be
+    /// split.
+    pub fn refine(self: *const Parser, err: Error) Error {
+        const is_unreadable = err == error.Syntax and self.refused == null and self.current == null and !self.isAtEnd();
+        return if (is_unreadable) error.Unreadable else err;
+    }
+
+    /// The part of the source that `error.Syntax` or `error.Unreadable` is about. It is empty and at the
+    /// end if something is missing there.
+    pub fn refusedSpan(self: *const Parser) Span {
+        if (self.refused orelse self.current) |token| return .{ .start = token.start, .end = token.end };
+        const end = self.tokenizer.source.len;
+        return self.tokenizer.unreadable orelse .{ .start = end, .end = end };
+    }
+
+    /// Whether every token was read.
+    pub fn isAtEnd(self: *const Parser) bool {
+        return self.current == null and self.tokenizer.unreadable == null;
+    }
+
+    /// Whether the current token goes on with the expression before it, wherever that is.
+    fn isAtOperator(self: *const Parser) bool {
+        const token = self.current orelse return false;
+        return if (token.tag == .word) operator_words.has(self.slice(token)) else BinaryOperator.ofTag(token.tag) != null;
+    }
+
+    fn refuse(self: *Parser, token: Token) error{Syntax} {
+        self.refused = token;
+        return error.Syntax;
     }
 
     /// Reads a constant, a name, or something that comes before an operand. Returns whether an
     /// operand is complete now.
     fn startOperand(self: *Parser) Error!bool {
         const token = self.current orelse return error.Syntax;
+        if (self.isAtWindowClause()) return error.Syntax;
         const text = self.slice(token);
-        try self.advance();
+        self.advance();
         switch (token.tag) {
             .left_paren => {
                 if (self.isSubquery()) return error.Unsupported;
@@ -486,7 +541,11 @@ const Parser = struct {
                 _ = readNumber(self.arena, text, false) catch |err| switch (err) {
                     // Whoever computes the value finds this again.
                     error.HexTooBig => {},
-                    error.Unreadable, error.OutOfMemory => |e| return e,
+                    error.Unreadable => |e| {
+                        self.refused = token;
+                        return e;
+                    },
+                    error.OutOfMemory => |e| return e,
                 };
                 try self.push(.{ .number = text }, 0);
             },
@@ -495,22 +554,23 @@ const Parser = struct {
                 if (text[0] != '\'' or self.isTag(.dot)) return self.nameOrCall(text);
                 try self.push(.{ .text = try dequote(self.arena, text) }, 0);
             },
-            .word => return self.startWord(text),
+            .word => return self.startWord(token),
             .variable => return error.Unsupported,
-            else => return error.Syntax,
+            else => return self.refuse(token),
         }
         return true;
     }
 
-    /// `startOperand` for `text`, an unquoted word that was just read.
-    fn startWord(self: *Parser, text: []const u8) Error!bool {
+    /// `startOperand` for `token`, an unquoted word that was just read.
+    fn startWord(self: *Parser, token: Token) Error!bool {
+        const text = self.slice(token);
         if (std.ascii.eqlIgnoreCase(text, "NOT")) return self.expectOperand(.{ .unary = .not });
         if (std.ascii.eqlIgnoreCase(text, "NULL")) {
             try self.push(.null, 0);
             return true;
         }
         if (std.ascii.eqlIgnoreCase(text, "CASE")) {
-            const has_operand = !try self.takeWord("WHEN");
+            const has_operand = !self.takeWord("WHEN");
             return self.expectOperand(.{ .case = .{
                 .part = if (has_operand) .case else .when,
                 .has_operand = has_operand,
@@ -526,7 +586,7 @@ const Parser = struct {
         for ([_][]const u8{ "EXISTS", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP" }) |word| {
             if (std.ascii.eqlIgnoreCase(text, word)) return error.Unsupported;
         }
-        if (!isName(text)) return error.Syntax;
+        if (!isName(text)) return self.refuse(token);
         return self.nameOrCall(text);
     }
 
@@ -536,13 +596,11 @@ const Parser = struct {
         if (self.isTag(.left_paren)) return self.startCall(last);
         var name: Name = .{ .column = last };
         while (name.schema == null and self.isTag(.dot)) {
-            try self.advance();
-            const token = self.current orelse return error.Syntax;
-            const part = self.slice(token);
-            if (token.tag != .quoted and !(token.tag == .word and isName(part))) return error.Syntax;
-            last = try self.identifier(part);
+            self.advance();
+            if (!self.isAtName()) return error.Syntax;
+            last = try self.identifier(self.slice(self.current.?));
             name = .{ .schema = name.table, .table = name.column, .column = last };
-            try self.advance();
+            self.advance();
         }
         try self.push(.{ .name = name }, 0);
         return true;
@@ -551,19 +609,21 @@ const Parser = struct {
     fn startCall(self: *Parser, name: Identifier) Error!bool {
         try self.expect(.left_paren);
         if (self.isTag(.star)) {
-            try self.advance();
+            self.advance();
             try self.expect(.right_paren);
             try self.pushCall(.{ .name = name, .has_star = true }, 0);
             return true;
         }
-        const is_distinct = try self.takeWord("DISTINCT");
+        const is_distinct = self.takeWord("DISTINCT");
         // `ALL` is what happens without it too.
-        if (!is_distinct) _ = try self.takeWord("ALL");
+        if (!is_distinct) _ = self.takeWord("ALL");
         if (self.isTag(.right_paren)) {
-            try self.advance();
+            self.advance();
             try self.pushCall(.{ .name = name, .is_distinct = is_distinct }, 0);
             return true;
         }
+        // This can be there without any arguments.
+        if (self.isWord("ORDER")) return error.Unsupported;
         return self.expectOperand(.{ .call = .{
             .name = name,
             .is_distinct = is_distinct,
@@ -575,11 +635,11 @@ const Parser = struct {
     /// whether another operand must follow.
     fn continueOperand(self: *Parser, token: Token) Error!bool {
         switch (token.tag) {
-            .word => return self.continueWord(),
+            .word => return self.continueWord(token),
             .right_paren => {
-                try self.advance();
+                self.advance();
                 try self.complete(.weakest);
-                switch (self.pending.pop() orelse return error.Syntax) {
+                switch (self.pending.pop() orelse return self.refuse(token)) {
                     .parenthesis => {},
                     .call => |call| {
                         const depth = self.depthFrom(call.first_argument);
@@ -588,7 +648,7 @@ const Parser = struct {
                     },
                     .in => |in| try self.pushIn(in.first_item, in.is_negated),
                     // There is no `AS`, `AND`, or `END`.
-                    .cast, .between, .case => return error.Syntax,
+                    .cast, .between, .case => return self.refuse(token),
                     .unary, .binary, .match => unreachable, // `complete` removed them.
                 }
                 return false;
@@ -602,55 +662,55 @@ const Parser = struct {
                     .cast, .between, .case => return error.Syntax,
                     .unary, .binary, .match => unreachable, // `complete` removed them.
                 }
-                try self.advance();
+                self.advance();
                 return true;
             },
             else => {
                 const operator = BinaryOperator.ofTag(token.tag) orelse return error.Syntax;
-                try self.advance();
+                self.advance();
                 return self.infix(.{ .binary = operator });
             },
         }
     }
 
-    /// `continueOperand` for an unquoted word.
-    fn continueWord(self: *Parser) Error!bool {
-        if (try self.takeWord("AND")) return self.andOperand();
-        if (try self.takeWord("OR")) return self.infix(.{ .binary = .@"or" });
-        if (try self.takeWord("IS")) {
-            var is_negated = try self.takeWord("NOT");
-            if (try self.takeWord("DISTINCT")) {
+    /// `continueOperand` for `token`, an unquoted word.
+    fn continueWord(self: *Parser, token: Token) Error!bool {
+        if (self.takeWord("AND")) return self.andOperand();
+        if (self.takeWord("OR")) return self.infix(.{ .binary = .@"or" });
+        if (self.takeWord("IS")) {
+            var is_negated = self.takeWord("NOT");
+            if (self.takeWord("DISTINCT")) {
                 try self.expectWord("FROM");
                 is_negated = !is_negated;
             }
             return self.infix(.{ .binary = if (is_negated) .is_not else .is });
         }
-        if (try self.takeWord("ISNULL")) return self.postfix(.is_null);
-        if (try self.takeWord("NOTNULL")) return self.postfix(.not_null);
-        if (try self.takeWord("COLLATE")) return self.collation();
-        if (try self.takeWord("ESCAPE")) return self.escape();
-        if (try self.takeWord("AS")) return self.castType();
-        if (try self.takeWord("WHEN")) return self.casePart(.when);
-        if (try self.takeWord("THEN")) return self.casePart(.then);
-        if (try self.takeWord("ELSE")) return self.casePart(.@"else");
-        if (try self.takeWord("END")) return self.endCase();
+        if (self.takeWord("ISNULL")) return self.postfix(.is_null);
+        if (self.takeWord("NOTNULL")) return self.postfix(.not_null);
+        if (self.takeWord("COLLATE")) return self.collation();
+        if (self.takeWord("ESCAPE")) return self.escape(token);
+        if (self.takeWord("AS")) return self.castType(token);
+        if (self.takeWord("WHEN")) return self.casePart(token, .when);
+        if (self.takeWord("THEN")) return self.casePart(token, .then);
+        if (self.takeWord("ELSE")) return self.casePart(token, .@"else");
+        if (self.takeWord("END")) return self.endCase(token);
         if (self.isWord("ORDER")) {
             try self.complete(.weakest);
             const outer = self.pending.getLastOrNull() orelse return error.Syntax;
             return if (outer == .call) error.Unsupported else error.Syntax;
         }
 
-        const is_negated = try self.takeWord("NOT");
-        if (is_negated and try self.takeWord("NULL")) return self.postfix(.not_null);
+        const is_negated = self.takeWord("NOT");
+        if (is_negated and self.takeWord("NULL")) return self.postfix(.not_null);
         for (std.enums.values(MatchOperator)) |operator| {
-            if (try self.takeWord(operator.symbol())) return self.infix(.{ .match = .{ .operator = operator, .is_negated = is_negated } });
+            if (self.takeWord(operator.symbol())) return self.infix(.{ .match = .{ .operator = operator, .is_negated = is_negated } });
         }
-        if (try self.takeWord("BETWEEN")) {
+        if (self.takeWord("BETWEEN")) {
             try self.complete(.equality);
             try self.pending.append(self.arena, .{ .between = .{ .is_negated = is_negated } });
             return true;
         }
-        if (try self.takeWord("IN")) return self.startIn(is_negated);
+        if (self.takeWord("IN")) return self.startIn(is_negated);
         return if (self.isWord("MATCH") or self.isWord("REGEXP")) error.Unsupported else error.Syntax;
     }
 
@@ -672,14 +732,13 @@ const Parser = struct {
         const token = self.current orelse return error.Syntax;
         if (token.tag != .left_paren) {
             // The name of a table.
-            const is_table = token.tag == .quoted or (token.tag == .word and isName(self.slice(token)));
-            return if (is_table) error.Unsupported else error.Syntax;
+            return if (self.isAtName()) error.Unsupported else error.Syntax;
         }
-        try self.advance();
+        self.advance();
         if (self.isSubquery()) return error.Unsupported;
         const first_item = self.operands.items.len;
         if (self.isTag(.right_paren)) {
-            try self.advance();
+            self.advance();
             try self.pushIn(first_item, is_negated);
             return false;
         }
@@ -687,12 +746,12 @@ const Parser = struct {
         return true;
     }
 
-    /// Reads what follows `WHEN`, `THEN`, or `ELSE`. The first `WHEN` is not read here if it follows the
-    /// `CASE` directly.
-    fn casePart(self: *Parser, part: @FieldType(@FieldType(Pending, "case"), "part")) Error!bool {
+    /// Reads what follows `token`, a `WHEN`, `THEN`, or `ELSE`. The first `WHEN` is not read here if it
+    /// follows the `CASE` directly.
+    fn casePart(self: *Parser, token: Token, part: @FieldType(@FieldType(Pending, "case"), "part")) Error!bool {
         try self.complete(.weakest);
-        const outer = self.lastPending() orelse return error.Syntax;
-        if (outer.* != .case) return error.Syntax;
+        const outer = self.lastPending() orelse return self.refuse(token);
+        if (outer.* != .case) return self.refuse(token);
         const last = outer.case.part;
         const can_follow = switch (part) {
             .case => unreachable, // This starts a new one.
@@ -700,18 +759,18 @@ const Parser = struct {
             .then => last == .when,
             .@"else" => last == .then,
         };
-        if (!can_follow) return error.Syntax;
+        if (!can_follow) return self.refuse(token);
         outer.case.part = part;
         return true;
     }
 
-    /// Completes a `CASE` whose `END` was just read.
-    fn endCase(self: *Parser) Error!bool {
+    /// Completes a `CASE` whose `END` was just read as `token`.
+    fn endCase(self: *Parser, token: Token) Error!bool {
         try self.complete(.weakest);
-        const outer = self.pending.pop() orelse return error.Syntax;
-        if (outer != .case) return error.Syntax;
+        const outer = self.pending.pop() orelse return self.refuse(token);
+        if (outer != .case) return self.refuse(token);
         const case = outer.case;
-        if (case.part != .then and case.part != .@"else") return error.Syntax;
+        if (case.part != .then and case.part != .@"else") return self.refuse(token);
 
         const depth = self.depthFrom(case.first_operand);
         const otherwise = if (case.part == .@"else") try self.node(self.pop()) else null;
@@ -729,19 +788,18 @@ const Parser = struct {
 
     /// Reads what follows `COLLATE`.
     fn collation(self: *Parser) Error!bool {
-        const token = self.current orelse return error.Syntax;
-        if (!self.isPlainName(token)) return error.Syntax;
-        const name = try dequote(self.arena, self.slice(token));
-        try self.advance();
+        if (!self.isAtPlainName()) return error.Syntax;
+        const name = try dequote(self.arena, self.slice(self.current.?));
+        self.advance();
         try self.complete(.collate);
         const operand = self.pop();
         try self.push(.{ .collate = .{ .operand = try self.node(operand), .collation = name } }, operand.depth);
         return false;
     }
 
-    /// Finds the pattern that an `ESCAPE` belongs to. No operator between the two can go on with an
+    /// Finds the pattern that an `ESCAPE`, just read as `token`, belongs to. No operator between the two can go on with an
     /// `ESCAPE`, so all of them are complete, even those that bind weaker.
-    fn escape(self: *Parser) Error!bool {
+    fn escape(self: *Parser, token: Token) Error!bool {
         while (self.lastPending()) |last| {
             if (last.* == .match and !last.match.has_escape) {
                 last.match.has_escape = true;
@@ -750,14 +808,14 @@ const Parser = struct {
             if (last.precedence() == null) break;
             try self.completeLast();
         }
-        return error.Syntax;
+        return self.refuse(token);
     }
 
-    /// Reads what follows the `AS` of a `CAST`, up to the `)`.
-    fn castType(self: *Parser) Error!bool {
+    /// Reads what follows the `AS` of a `CAST`, just read as `token`, up to the `)`.
+    fn castType(self: *Parser, token: Token) Error!bool {
         try self.complete(.weakest);
-        const outer = self.pending.pop() orelse return error.Syntax;
-        if (outer != .cast) return error.Syntax;
+        const outer = self.pending.pop() orelse return self.refuse(token);
+        if (outer != .cast) return self.refuse(token);
         const type_name = try self.typeName();
         try self.expect(.right_paren);
         const operand = self.pop();
@@ -771,16 +829,16 @@ const Parser = struct {
         const start = (self.current orelse return error.Syntax).start;
         var end = start;
         while (self.current) |token| {
-            if (!self.isPlainName(token)) break;
+            if (!self.isAtPlainName()) break;
             end = token.end;
-            try self.advance();
+            self.advance();
         }
         if (end == start) return "";
         if (self.isTag(.left_paren)) {
-            try self.advance();
+            self.advance();
             try self.signedNumber();
             if (self.isTag(.comma)) {
-                try self.advance();
+                self.advance();
                 try self.signedNumber();
             }
             end = (self.current orelse return error.Syntax).end;
@@ -790,7 +848,7 @@ const Parser = struct {
     }
 
     fn signedNumber(self: *Parser) Error!void {
-        if (self.isTag(.plus) or self.isTag(.minus)) try self.advance();
+        if (self.isTag(.plus) or self.isTag(.minus)) self.advance();
         try self.expect(.number);
     }
 
@@ -879,7 +937,7 @@ const Parser = struct {
     }
 
     fn pushCall(self: *Parser, call: Expression.Call, depth_below: usize) Error!void {
-        for ([_][]const u8{ "FILTER", "OVER" }) |word| if (self.isWord(word)) return error.Unsupported;
+        if (self.isAtFilterOrOver()) return error.Unsupported;
         try self.push(.{ .call = call }, depth_below);
     }
 
@@ -932,11 +990,16 @@ const Parser = struct {
     }
 
     fn identifier(self: *Parser, raw: []const u8) Allocator.Error!Identifier {
-        return .{ .text = try dequote(self.arena, raw), .quote = switch (raw[0]) {
-            '"' => .double,
-            '\'', '`', '[' => .other,
-            else => .none,
-        } };
+        return .{
+            .text = try dequote(self.arena, raw),
+            .quote = switch (raw[0]) {
+                '"' => .double,
+                '\'', '`', '[' => .other,
+                // After a `(`, an unquoted `WITH` starts a subquery, so `Expression.format` has to write this
+                // name in quotes. They do not change what it means.
+                else => if (std.ascii.eqlIgnoreCase(raw, "WITH")) .other else .none,
+            },
+        };
     }
 
     /// Whether the unquoted word `text` can be the name of a column, table, or function.
@@ -944,36 +1007,88 @@ const Parser = struct {
         return (keywords.get(text) orelse return true) == .name_only;
     }
 
-    /// Whether `token` can be the name of a collation or a part of a type.
-    fn isPlainName(self: *const Parser, token: Token) bool {
-        return token.tag == .quoted or (token.tag == .word and keywords.get(self.slice(token)) == null);
+    /// Whether the current token can be a name in a place where only a name can be.
+    pub fn isAtName(self: *const Parser) bool {
+        const token = self.current orelse return false;
+        return token.tag == .quoted or (token.tag == .word and isName(self.slice(token)) and !self.isAtWindowClause());
     }
 
-    fn advance(self: *Parser) error{Unreadable}!void {
-        self.current = try self.tokenizer.next();
+    /// Whether the current token can be the name of a collation or a part of a type. Only such a name
+    /// can also follow something without an `AS` in between.
+    pub fn isAtPlainName(self: *const Parser) bool {
+        const token = self.current orelse return false;
+        return token.tag == .quoted or (token.tag == .word and keywords.get(self.slice(token)) == null and !self.isAtWindowClause());
     }
 
-    fn expect(self: *Parser, tag: Tag) error{ Unreadable, Syntax }!void {
-        if (!self.isTag(tag)) return error.Syntax;
-        try self.advance();
+    /// Whether the current word is a `FILTER` or `OVER` that goes on with a function call. As in sqlite3,
+    /// the tokens around it decide that, and it is a name anywhere else.
+    pub fn isAtFilterOrOver(self: *const Parser) bool {
+        const is_over = self.isWord("OVER");
+        if (self.previous != .right_paren or !(is_over or self.isWord("FILTER"))) return false;
+        const next = self.peek(1) orelse return false;
+        return next.tag == .left_paren or (is_over and self.isWindowName(next));
     }
 
-    /// If the next token is the word `text`, reads it and returns true.
-    fn takeWord(self: *Parser, text: []const u8) error{Unreadable}!bool {
-        if (!self.isWord(text)) return false;
-        try self.advance();
+    /// Whether the current word is a `WINDOW` that sqlite3 takes as the start of the clause, because the
+    /// name of a window and an `AS` follow it. It is a name anywhere else.
+    pub fn isAtWindowClause(self: *const Parser) bool {
+        if (!self.isWord("WINDOW")) return false;
+        const name = self.peek(1) orelse return false;
+        const after = self.peek(2) orelse return false;
+        return self.isWindowName(name) and after.tag == .word and std.ascii.eqlIgnoreCase(self.slice(after), "AS");
+    }
+
+    /// Whether sqlite3 takes `token` as the name of a window when it looks ahead.
+    fn isWindowName(self: *const Parser, token: Token) bool {
+        if (token.tag == .quoted) return true;
+        return token.tag == .word and isName(self.slice(token)) and !std.ascii.eqlIgnoreCase(self.slice(token), "INDEXED");
+    }
+
+    /// The token `distance` after the current one, or null if the tokens end before it.
+    pub fn peek(self: *const Parser, distance: usize) ?Token {
+        var ahead = self.tokenizer;
+        var token = self.current;
+        for (0..distance) |_| token = ahead.next() catch null;
+        return token;
+    }
+
+    /// Moves on to the next token.
+    pub fn advance(self: *Parser) void {
+        self.previous = if (self.current) |token| token.tag else null;
+        // `Tokenizer.unreadable` remembers the error.
+        self.current = self.tokenizer.next() catch null;
+    }
+
+    /// If the current token is a `tag`, reads it and returns true.
+    pub fn takeTag(self: *Parser, tag: Tag) bool {
+        if (!self.isTag(tag)) return false;
+        self.advance();
         return true;
     }
 
-    fn expectWord(self: *Parser, text: []const u8) error{ Unreadable, Syntax }!void {
-        if (!try self.takeWord(text)) return error.Syntax;
+    fn expect(self: *Parser, tag: Tag) error{Syntax}!void {
+        if (!self.takeTag(tag)) return error.Syntax;
     }
 
-    fn slice(self: *const Parser, token: Token) []const u8 {
+    /// If the current token is the word `text`, reads it and returns true.
+    pub fn takeWord(self: *Parser, text: []const u8) bool {
+        if (!self.isWord(text)) return false;
+        self.advance();
+        return true;
+    }
+
+    /// Reads the word `text`, which must be the current token.
+    pub fn expectWord(self: *Parser, text: []const u8) error{Syntax}!void {
+        if (!self.takeWord(text)) return error.Syntax;
+    }
+
+    /// The text of `token`.
+    pub fn slice(self: *const Parser, token: Token) []const u8 {
         return self.tokenizer.source[token.start..token.end];
     }
 
-    fn isTag(self: *const Parser, tag: Tag) bool {
+    /// Whether the current token is a `tag`.
+    pub fn isTag(self: *const Parser, tag: Tag) bool {
         return if (self.current) |token| token.tag == tag else false;
     }
 
@@ -983,7 +1098,7 @@ const Parser = struct {
     }
 
     /// Whether the current token is the unquoted word `text`, ignoring case.
-    fn isWord(self: *const Parser, text: []const u8) bool {
+    pub fn isWord(self: *const Parser, text: []const u8) bool {
         return self.isTag(.word) and std.ascii.eqlIgnoreCase(self.slice(self.current.?), text);
     }
 };
@@ -1070,6 +1185,14 @@ test "sql_expression: constants and names" {
     }) |case| try expectTree(case[1], case[0]);
 }
 
+test "sql_expression: a name that would start a subquery is written in quotes" {
+    for ([_][2][]const u8{
+        .{ "with + 1", "(`with` + 1)" },
+        .{ "With.a = x.with", "(`With`.a = x.`with`)" },
+        .{ "- with(1)", "(-`with`(1))" },
+    }) |case| try expectTree(case[1], case[0]);
+}
+
 test "sql_expression: function calls and CAST" {
     for ([_][2][]const u8{
         .{ "f()", "f()" },
@@ -1113,9 +1236,10 @@ test "sql_expression: what does not follow the grammar is refused" {
 
 test "sql_expression: what is not read yet is refused as such" {
     for ([_][]const u8{
-        "(SELECT 1)",        "1 + (values (1))",      "(WITH a AS (SELECT 1) SELECT 2)", "(1, 2)",        "((1, 2) = (3, 4))",
-        "EXISTS (SELECT 1)", "NOT EXISTS (SELECT 1)", "RAISE(IGNORE)",                   "current_time",  "?1",
-        ":a",                "f(1 ORDER BY 2)",       "f(1) FILTER (WHERE 1)",           "f(*) over (x)", "f() OVER w",
+        "(SELECT 1)",        "1 + (values (1))",      "(WITH a AS (SELECT 1) SELECT 2)", "(1, 2)",                "((1, 2) = (3, 4))",
+        "EXISTS (SELECT 1)", "NOT EXISTS (SELECT 1)", "RAISE(IGNORE)",                   "current_time",          "?1",
+        ":a",                "f(1 ORDER BY 2)",       "f(ORDER BY 2)",                   "f(1) FILTER (WHERE 1)", "f(*) over (x)",
+        "f() OVER w",
     }) |source| try expectRefusal(error.Unsupported, source);
 }
 
