@@ -26,22 +26,38 @@ const Call = struct {
                 error.UnknownFunction => try std.fmt.allocPrint(arena, "no such function: {s}", .{self.name}),
                 error.WrongArgumentCount => try std.fmt.allocPrint(arena, "wrong number of arguments to function {s}()", .{self.name}),
             };
-            // The first line has the line number before the reason. The lines after it quote the SQL.
-            const message = answer.refusal orelse return error.TestExpectedRefusal;
-            const first_line = message[0 .. std.mem.findScalar(u8, message, '\n') orelse message.len];
-            if (!std.mem.endsWith(u8, first_line, expected)) return error.TestUnexpectedRefusal;
+            try expectRefusal(expected, answer);
             return null;
         };
-        const actual = try function.call(arena, self.arguments);
+        const actual = function.call(arena, self.arguments) catch |err| switch (err) {
+            error.IntegerOverflow => {
+                try testing.expectEqual(0, answer.rows.len);
+                try expectRefusal("integer overflow", answer);
+                return null;
+            },
+            // No call here has a result near the limit on lengths.
+            error.OutOfMemory, error.TooBig => return err,
+        };
         try testing.expectEqual(null, answer.refusal);
-        if (!(is_old and self.dependsOnVersion())) {
+        if (!(is_old and self.dependsOnVersion(actual))) {
             try testing.expectEqualDeep(@as([]const []const statements.Value, &.{&.{answerOf(actual)}}), answer.rows);
         }
         return actual;
     }
 
-    /// Whether versions before 3.55, which azito follows, can give another answer.
-    fn dependsOnVersion(self: Call) bool {
+    /// The first line of the message has the line number before the reason. The lines after it quote the SQL.
+    fn expectRefusal(reason: []const u8, answer: statements.Answer) !void {
+        const message = answer.refusal orelse return error.TestExpectedRefusal;
+        const first_line = message[0 .. std.mem.findScalar(u8, message, '\n') orelse message.len];
+        if (!std.mem.endsWith(u8, first_line, reason)) return error.TestUnexpectedRefusal;
+    }
+
+    /// Whether versions before 3.55, which azito follows, can give another answer than `actual`, the answer of azito.
+    fn dependsOnVersion(self: Call, actual: Value) bool {
+        // Only `abs` and `round` give real numbers. For a result of 0, the old versions can keep the sign.
+        // They do not read the word `inf` as a number.
+        if (actual == .real and (actual.real == 0 or std.math.isInf(actual.real))) return true;
+        const is_round = std.ascii.eqlIgnoreCase(self.name, "round");
         const is_substr = std.ascii.eqlIgnoreCase(self.name, "substr");
         const is_length = std.ascii.eqlIgnoreCase(self.name, "length");
         for (self.arguments, 0..) |argument, i| switch (argument) {
@@ -49,8 +65,11 @@ const Call = struct {
             // They write some real numbers with other digits.
             .real => return true,
             // For `substr`, they round numbers past the limit on lengths in another way.
-            .integer => |integer| if (is_substr and i > 0 and @abs(integer) >= functions.max_length) return true,
+            // For `round`, they use only the low 32 bits of the number of places.
+            .integer => |integer| if ((is_substr or is_round) and i > 0 and @abs(integer) >= functions.max_length) return true,
             .text, .blob => |bytes| {
+                // They read and round many digits in another way.
+                if (actual == .real and bytes.len > 9) return true;
                 if (is_substr and i > 0 and bytes.len > 9) return true;
                 // A part of an empty blob is NULL in them.
                 if (is_substr and i == 0 and argument == .blob and bytes.len == 0) return true;
@@ -127,6 +146,34 @@ const cases = [_]Case{
     case("instr('abc', x'62')", "instr", &.{ .{ .text = "abc" }, .{ .blob = "b" } }, .{ .integer = 2 }),
     case("instr(x'C3A962', x'62')", "instr", &.{ .{ .blob = "éb" }, .{ .blob = "b" } }, .{ .integer = 3 }),
     case("instr(x'C3A962', 'b')", "instr", &.{ .{ .blob = "éb" }, .{ .text = "b" } }, .{ .integer = 2 }),
+    case("hex(255)", "hex", &.{.{ .integer = 255 }}, .{ .text = "323535" }),
+    case("hex(NULL)", "hex", &.{.null}, .{ .text = "" }),
+    case("hex('a'||char(0)||'b')", "hex", &.{.{ .text = "a\x00b" }}, .{ .text = "610062" }),
+    case("quote(NULL)", "quote", &.{.null}, .{ .text = "NULL" }),
+    case("quote(1e999)", "quote", &.{.{ .real = std.math.inf(f64) }}, .{ .text = "9.0e+999" }),
+    case("quote(-1e999)", "quote", &.{.{ .real = -std.math.inf(f64) }}, .{ .text = "-9.0e+999" }),
+    case("quote('a'||char(0)||'b')", "quote", &.{.{ .text = "a\x00b" }}, .{ .text = "'a'" }),
+    case("quote('it''s')", "quote", &.{.{ .text = "it's" }}, .{ .text = "'it''s'" }),
+    case("quote(x'00ff')", "quote", &.{.{ .blob = "\x00\xff" }}, .{ .text = "X'00FF'" }),
+    case("abs('-2')", "abs", &.{.{ .text = "-2" }}, .{ .real = 2 }),
+    case("abs('abc')", "abs", &.{.{ .text = "abc" }}, .{ .real = 0 }),
+    // 0.0 before 3.55.
+    case("abs('-Inf')", "abs", &.{.{ .text = "-Inf" }}, .{ .real = std.math.inf(f64) }),
+    case("abs(-9223372036854775808)", "abs", &.{.{ .integer = std.math.minInt(i64) }}, null),
+    case("abs(-9223372036854775807)", "abs", &.{.{ .integer = -std.math.maxInt(i64) }}, .{ .integer = std.math.maxInt(i64) }),
+    case("round(2.5)", "round", &.{.{ .real = 2.5 }}, .{ .real = 3 }),
+    case("round(-2.5)", "round", &.{.{ .real = -2.5 }}, .{ .real = -3 }),
+    case("round(1.005, 2)", "round", &.{ .{ .real = 1.005 }, .{ .integer = 2 } }, .{ .real = 1 }),
+    case("round(2.675, 2)", "round", &.{ .{ .real = 2.675 }, .{ .integer = 2 } }, .{ .real = 2.67 }),
+    case("round(1.5, -1)", "round", &.{ .{ .real = 1.5 }, .{ .integer = -1 } }, .{ .real = 2 }),
+    case("round(1, NULL)", "round", &.{ .{ .integer = 1 }, .null }, .null),
+    // 1.0 before 3.55.
+    case("round(0.49999999999999994)", "round", &.{.{ .real = 0.49999999999999994 }}, .{ .real = 0 }),
+    case("typeof(round(5))", "typeof", &.{.{ .real = 5 }}, .{ .text = "real" }),
+    case("round(5)", "round", &.{.{ .integer = 5 }}, .{ .real = 5 }),
+    case("typeof(NULL)", "typeof", &.{.null}, .{ .text = "null" }),
+    case("abs()", "abs", &.{}, null),
+    case("round(1, 2, 3)", "round", &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } }, null),
     case("length()", "length", &.{}, null),
     case("length(1, 2)", "length", &.{ .{ .integer = 1 }, .{ .integer = 2 } }, null),
     // The message has the name as it was written.
@@ -269,7 +316,7 @@ const Seen = struct {
     /// By the place in `functions.table`.
     wrong_count: std.StaticBitSet(functions.table.len) = .empty,
     null_result: std.StaticBitSet(functions.table.len) = .empty,
-    /// Results that take some work: a number over 1, or a text or blob that is not empty and differs from the first argument.
+    /// Results that take some work: a number over 1, or a text or blob that is not empty and differs from the text or blob in the first argument.
     worked: std.StaticBitSet(functions.table.len) = .empty,
     instr_none: bool = false,
     substr_blob: bool = false,
@@ -281,13 +328,16 @@ const Seen = struct {
             self.unknown = true;
             return;
         };
-        switch (result orelse return self.wrong_count.set(index)) {
+        switch (result orelse {
+            _ = functions.find(call.name, call.arguments.len) catch self.wrong_count.set(index);
+            return;
+        }) {
             .null => self.null_result.set(index),
             .integer => |integer| {
                 if (integer > 1) self.worked.set(index);
                 if (integer == 0 and std.mem.eql(u8, functions.table[index].name, "instr")) self.instr_none = true;
             },
-            .real => {},
+            .real => |real| if (real > 1) self.worked.set(index),
             .text, .blob => |bytes| {
                 switch (call.arguments[0]) {
                     .null, .integer, .real => return,
@@ -302,8 +352,15 @@ const Seen = struct {
     fn expectAll(self: Seen) !void {
         errdefer std.debug.print("{any}\n", .{self});
         try testing.expect(self.unknown and self.instr_none and self.substr_blob);
-        for ([_]std.StaticBitSet(functions.table.len){ self.wrong_count, self.null_result, self.worked }) |set| {
+        for ([_]std.StaticBitSet(functions.table.len){ self.wrong_count, self.worked }) |set| {
             try testing.expectEqual(functions.table.len, set.count());
+        }
+        for (functions.table, 0..) |function, i| {
+            // These answer NULL with a text.
+            const never_null = for (Described.names) |name| {
+                if (std.mem.eql(u8, function.name, name)) break true;
+            } else false;
+            try testing.expectEqual(!never_null, self.null_result.isSet(i));
         }
     }
 };
@@ -339,14 +396,15 @@ test "functions: seeded calls are answered or refused as by sqlite3" {
             var seen: Seen = .{};
             for (0..seeds.count) |seed| {
                 errdefer std.debug.print("seed {d}\n", .{seed});
-                try checkCalls(space, sqlite3, seed, &seen);
+                try checkCalls(Generator, space, sqlite3, seed, &seen);
             }
             try seen.expectAll();
         }
     }.run);
 }
 
-fn checkCalls(space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, seen: *Seen) !void {
+/// `seen` is a pointer to what collects the calls and their results.
+fn checkCalls(comptime Calls: type, space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, seen: anytype) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -354,7 +412,7 @@ fn checkCalls(space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, seen: *Seen)
     errdefer std.debug.print("{s}", .{log.written()});
 
     var prng: std.Random.DefaultPrng = .init(seed);
-    const generator: Generator = .{ .arena = arena, .random = prng.random() };
+    const generator: Calls = .{ .arena = arena, .random = prng.random() };
     var calls: [call_count]Call = undefined;
     var list: [1 + call_count]statements.Statement = undefined;
     list[0] = version_query;
@@ -372,4 +430,166 @@ fn checkCalls(space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, seen: *Seen)
     const answers = try statements.run(arena, space, sqlite3, ":memory:", &list, &log.writer);
     const is_old = try isOld(answers[0]);
     for (calls, answers[1..]) |call, answer| seen.add(call, try call.check(arena, is_old, answer));
+}
+
+/// Makes calls of the functions of numbers and types, with numbers near the places where the answers change.
+const NumberGenerator = struct {
+    arena: Allocator,
+    random: std.Random,
+
+    fn call(self: NumberGenerator) !Call {
+        const names = [_][]const u8{ "round", "round", "round", "abs", "quote", "hex", "typeof" };
+        const name = names[self.random.uintLessThan(usize, names.len)];
+        if (std.mem.eql(u8, name, "round") and self.random.uintLessThan(u8, 4) > 0) {
+            // Often the last digit is the one to round.
+            const digit_count = self.random.uintAtMost(u8, 20);
+            const near = @as(i64, digit_count) - self.random.intRangeAtMost(i64, -1, 2);
+            return self.callOf(name, &.{ try self.value(digit_count), try self.places(near) });
+        }
+        return self.callOf(name, &.{try self.value(self.random.uintAtMost(u8, 20))});
+    }
+
+    fn callOf(self: NumberGenerator, name: []const u8, arguments: []const Value) !Call {
+        return .{ .name = name, .arguments = try self.arena.dupe(Value, arguments) };
+    }
+
+    /// `digit_count` is how many digits a decimal number has after the point.
+    fn value(self: NumberGenerator, digit_count: u8) !Value {
+        return switch (self.random.uintLessThan(u8, 20)) {
+            0 => .null,
+            1...4 => .{ .integer = self.integer() },
+            5...13 => .{ .real = self.real(digit_count) },
+            14...16 => .{ .text = try self.text(digit_count) },
+            17 => .{ .blob = try self.text(digit_count) },
+            // Quotes, and a NUL that hides some of them.
+            18 => .{ .text = try self.quotes() },
+            else => .{ .blob = try self.quotes() },
+        };
+    }
+
+    fn integer(self: NumberGenerator) i64 {
+        const edges = [_]i64{ 0, 1 << 52, -(1 << 52), std.math.maxInt(i64), std.math.minInt(i64) };
+        if (self.random.uintLessThan(u8, 3) > 0) return self.random.int(i64) >> self.random.int(u6);
+        return edges[self.random.uintLessThan(usize, edges.len)] +| self.random.intRangeAtMost(i64, -1, 1);
+    }
+
+    /// Never NaN, because sqlite3 has no such value.
+    fn real(self: NumberGenerator, digit_count: u8) f64 {
+        const whole: f64 = @floatFromInt(self.random.int(i64) >> self.random.int(u6));
+        const edges = [_]f64{ -0.0, 0.49999999999999994, 0x1p52, -0x1p52, 0x1p52 - 0.5, 5e-324, std.math.floatMax(f64), std.math.inf(f64), -std.math.inf(f64) };
+        return switch (self.random.uintLessThan(u8, 8)) {
+            0 => edges[self.random.uintLessThan(usize, edges.len)],
+            1 => whole + 0.5,
+            2 => std.math.nextAfter(f64, whole + 0.5, if (self.random.boolean()) std.math.inf(f64) else -std.math.inf(f64)),
+            // Any bits, but with digits on both sides of the point.
+            3 => std.math.ldexp(1 + self.random.float(f64), self.random.intRangeAtMost(i32, -100, 55)),
+            // A decimal number that ends in 5.
+            4, 5 => (@as(f64, @floatFromInt(self.random.int(i32) >> self.random.int(u5))) * 10 + 5) / std.math.pow(f64, 10, @floatFromInt(digit_count)),
+            else => whole / std.math.pow(f64, 10, @floatFromInt(digit_count)),
+        };
+    }
+
+    /// A number, sometimes with something around it.
+    fn text(self: NumberGenerator, digit_count: u8) ![]const u8 {
+        const words = [_][]const u8{ "Inf", "inf", "INF", "Infinity", "NaN" };
+        const number: Value = if (self.random.uintLessThan(u8, 8) == 0)
+            .{ .text = words[self.random.uintLessThan(usize, words.len)] }
+        else if (self.random.uintLessThan(u8, 3) == 0) .{ .integer = self.integer() } else .{ .real = self.real(digit_count) };
+        const before = [_][]const u8{ "", "", "", " ", "\n", "+", "-", "x" };
+        const after = [_][]const u8{ "", "", "", " ", "x", "e1", "5", "\x005" };
+        return std.mem.concat(self.arena, u8, &.{
+            before[self.random.uintLessThan(usize, before.len)],
+            if (number == .text) number.text else try azito.convert.numberText(self.arena, number),
+            after[self.random.uintLessThan(usize, after.len)],
+        });
+    }
+
+    fn quotes(self: NumberGenerator) ![]const u8 {
+        const pieces = [_][]const u8{ "'", "'", "\"", "\\", "a", "\n", "é", "\x00", "\x80", "\xff" };
+        var out: std.ArrayList(u8) = .empty;
+        for (0..self.random.uintAtMost(usize, 6)) |_| try out.appendSlice(self.arena, pieces[self.random.uintLessThan(usize, pieces.len)]);
+        return out.items;
+    }
+
+    /// A number of places for `round`.
+    fn places(self: NumberGenerator, near: i64) !Value {
+        const edges = [_]i64{ 0, 30, 1 << 31, 1 << 32, -(1 << 32), std.math.maxInt(i64), std.math.minInt(i64) };
+        return switch (self.random.uintLessThan(u8, 12)) {
+            0 => .null,
+            1 => .{ .integer = edges[self.random.uintLessThan(usize, edges.len)] +| self.random.intRangeAtMost(i64, -1, 1) },
+            2 => .{ .real = @as(f64, @floatFromInt(near)) + 0.75 },
+            3 => .{ .text = try std.fmt.allocPrint(self.arena, " {d}.9x", .{near}) },
+            4 => .{ .blob = try std.fmt.allocPrint(self.arena, "{d}e1", .{near}) },
+            else => .{ .integer = near },
+        };
+    }
+};
+
+/// The functions that answer every value with a text.
+const Described = struct {
+    const names = [_][]const u8{ "hex", "quote", "typeof" };
+    const tag_count = std.enums.values(std.meta.Tag(Value)).len;
+
+    /// By the place in `names`, and the type of the argument.
+    seen: std.StaticBitSet(names.len * tag_count) = .empty,
+
+    fn add(self: *Described, call: Call) void {
+        for (names, 0..) |name, i| {
+            if (std.mem.eql(u8, call.name, name)) self.seen.set(i * tag_count + @backingInt(call.arguments[0]));
+        }
+    }
+};
+
+/// What the seeds of `NumberGenerator` led to, so that the comparison cannot pass without trying the hard calls.
+const SeenNumbers = struct {
+    const Kind = enum { overflow, abs_of_integer, abs_of_real, abs_of_text, no_places, up, down, kept, to_zero, few_places, many_places, null_places };
+
+    kinds: std.EnumSet(Kind) = .empty,
+    described: Described = .{},
+
+    fn add(self: *SeenNumbers, call: Call, result: ?Value) void {
+        self.described.add(call);
+        const argument = call.arguments[0];
+        const answer = result orelse return self.kinds.insert(.overflow);
+        if (std.mem.eql(u8, call.name, "abs")) switch (argument) {
+            .null => {},
+            .integer => |integer| if (integer < 0) self.kinds.insert(.abs_of_integer),
+            .real => |real| if (real < 0) self.kinds.insert(.abs_of_real),
+            .text, .blob => if (answer.real > 0) self.kinds.insert(.abs_of_text),
+        };
+        if (!std.mem.eql(u8, call.name, "round")) return;
+        if (call.arguments.len == 1) {
+            self.kinds.insert(.no_places);
+        } else switch (call.arguments[1]) {
+            .null => self.kinds.insert(.null_places),
+            .integer => |places| {
+                if (places < 0) self.kinds.insert(.few_places);
+                if (places > 30) self.kinds.insert(.many_places);
+            },
+            .real, .text, .blob => {},
+        }
+        if (argument != .real or answer != .real) return;
+        const before = @abs(argument.real);
+        const after = @abs(answer.real);
+        self.kinds.insert(if (after > before) .up else if (after == before) .kept else if (after == 0) .to_zero else .down);
+    }
+
+    fn expectAll(self: SeenNumbers) !void {
+        errdefer std.debug.print("{any}\n", .{self});
+        try testing.expect(self.kinds.eql(.full));
+        try testing.expectEqual(Described.names.len * Described.tag_count, self.described.seen.count());
+    }
+};
+
+test "functions: seeded calls with numbers and quotes are answered or refused as by sqlite3" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var seen: SeenNumbers = .{};
+            for (0..seeds.count) |seed| {
+                errdefer std.debug.print("seed {d}\n", .{seed});
+                try checkCalls(NumberGenerator, space, sqlite3, seed, &seen);
+            }
+            try seen.expectAll();
+        }
+    }.run);
 }
