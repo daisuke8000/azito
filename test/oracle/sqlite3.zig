@@ -33,11 +33,14 @@ pub const Sqlite3 = struct {
         return child.run(workspace.gpa, workspace.io, .{
             .argv = argv.items,
             .cwd = workspace.dir,
+            .stdin = options.stdin,
             .timeout = options.timeout,
         });
     }
 
     pub const RunOptions = struct {
+        /// A file in the temporary folder. If `commands` is empty, sqlite3 runs its contents.
+        stdin: []const u8 = "/dev/null",
         timeout: Io.Duration = .fromSeconds(30),
     };
 };
