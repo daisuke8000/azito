@@ -91,10 +91,10 @@ test "convert: well-known differences have the answers of sqlite3" {
     }.run);
 }
 
-const version_query: statements.Statement = .{ .sql = "SELECT sqlite_version()", .columns = 1 };
+pub const version_query: statements.Statement = .{ .sql = "SELECT sqlite_version()", .columns = 1 };
 
 /// Whether the version is before 3.55, whose conversions azito follows.
-fn isOld(answer: statements.Answer) !bool {
+pub fn isOld(answer: statements.Answer) !bool {
     return !try oracle.atLeastVersion(answer.rows[0][0].text, 3, 55);
 }
 
@@ -125,7 +125,7 @@ fn dependsOnVersion(value: Value, conversion: Conversion, actual: Value) bool {
     }
 }
 
-fn answerOf(value: Value) statements.Value {
+pub fn answerOf(value: Value) statements.Value {
     return switch (value) {
         .null => .null,
         .integer => |integer| .{ .integer = integer },
@@ -143,11 +143,11 @@ const made_type_count = 6;
 const plain_types = [_][]const u8{ "INTEGER", "TEXT", "BLOB", "REAL", "NUMERIC" };
 
 /// Makes numbers near the places where conversions change, and text that is a number or almost one.
-const Generator = struct {
+pub const Generator = struct {
     arena: Allocator,
     random: std.Random,
 
-    fn value(self: Generator) !Value {
+    pub fn value(self: Generator) !Value {
         return switch (self.random.uintLessThan(u8, 20)) {
             0 => .null,
             1...3 => .{ .integer = self.integer() },

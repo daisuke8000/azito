@@ -15,6 +15,7 @@ const Workspace = workspace.Workspace;
 test {
     _ = dump;
     _ = oracle;
+    _ = @import("arithmetic_tests.zig");
     _ = @import("check_tests.zig");
     _ = @import("compare_tests.zig");
     _ = @import("convert_tests.zig");
