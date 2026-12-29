@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 const azito = @import("azito");
+const fake_sqlite3 = @import("fake.zig");
 const oracle = @import("sqlite3.zig");
 const seeds = @import("seeds.zig");
 const statements = @import("statements.zig");
@@ -19,8 +20,8 @@ const Case = struct {
     pattern: Value,
     /// null if there is no `ESCAPE`. Only `LIKE` can have one.
     escape: ?Value = null,
-    /// The answer of sqlite3 before 3.55, if it is another one. Those versions read U+FFFE and U+FFFF as U+FFFD, and azito follows 3.55.
-    before_3_55: ?bool = null,
+    /// The answer of a sqlite3 with the old reading, if it is another one. azito has the new reading.
+    old_answer: ?bool = null,
 
     fn sql(self: Case, arena: Allocator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(arena);
@@ -58,17 +59,31 @@ fn writeValue(out: *Io.Writer, value: Value) !void {
 /// How many times each kind of answer came up.
 const Seen = struct { yes: usize = 0, no: usize = 0, null: usize = 0, refused: usize = 0 };
 
-/// Whether `sqlite3` is a version before 3.55.
-fn isBefore355(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !bool {
-    var log: Io.Writer.Allocating = .init(arena);
-    errdefer std.debug.print("{s}", .{log.written()});
-    const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{.{ .sql = "SELECT sqlite_version()", .columns = 1 }}, &log.writer);
-    return !try oracle.atLeastVersion(answers[0].rows[0][0].text, 3, 55);
-}
+/// How a sqlite3 reads U+FFFE and U+FFFF.
+const Reading = enum {
+    /// As U+FFFD.
+    old,
+    /// As they are.
+    new,
+
+    /// Asks `sqlite3` itself, because its version number does not say this reliably.
+    fn of(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !Reading {
+        var log: Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("{s}", .{log.written()});
+        const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{.{ .sql = "SELECT unicode(CAST(x'efbfbf' AS TEXT))", .columns = 1 }}, &log.writer);
+        const rows = answers[0].rows;
+        if (rows.len != 1 or rows[0][0] != .integer) return error.UnknownReading;
+        return switch (rows[0][0].integer) {
+            0xfffd => .old,
+            0xffff => .new,
+            else => error.UnknownReading,
+        };
+    }
+};
 
 /// Checks that sqlite3 and azito give the same answer, or refuse for the same reason, in a database with text in `encoding`.
-/// Only a case with `before_3_55` has another expected answer, and only if `is_old`.
-fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool, encoding: TextEncoding, cases: []const Case, seen: *Seen) !void {
+/// Only a case with `old_answer` has another expected answer, and only if `sqlite3` has the old reading.
+fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, reading: Reading, encoding: TextEncoding, cases: []const Case, seen: *Seen) !void {
     var log: Io.Writer.Allocating = .init(arena);
     errdefer std.debug.print("{s}", .{log.written()});
 
@@ -83,7 +98,7 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: 
     try testing.expectEqual(null, answers[0].refusal);
 
     for (cases, list[1..], answers[1..]) |case, statement, expected| {
-        const actual: anyerror!?bool = if (is_old and case.before_3_55 != null) case.before_3_55 else case.answer(encoding);
+        const actual: anyerror!?bool = if (reading == .old and case.old_answer != null) case.old_answer else case.answer(encoding);
         errdefer std.debug.print("encoding: {t}\nstatement: {s}\nsqlite3: {any} {?s}\nexpected: {any}\n", .{
             encoding, statement.sql[0..@min(statement.sql.len, 1000)], expected.rows, expected.refusal, actual,
         });
@@ -173,11 +188,11 @@ const known_cases = [_]Case{
     .{ .value = text("\xc1\xa1"), .pattern = text("a") },
     .{ .value = text("\xc1\xa1"), .pattern = text("\u{fffd}") },
     .{ .value = text("\xed\xa0\x80"), .pattern = text("\u{fffd}") },
-    .{ .value = text("\xed\xa0\x80"), .pattern = text("\u{ffff}%"), .before_3_55 = true },
-    .{ .value = text("\u{ffff}"), .pattern = text("\u{fffd}"), .before_3_55 = true },
-    .{ .value = text("\u{fffe}"), .pattern = text("\u{ffff}"), .before_3_55 = true },
+    .{ .value = text("\xed\xa0\x80"), .pattern = text("\u{ffff}%"), .old_answer = true },
+    .{ .value = text("\u{ffff}"), .pattern = text("\u{fffd}"), .old_answer = true },
+    .{ .value = text("\u{fffe}"), .pattern = text("\u{ffff}"), .old_answer = true },
     .{ .value = text("\u{fffe}"), .pattern = text("\u{fffe}") },
-    .{ .operator = .glob, .value = text("\u{ffff}"), .pattern = text("[^\u{fffd}]"), .before_3_55 = false },
+    .{ .operator = .glob, .value = text("\u{ffff}"), .pattern = text("[^\u{fffd}]"), .old_answer = false },
     .{ .value = text("a"), .pattern = text("a"), .escape = text("\xc3\xa9\xa9") },
     // Around the length limit. In UTF-16, that of a blob counts its own bytes, and that of a text those in UTF-8.
     .{ .value = text("a"), .pattern = text(repeat("%", max_len)) },
@@ -193,22 +208,61 @@ const known_cases = [_]Case{
     .{ .operator = .glob, .value = text(repeat("a", 5000)), .pattern = text(repeat("*[a]", 50) ++ "*[b]") },
 };
 
+/// Compares all of `known_cases` in a database with text in `encoding`.
+fn compareKnown(space: Workspace, sqlite3: oracle.Sqlite3, encoding: TextEncoding) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cases = known_cases;
+    for (&cases) |*case| {
+        case.value = try encode(arena, encoding, case.value);
+        case.pattern = try encode(arena, encoding, case.pattern);
+        if (case.escape) |escape| case.escape = try encode(arena, encoding, escape);
+    }
+    var seen: Seen = .{};
+    try compare(arena, space, sqlite3, try .of(arena, space, sqlite3), encoding, &cases, &seen);
+}
+
 test "like: known statements have the answers of sqlite3" {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            for (std.enums.values(TextEncoding)) |encoding| {
-                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                var cases = known_cases;
-                for (&cases) |*case| {
-                    case.value = try encode(arena, encoding, case.value);
-                    case.pattern = try encode(arena, encoding, case.pattern);
-                    if (case.escape) |escape| case.escape = try encode(arena, encoding, escape);
-                }
-                var seen: Seen = .{};
-                try compare(arena, space, sqlite3, try isBefore355(arena, space, sqlite3), encoding, &cases, &seen);
+            for (std.enums.values(TextEncoding)) |encoding| try compareKnown(space, sqlite3, encoding);
+        }
+    }.run);
+}
+
+test "like: the old and the new reading of U+FFFF are told apart" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // Each fake answers the question with its own number, whatever the real sqlite3 would say.
+            for ([_]struct { []const u8, anyerror!Reading }{
+                .{ "65533", .old },
+                .{ "65535", .new },
+                .{ "65534", error.UnknownReading },
+                .{ "NULL", error.UnknownReading },
+            }) |case| {
+                const prologue = try std.fmt.allocPrint(arena, "sed \"s/unicode(CAST(x'efbfbf' AS TEXT))/{s}/\" | \"$REAL\" \"$@\"; exit", .{case[0]});
+                const fake = try fake_sqlite3.create(arena, space, sqlite3, prologue);
+                errdefer std.debug.print("answer: {s}\n", .{case[0]});
+                try testing.expectEqual(case[1], @as(anyerror!Reading, Reading.of(arena, space, fake)));
             }
+        }
+    }.run);
+}
+
+test "like: known statements have the answers of a sqlite3 with the old reading" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // Puts U+FFFD in place of U+FFFE and U+FFFF, as the old reading does. This works on the UTF-8 bytes only.
+            const fake = try fake_sqlite3.create(arena, space, sqlite3, "sed 's/efbfb[ef]/efbfbd/g' | \"$REAL\" \"$@\"; exit");
+            try testing.expectEqual(.old, try Reading.of(arena, space, fake));
+            try compareKnown(space, fake, .utf8);
         }
     }.run);
 }
@@ -222,7 +276,7 @@ const Generator = struct {
     /// The last three are not valid UTF-8: a character cut short, a continuation byte alone, and a long form of `a`.
     const characters = [_][]const u8{ "a", "b", "c", "A", "B", "-", "]", "^", "é", "É", "列", "\u{1f600}", "\xe5\x88", "\x80", "\xc1\xa1" };
     comptime {
-        // U+FFFE and U+FFFF end in one of these bytes. Versions of sqlite3 differ on them, so no operand may contain them.
+        // U+FFFE and U+FFFF end in one of these bytes. The old and the new reading differ on them, so no operand may contain them.
         for (characters) |character| std.debug.assert(std.mem.findAny(u8, character, "\xbe\xbf") == null);
     }
     const like_marks = [_][]const u8{ "%", "%", "_", "\\", "a" };
@@ -294,9 +348,9 @@ const Generator = struct {
 test "like: random patterns and values have the answers of sqlite3" {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            var version_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer version_arena.deinit();
-            const is_old = try isBefore355(version_arena.allocator(), space, sqlite3);
+            var reading_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer reading_arena.deinit();
+            const reading: Reading = try .of(reading_arena.allocator(), space, sqlite3);
             var seen: Seen = .{};
             for (0..seeds.count) |seed| {
                 errdefer std.debug.print("seed: {d}\n", .{seed});
@@ -311,7 +365,7 @@ test "like: random patterns and values have the answers of sqlite3" {
                 };
                 var cases: [400]Case = undefined;
                 for (&cases) |*case| case.* = try generator.make();
-                try compare(generator.arena, space, sqlite3, is_old, generator.encoding, &cases, &seen);
+                try compare(generator.arena, space, sqlite3, reading, generator.encoding, &cases, &seen);
             }
             // The comparison means little if one kind of answer is rare.
             errdefer std.debug.print("{any}\n", .{seen});

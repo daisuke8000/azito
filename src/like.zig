@@ -26,8 +26,8 @@ pub const Error = error{
     InvalidEscape,
 };
 
-/// The answer of `value LIKE pattern ESCAPE escape`. null means NULL. ASCII letters match in either
-/// case. Without an `ESCAPE`, `escape` is null, which is not the same as the value `.null`.
+/// The answer of `value LIKE pattern ESCAPE escape`. null means NULL, and NaN counts as NULL. ASCII
+/// letters match in either case. Without an `ESCAPE`, `escape` is null, which is not the same as the value `.null`.
 ///
 /// Text and blobs are in `encoding`, the encoding of the database. `gpa` is used only during the
 /// call.
@@ -58,7 +58,8 @@ pub fn like(
     return matchValue(gpa, encoding, syntax, value, pattern_text);
 }
 
-/// The answer of `value GLOB pattern`. null means NULL. Upper and lower case differ.
+/// The answer of `value GLOB pattern`. null means NULL, and NaN counts as NULL. Upper and lower case
+/// differ.
 ///
 /// Text and blobs are in `encoding`, the encoding of the database. `gpa` is used only during the
 /// call. There is no escape, because sqlite3 has no `GLOB` that takes an `ESCAPE`.
@@ -93,7 +94,7 @@ fn matchValue(gpa: Allocator, encoding: TextEncoding, syntax: Syntax, value: Val
 
 /// A value converted to UTF-8 text.
 const Text = struct {
-    /// null if the value is NULL.
+    /// null if the value is NULL or NaN.
     bytes: ?[]const u8,
     /// The part to free, if the bytes are not those of the value itself.
     owned: []const u8 = "",
@@ -103,6 +104,8 @@ const Text = struct {
             .null => return .{ .bytes = null },
             .integer => |integer| return .fromOwned(try std.fmt.allocPrint(gpa, "{d}", .{integer})),
             .real => |real| {
+                // sqlite3 has no NaN. It turns one into NULL.
+                if (std.math.isNan(real)) return .{ .bytes = null };
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
                 return .fromOwned(try gpa.dupe(u8, try real_text.format(arena.allocator(), real)));
@@ -156,8 +159,8 @@ const Reader = struct {
 
     /// Returns the next character, or null at the end. The result can be larger than any character
     /// of Unicode, because sqlite3 reads as many continuation bytes as there are. A surrogate, or a
-    /// long form of an ASCII character, becomes U+FFFD. As in sqlite3 3.55, U+FFFE and U+FFFF stay
-    /// as they are.
+    /// long form of an ASCII character, becomes U+FFFD. U+FFFE and U+FFFF stay as they
+    /// are, as in sqlite3 since 3.54.1.
     fn next(self: *Reader) ?u32 {
         const first = self.peek() orelse return null;
         const start = self.index;
@@ -306,6 +309,15 @@ test "like: values that are not text are compared as text" {
     try expectLike(null, .null, text("a"), null);
     try expectLike(null, text("a"), .null, null);
     try expectLike(null, text("a"), text("a"), .null);
+}
+
+test "like: NaN counts as NULL" {
+    const nan: Value = .{ .real = std.math.nan(f64) };
+    try expectLike(null, nan, text("a"), null);
+    try expectLike(null, text("a"), nan, null);
+    try expectLike(null, text("a"), text("a"), nan);
+    try testing.expectEqual(null, try glob(testing.allocator, .utf8, nan, text("a")));
+    try testing.expectEqual(null, try glob(testing.allocator, .utf8, text("a"), nan));
 }
 
 test "like: text ends at a NUL" {
