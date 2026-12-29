@@ -9,19 +9,22 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const posix = std.posix;
 
-/// The sh script that runs the child. Its arguments are the command to run.
+/// The sh script that runs the child. Its arguments are the file that the child reads on stdin, and the command to run.
 /// If the parent dies suddenly, nobody is left to stop the child. So a watcher reads from a pipe that only the parent can write to.
 /// When the parent dies, the pipe ends and the watcher kills the whole group. The script uses `exec`, so the child keeps the process ID of sh.
 /// The watcher closes stdout and stderr. If it kept them open, they would not end when the child closes them.
 const supervise =
+    \\input=$1; shift
     \\exec 3<&0
     \\(read -r _ <&3; kill -s KILL -- -$$) >/dev/null 2>&1 &
-    \\exec "$@" </dev/null 3<&-
+    \\exec "$@" <"$input" 3<&-
 ;
 
 pub const Options = struct {
     argv: []const []const u8,
     cwd: Io.Dir,
+    /// The file that the child reads on stdin. A relative path starts at `cwd`.
+    stdin: []const u8 = "/dev/null",
     /// The limit for the whole time from start to end.
     timeout: Io.Duration = .fromSeconds(30),
     /// The size limit of stdout and of stderr, each on its own.
@@ -46,7 +49,7 @@ pub const Result = struct {
 pub fn run(gpa: Allocator, io: Io, options: Options) !Result {
     const deadline = (Io.Timeout{ .duration = .{ .raw = options.timeout, .clock = .awake } }).toDeadline(io);
 
-    const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "/bin/sh", "-c", supervise, "sh" }, options.argv });
+    const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "/bin/sh", "-c", supervise, "sh", options.stdin }, options.argv });
     defer gpa.free(argv);
     var child = try std.process.spawn(io, .{
         .argv = argv,
