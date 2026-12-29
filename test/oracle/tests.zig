@@ -23,6 +23,7 @@ test {
     _ = @import("data_gen_tests.zig");
     _ = @import("database_tests.zig");
     _ = @import("definition_tests.zig");
+    _ = @import("evaluate_tests.zig");
     _ = @import("fixtures_tests.zig");
     _ = @import("functions_tests.zig");
     _ = @import("header_tests.zig");

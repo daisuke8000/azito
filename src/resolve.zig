@@ -330,7 +330,7 @@ const Resolver = struct {
             .call => |call| {
                 const outside = self.allows_aggregate;
                 defer self.allows_aggregate = outside;
-                if (isAggregate(&call)) {
+                if (isAggregate(call.name.text, call.arguments.len)) {
                     self.has_aggregate = true;
                     self.allows_aggregate = false;
                 }
@@ -388,8 +388,9 @@ fn wholeNumber(arena: Allocator, written: *const Written) Allocator.Error!?i64 {
     }
 }
 
-/// Whether the call is one of an aggregate function. With one argument, `max` and `min` are.
-fn isAggregate(call: *const Written.Call) bool {
+/// Whether a call of `name` with this many arguments is one of an aggregate function. A `*` counts as no
+/// argument. With one argument, `max` and `min` are.
+pub fn isAggregate(name: []const u8, argument_count: usize) bool {
     const functions = [_]struct { name: []const u8, min_arguments: usize = 1, max_arguments: usize = 1 }{
         .{ .name = "avg" },
         .{ .name = "count", .min_arguments = 0 },
@@ -404,9 +405,8 @@ fn isAggregate(call: *const Written.Call) bool {
         .{ .name = "sum" },
         .{ .name = "total" },
     };
-    const count = call.arguments.len;
     for (functions) |function| {
-        if (eqlName(call.name.text, function.name)) return count >= function.min_arguments and count <= function.max_arguments;
+        if (eqlName(name, function.name)) return argument_count >= function.min_arguments and argument_count <= function.max_arguments;
     }
     return false;
 }
