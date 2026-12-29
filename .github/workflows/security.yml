@@ -1,0 +1,47 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Extract outside the working directory, because README.md and LICENSE in the archives would overwrite the files of the same name in the repository.
+      - name: Install gitleaks and zizmor
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --retry-all-errors -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors -o zizmor.tar.gz https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          sha256sum -c <<'SUMS'
+          551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz
+          3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  zizmor.tar.gz
+          SUMS
+          mkdir tools
+          tar -xzf gitleaks.tar.gz -C tools gitleaks
+          tar -xzf zizmor.tar.gz -C tools zizmor
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Scan the working tree for secrets
+        run: |
+          mkdir "$RUNNER_TEMP/empty"
+          gitleaks dir . --ignore-gitleaks-allow --redact --gitleaks-ignore-path "$RUNNER_TEMP/empty"
+      - name: Scan the history for secrets
+        run: gitleaks git . "--log-opts=--diff-merges=first-parent --text" --ignore-gitleaks-allow --redact --gitleaks-ignore-path "$RUNNER_TEMP/empty"
+      - name: Check the workflows
+        run: zizmor --offline .github/workflows

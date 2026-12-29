@@ -1,0 +1,4 @@
+$ azito tables auto-vacuum-full.db
+t
+later
+$ azito check auto-vacuum-full.db

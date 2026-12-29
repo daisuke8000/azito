@@ -1,0 +1,21 @@
+-- The definitions of the tables and indexes do not fit on page 1, so page 1 is an interior page.
+PRAGMA page_size = 512;
+PRAGMA encoding = 'UTF-8';
+PRAGMA auto_vacuum = NONE;
+CREATE TABLE table_1(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 1);
+CREATE TABLE table_2(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 2);
+CREATE TABLE table_3(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 3);
+CREATE TABLE table_4(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 4);
+CREATE TABLE table_5(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 5);
+CREATE TABLE table_6(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 6);
+CREATE TABLE table_7(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 7);
+CREATE TABLE table_8(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 8);
+CREATE TABLE table_9(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 9);
+CREATE TABLE table_10(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 10);
+CREATE TABLE table_11(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 11);
+CREATE TABLE table_12(id INTEGER PRIMARY KEY, first_column TEXT, second_column INT DEFAULT 12);
+CREATE INDEX table_1_second ON table_1(second_column);
+CREATE VIEW everything AS SELECT * FROM table_1 UNION ALL SELECT * FROM table_12;
+CREATE TRIGGER copy AFTER INSERT ON table_1 BEGIN INSERT INTO table_2(first_column) VALUES (new.first_column); END;
+INSERT INTO table_1(first_column) VALUES ('one'), ('two');
+INSERT INTO table_12(first_column) VALUES ('twelve');

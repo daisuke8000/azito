@@ -1,0 +1,67 @@
+//! Examples of how to use `azito`. They import it from outside, as another program would.
+
+const std = @import("std");
+const azito = @import("azito");
+
+/// Reads the table `people` in `path`, and writes each name and age to `out`, one row per line.
+fn printPeople(gpa: std.mem.Allocator, io: std.Io, path: []const u8, out: *std.Io.Writer) !void {
+    // The caller supplies the clock and the random numbers. Reading does not use them.
+    var clock: azito.ManualClock = .{};
+    var prng: std.Random.DefaultPrng = .init(0);
+    const files: azito.OsStorage = .init(gpa, io, .cwd(), path, clock.clock(), prng.random());
+    const file = try files.openReadOnly();
+    defer file.close();
+
+    const db: *azito.Database = try .open(gpa, file, .{});
+    defer db.close();
+
+    // Names are not case-sensitive. A missing table gives `error.NoSuchTable`.
+    const people = try db.table("People");
+    var cursor = try people.cursor();
+    defer cursor.deinit();
+
+    var found = try cursor.first();
+    while (found) : (found = try cursor.next()) {
+        // The values are in the column order of `SELECT *`, and stay valid until the cursor moves.
+        const row = try cursor.readRow();
+        const name = try row[0].text.toUtf8(gpa);
+        defer gpa.free(name);
+        try out.print("{d}: {s}, ", .{ cursor.rowid().?, name });
+        switch (row[1]) {
+            .integer => |age| try out.print("{d}\n", .{age}),
+            else => try out.writeAll("unknown\n"),
+        }
+    }
+}
+
+test "example: print every row of a table" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try printPeople(gpa, std.testing.io, "test/fixtures/reserved-0.db", &out.writer);
+    try std.testing.expectEqualStrings(
+        \\1: bob, 30
+        \\2: Alice, unknown
+        \\3: carol, 25
+        \\4: BOB, unknown
+        \\
+    , out.written());
+}
+
+test "example: list the tables of a database" {
+    const gpa = std.testing.allocator;
+    var clock: azito.ManualClock = .{};
+    var prng: std.Random.DefaultPrng = .init(0);
+    const files: azito.OsStorage = .init(gpa, std.testing.io, .cwd(), "test/fixtures/reserved-0.db", clock.clock(), prng.random());
+    const file = try files.openReadOnly();
+    defer file.close();
+    const db: *azito.Database = try .open(gpa, file, .{});
+    defer db.close();
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(gpa);
+    for (try db.entries()) |entry| {
+        if (entry.object == .table) try names.append(gpa, entry.name);
+    }
+    try std.testing.expectEqualDeep(&[_][]const u8{ "values", "people", "empty" }, names.items);
+}

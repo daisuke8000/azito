@@ -1,0 +1,6 @@
+$ azito tables page-65536.db
+empty
+t
+$ azito dump page-65536.db empty
+$ azito dump --canonical page-65536.db empty
+$ azito check page-65536.db

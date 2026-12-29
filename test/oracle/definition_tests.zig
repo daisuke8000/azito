@@ -1,0 +1,390 @@
+//! Tests that compare the primary keys, defaults, record layouts and marks that `azito.schema` reads with the answers of the real sqlite3.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const azito = @import("azito");
+const dump = @import("dump.zig");
+const oracle = @import("sqlite3.zig");
+const schema_gen = @import("schema_gen.zig");
+const schema_tests = @import("schema_tests.zig");
+const Definition = azito.create_table.Definition;
+const Workspace = @import("workspace.zig").Workspace;
+
+const Table = struct {
+    name: []const u8,
+    definition: Definition,
+};
+
+/// One database and the tables read from it.
+const Subject = struct {
+    arena: Allocator,
+    space: Workspace,
+    sqlite3: oracle.Sqlite3,
+    database: []const u8,
+    tables: []const Table,
+    log: *Io.Writer,
+
+    /// Makes a UTF-8 `database` with `script`, and reads its tables except `sqlite_sequence`, in the order they were created.
+    fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, script: []const u8, log: *Io.Writer) !Subject {
+        try schema_tests.create(arena, space, sqlite3, database, script, log);
+        // `arena` owns this during the comparison.
+        const schema = try schema_tests.readSchema(.{ .gpa = arena, .io = space.io, .dir = space.dir }, database);
+        var tables: std.ArrayList(Table) = .empty;
+        for (schema.entries) |entry| {
+            if (entry.object != .table or std.mem.eql(u8, entry.name, "sqlite_sequence")) continue;
+            errdefer log.print("table: {s}\n", .{entry.sql orelse "null"}) catch {}; // Do not hide the original error.
+            switch (entry.object.table) {
+                .definition => |definition| try tables.append(arena, .{ .name = entry.name, .definition = definition }),
+                .virtual, .unreadable => return error.Unreadable,
+            }
+        }
+        return .{ .arena = arena, .space = space, .sqlite3 = sqlite3, .database = database, .tables = tables.items, .log = log };
+    }
+
+    fn query(self: Subject, sql: []const u8) ![]const u8 {
+        return schema_tests.runScript(self.arena, self.space, self.sqlite3, self.database, sql, self.log);
+    }
+
+    /// Compares all the answers. `expectSameRecords` changes the file, so it runs last.
+    fn expectSame(self: Subject) !void {
+        try self.expectSameKeys();
+        try self.expectSameMarks();
+        try self.expectSameDefaults();
+        try self.expectSameKeyRecords();
+        try self.expectSameRecords();
+    }
+
+    /// Compares `NOT NULL`, the order of the primary key, generated columns and whether there is a `DEFAULT` with `PRAGMA table_xinfo`.
+    fn expectSameKeys(self: Subject) !void {
+        var actual: Io.Writer.Allocating = .init(self.arena);
+        for (self.tables) |table| {
+            for (table.definition.columns, 0..) |column, i| {
+                const key_position = if (std.mem.findScalar(usize, table.definition.primary_key, i)) |at| at + 1 else 0;
+                const hidden: u8 = switch (column.generated) {
+                    .no => 0,
+                    .virtual => 2,
+                    .stored => 3,
+                };
+                try actual.writer.print("{X}|{d}|{d}|{d}|{d}|{d}\n", .{ table.name, i, @intFromBool(column.not_null), key_position, hidden, @intFromBool(column.default != null) });
+            }
+        }
+        const expected = try self.query(
+            \\SELECT hex(m.name), c.cid, c."notnull", c.pk, c.hidden, c.dflt_value IS NOT NULL
+            \\ FROM sqlite_schema AS m, pragma_table_xinfo(m.name) AS c
+            \\ WHERE m.type = 'table' AND m.name <> 'sqlite_sequence' ORDER BY m.rowid, c.cid;
+        );
+        try dump.compare(expected, actual.written(), self.log);
+    }
+
+    /// The marks of each table that sqlite3 can be asked about.
+    fn expectSameMarks(self: Subject) !void {
+        var actual: Io.Writer.Allocating = .init(self.arena);
+        for (self.tables) |table| {
+            const definition = table.definition;
+            try actual.writer.print("{X}|{d}|{d}|{d}|{d}\n", .{
+                table.name,
+                @intFromBool(definition.without_rowid),
+                @intFromBool(definition.strict),
+                @intFromBool(definition.has_foreign_key),
+                @intFromBool(definition.hasGenerated()),
+            });
+        }
+        const expected = try self.query(
+            \\SELECT hex(m.name), l.wr, l.strict, EXISTS (SELECT 1 FROM pragma_foreign_key_list(m.name)),
+            \\  EXISTS (SELECT 1 FROM pragma_table_xinfo(m.name) WHERE hidden IN (2, 3))
+            \\ FROM sqlite_schema AS m, pragma_table_list(m.name) AS l
+            \\ WHERE m.type = 'table' AND m.name <> 'sqlite_sequence' AND l.schema = 'main' ORDER BY m.rowid;
+        );
+        try dump.compare(expected, actual.written(), self.log);
+    }
+
+    /// The text of `dflt_value` in `PRAGMA table_xinfo`. Lists only columns with a `DEFAULT`, in the order of tables and columns.
+    fn defaultTexts(self: Subject) ![]const []const u8 {
+        const listed = try self.query(
+            \\SELECT hex(c.dflt_value) FROM sqlite_schema AS m, pragma_table_xinfo(m.name) AS c
+            \\ WHERE m.type = 'table' AND c.dflt_value IS NOT NULL ORDER BY m.rowid, c.cid;
+        );
+        var texts: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.tokenizeAny(u8, listed, "\r\n");
+        while (lines.next()) |hex| try texts.append(self.arena, try std.fmt.hexToBytes(try self.arena.alloc(u8, hex.len / 2), hex));
+        return texts.items;
+    }
+
+    /// What azito read, in the same order as `defaultTexts`.
+    fn defaults(self: Subject) ![]const azito.create_table.Default {
+        var all: std.ArrayList(azito.create_table.Default) = .empty;
+        for (self.tables) |table| {
+            for (table.definition.columns) |column| if (column.default) |default| try all.append(self.arena, default);
+        }
+        return all.items;
+    }
+
+    /// Compares the constant defaults with the values that sqlite3 puts into a column without a type whose default is the text of `dflt_value`.
+    fn expectSameDefaults(self: Subject) !void {
+        const texts = try self.defaultTexts();
+        const all = try self.defaults();
+        try testing.expectEqual(texts.len, all.len);
+        var script: Io.Writer.Allocating = .init(self.arena);
+        var actual: Io.Writer.Allocating = .init(self.arena);
+        try script.writer.writeAll("BEGIN;\n");
+        for (texts, all, 0..) |text, default, i| {
+            const value = switch (default) {
+                .value => |value| value,
+                .expression => continue,
+            };
+            try script.writer.print("CREATE TABLE d{0d}(c DEFAULT {1s});\nINSERT INTO d{0d} DEFAULT VALUES;\nSELECT {0d}, ", .{ i, text });
+            try dump.writeValueSql(&script.writer, "c");
+            try script.writer.print(" FROM d{d};\n", .{i});
+            try actual.writer.print("{d}|", .{i});
+            switch (value) {
+                .null => try actual.writer.writeAll("null\n"),
+                .integer => |integer| try actual.writer.print("integer:{d}\n", .{integer}),
+                .real => |real| try actual.writer.print("real:{X:0>16}\n", .{@as(u64, @bitCast(real))}),
+                .text => |bytes| try actual.writer.print("text:{X}\n", .{bytes}),
+                .blob => |bytes| try actual.writer.print("blob:{X}\n", .{bytes}),
+            }
+        }
+        try script.writer.writeAll("ROLLBACK;\n");
+        try self.space.dir.writeFile(self.space.io, .{ .sub_path = "defaults.db", .data = "" });
+        const expected = try schema_tests.runScript(self.arena, self.space, self.sqlite3, "defaults.db", script.written(), self.log);
+        try dump.compare(expected, actual.written(), self.log);
+    }
+
+    /// Compares the order of the values in the rows of `WITHOUT ROWID` tables with that of the primary key index.
+    fn expectSameKeyRecords(self: Subject) !void {
+        var actual: Io.Writer.Allocating = .init(self.arena);
+        for (self.tables) |table| {
+            if (!table.definition.without_rowid) continue;
+            for (table.definition.record_columns, 0..) |column, i| try actual.writer.print("{X}|{d}|{d}\n", .{ table.name, i, column });
+        }
+        const expected = try self.query(
+            \\SELECT hex(m.name), x.seqno, x.cid
+            \\ FROM sqlite_schema AS m, pragma_table_list(m.name) AS l, pragma_index_list(m.name) AS i, pragma_index_xinfo(i.name) AS x
+            \\ WHERE m.type = 'table' AND l.schema = 'main' AND l.wr AND i.origin = 'pk' ORDER BY m.rowid, x.seqno;
+        );
+        try dump.compare(expected, actual.written(), self.log);
+    }
+
+    /// For every table with a rowid, compares whether the primary key column satisfies `rowid = that column`, and which value of the record is read as which column.
+    /// To avoid having to make rows that satisfy the constraints, points the root of every table at the page of the same one-row table.
+    fn expectSameRecords(self: Subject) !void {
+        const rowid = 7;
+        const first_value = 100;
+        const value_count = 40;
+        var setup: Io.Writer.Allocating = .init(self.arena);
+        try setup.writer.writeAll("CREATE TABLE one_row(c0");
+        for (1..value_count) |i| try setup.writer.print(", c{d}", .{i});
+        try setup.writer.writeAll(");\nINSERT INTO one_row(rowid");
+        for (0..value_count) |i| try setup.writer.print(", c{d}", .{i});
+        try setup.writer.print(") VALUES ({d}", .{rowid});
+        for (0..value_count) |i| try setup.writer.print(", {d}", .{first_value + i});
+        try setup.writer.writeAll(");\n" ++ schema_tests.allow_schema_changes ++
+            \\CREATE TEMP TABLE moved AS SELECT name FROM pragma_table_list
+            \\ WHERE schema = 'main' AND type = 'table' AND NOT wr AND name NOT LIKE 'sqlite\_%' ESCAPE '\';
+            \\UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'one_row')
+            \\ WHERE type = 'table' AND name IN (SELECT name FROM moved);
+            \\
+        );
+        _ = try self.query(setup.written());
+
+        var script: Io.Writer.Allocating = .init(self.arena);
+        var expected: Io.Writer.Allocating = .init(self.arena);
+        for (self.tables, 0..) |table, number| {
+            const definition = table.definition;
+            // A table without a rowid has no alias either. `expectSameMarks` compares which tables sqlite3 sees that way.
+            if (definition.without_rowid) {
+                try testing.expectEqual(null, definition.rowid_alias);
+                continue;
+            }
+            try script.writer.print("SELECT {d}", .{number});
+            try expected.writer.print("{d}", .{number});
+            for (definition.primary_key) |column| {
+                try script.writer.print(", rowid = {s}", .{try dump.quoteName(self.arena, definition.columns[column].name)});
+                try expected.writer.print("|{d}", .{@intFromBool(definition.rowid_alias == column)});
+            }
+            for (definition.record_columns, 0..) |column, i| {
+                try script.writer.print(", CAST({s} AS INTEGER)", .{try dump.quoteName(self.arena, definition.columns[column].name)});
+                try expected.writer.print("|{d}", .{if (definition.rowid_alias == column) rowid else first_value + i});
+            }
+            // The indexes did not get the row, so do not let sqlite3 use them.
+            try script.writer.print(" FROM {s} NOT INDEXED;\n", .{try dump.quoteName(self.arena, table.name)});
+            try expected.writer.writeByte('\n');
+        }
+        try dump.compare(try self.query(script.written()), expected.written(), self.log);
+    }
+};
+
+test "definition: every generated table has the keys, defaults, records and marks of sqlite3" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            for (schema_tests.seeds) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("seed {d}: {s}\n", .{ seed, log.written() });
+
+                const statements = try schema_gen.generate(arena, seed, schema_tests.statement_count);
+                var script: Io.Writer.Allocating = .init(arena);
+                try script.writer.writeAll("BEGIN;\n");
+                for (statements) |statement| try script.writer.print("{s};\n", .{statement.sql});
+                try script.writer.writeAll("COMMIT;\n");
+                const database = try std.fmt.allocPrint(arena, "{d}.db", .{seed});
+                const subject: Subject = try .create(arena, space, sqlite3, database, script.written(), &log.writer);
+                try expectForms(statements, subject.tables);
+                try expectDefaultKinds(subject);
+                try subject.expectSame();
+            }
+        }
+
+        /// A mark is set only when that way of writing appears in the statement that was made.
+        fn expectForms(statements: []const schema_gen.Statement, tables: []const Table) !void {
+            var next: usize = 0;
+            for (statements) |statement| {
+                errdefer std.debug.print("statement: {s}\n", .{statement.sql});
+                if (!try isTable(statement.sql)) continue;
+                const definition = tables[next].definition;
+                next += 1;
+                const forms = statement.forms;
+                try testing.expectEqual(forms.contains(.check), definition.has_check);
+                try testing.expectEqual(forms.contains(.foreign_key) or forms.contains(.references), definition.has_foreign_key);
+                try testing.expectEqual(forms.contains(.generated), definition.hasGenerated());
+                try testing.expectEqual(forms.contains(.strict), definition.strict);
+                try testing.expectEqual(forms.contains(.without_rowid), definition.without_rowid);
+                try testing.expectEqual(forms.contains(.autoincrement), definition.autoincrement);
+                try testing.expect(!azito.create_table.isVirtual(statement.sql));
+            }
+            try testing.expectEqual(tables.len, next);
+        }
+
+        /// The generator makes only `CREATE INDEX` besides `CREATE TABLE`.
+        fn isTable(sql: []const u8) !bool {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            return try azito.create_table.parse(arena_state.allocator(), sql) != null;
+        }
+
+        /// A value without parentheses is a constant, except for `CURRENT_TIME` and the like. All others are only marked as expressions.
+        fn expectDefaultKinds(subject: Subject) !void {
+            var values: usize = 0;
+            var expressions: usize = 0;
+            for (try subject.defaultTexts(), try subject.defaults()) |text, default| {
+                errdefer std.debug.print("default: {s}\n", .{text});
+                switch (default) {
+                    .value => values += 1,
+                    .expression => expressions += 1,
+                }
+                // `DEFAULT NULL` and `DEFAULT (NULL)` have the same text in `dflt_value`.
+                if (std.mem.eql(u8, text, "NULL")) continue;
+                const is_literal = for (schema_gen.default_literals) |literal| {
+                    if (std.mem.eql(u8, text, literal)) break !std.ascii.startsWithIgnoreCase(text, "CURRENT_");
+                } else false;
+                try testing.expectEqual(is_literal, default == .value);
+            }
+            try testing.expect(values > 100);
+            try testing.expect(expressions > 50);
+        }
+    }.run);
+}
+
+/// What follows the `(`, for ways of writing that the seeds do not produce.
+const odd_definitions = [_][]const u8{
+    // Some that are an alias of the rowid, and some that are not.
+    "a INTEGER PRIMARY KEY, b)",
+    "b, a INTEGER PRIMARY KEY ASC ON CONFLICT FAIL AUTOINCREMENT)",
+    "a INTEGER PRIMARY KEY DESC, b)",
+    "a INTEGER PRIMARY KEY DESC, b TEXT) STRICT",
+    "b, a INTEGER, PRIMARY KEY(a DESC))",
+    "b, a INTEGER, PRIMARY KEY(((A) COLLATE nocase) COLLATE binary DESC AUTOINCREMENT) ON CONFLICT ABORT)",
+    "b, a \"integer\", PRIMARY KEY('a'))",
+    "a \"INTEGER\" [x] PRIMARY KEY, b)",
+    "a INT PRIMARY KEY, b)",
+    "a BIGINT, b, PRIMARY KEY(a))",
+    "a INTEGER(4) PRIMARY KEY, b)",
+    "a INTEGER, b, PRIMARY KEY(a, a))",
+    "a INTEGER /* x */ PRIMARY KEY, b)",
+    "v AS (b) VIRTUAL, a INTEGER, w AS (b) STORED, x INT AS (b), b, CONSTRAINT k PRIMARY KEY(a))",
+    // Repeated columns in the primary key, and the order of the values in a row.
+    "a, b, c, PRIMARY KEY(b, b, a))",
+    "a, b, c, PRIMARY KEY(b, B COLLATE binary, a, b)) WITHOUT ROWID",
+    "a, b, c, PRIMARY KEY(c, b, c COLLATE nocase, b COLLATE \"NOCASE\")) WITHOUT ROWID",
+    "a COLLATE rtrim COLLATE nocase, b, PRIMARY KEY(b, a, a COLLATE NOCASE, a COLLATE rtrim)) WITHOUT ROWID",
+    "a INT, v INT AS (a), b TEXT, w INT GENERATED ALWAYS AS (a) STORED, PRIMARY KEY(b)) , STRICT, WITHOUT ROWID",
+    "a INTEGER PRIMARY KEY DESC, b) WITHOUT ROWID",
+    "a, b PRIMARY KEY COLLATE nocase) WITHOUT ROWID",
+    // NOT NULL and other constraints.
+    "a NOT NULL NULL, b NULL ON CONFLICT ABORT, c NOT NULL ON CONFLICT REPLACE DEFAULT 1 DEFAULT 2, d CONSTRAINT x NOT NULL CONSTRAINT y)",
+    "a NOT DEFERRABLE INITIALLY IMMEDIATE NOT NULL, b DEFERRABLE, c UNIQUE ON CONFLICT IGNORE NOT NULL)",
+    "a REFERENCES u MATCH strict ON DELETE SET DEFAULT ON UPDATE SET NULL NOT NULL DEFAULT 4)",
+    "a REFERENCES u(a) ON INSERT CASCADE ON UPDATE NO ACTION NOT DEFERRABLE INITIALLY DEFERRED, b DEFAULT 3)",
+    "a, b, FOREIGN KEY(a, b) REFERENCES u(x, y) ON DELETE RESTRICT NOT DEFERRABLE CHECK (a) ON CONFLICT IGNORE UNIQUE(a) CONSTRAINT z)",
+    // Defaults.
+    "a DEFAULT NULL, b DEFAULT + /* x */ 007, c DEFAULT - 5, d DEFAULT -0.0, e DEFAULT 1., f DEFAULT 1.E+2, g DEFAULT -0, h DEFAULT indexed)",
+    "a DEFAULT 9223372036854775807, b DEFAULT 9223372036854775808, c DEFAULT -9223372036854775808, d DEFAULT -9223372036854775809)",
+    "a DEFAULT 0x7fffffffffffffff, b DEFAULT 0X8000000000000000, c DEFAULT -0x1F, d DEFAULT 0x0000000000000000000A)",
+    "a DEFAULT 1e999, b DEFAULT -1e999, c DEFAULT 5e-324, d DEFAULT 1.7976931348623157e308, e DEFAULT 0.1, f DEFAULT 123456789012345678901234567890)",
+    "a DEFAULT tRuE, b DEFAULT false NOT NULL, c DEFAULT \"true\", d DEFAULT [false], e DEFAULT `x``y`, f DEFAULT 列, g DEFAULT \"current_time\")",
+    "a DEFAULT -NULL, b DEFAULT -current_time, c DEFAULT -x'31', d DEFAULT (5), e DEFAULT +'5', f DEFAULT ( 'a' ), g DEFAULT -0x8000000000000000)",
+    // Names and text that look like marks.
+    "strict, \"CHECK (a)\" /* STRICT */, generated DEFAULT 'REFERENCES u', virtual CONSTRAINT strict DEFAULT generated) -- STRICT",
+};
+
+test "definition: odd ways to write constraints give the keys, defaults, records and marks of sqlite3" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}\n", .{log.written()});
+            var script: Io.Writer.Allocating = .init(arena);
+            for (odd_definitions, 0..) |rest, i| try script.writer.print("CREATE TABLE t{d}({s}\n;\n", .{ i, rest });
+            // Statements that sqlite3 rewrites.
+            try script.writer.writeAll(
+                \\CREATE TABLE changed(a, b INTEGER, c, PRIMARY KEY(b));
+                \\ALTER TABLE changed ADD COLUMN d NOT NULL DEFAULT 'x' REFERENCES u;
+                \\ALTER TABLE changed RENAME COLUMN b TO "new name";
+                \\ALTER TABLE changed DROP COLUMN a;
+                \\
+            );
+            const subject: Subject = try .create(arena, space, sqlite3, "odd.db", script.written(), &log.writer);
+            try testing.expectEqual(odd_definitions.len + 1, subject.tables.len);
+            try subject.expectSame();
+        }
+    }.run);
+}
+
+test "definition: only a virtual table is marked as virtual" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}\n", .{log.written()});
+            try schema_tests.create(arena, space, sqlite3, "virtual.db",
+                \\CREATE /* TABLE */ VIRTUAL TABLE "usage" USING dbstat;
+                \\CREATE TABLE usage_content(id INTEGER PRIMARY KEY, c0);
+                \\CREATE TABLE virtual(a DEFAULT 'CREATE VIRTUAL TABLE t USING m');
+                \\CREATE TABLE "CREATE VIRTUAL TABLE"(a /* CREATE VIRTUAL TABLE */, virtual);
+                \\CREATE VIEW v AS SELECT 'CREATE VIRTUAL TABLE';
+            , &log.writer);
+            const schema = try schema_tests.readSchema(space, "virtual.db");
+            defer schema.deinit();
+            var actual: Io.Writer.Allocating = .init(arena);
+            for (schema.entries) |entry| {
+                if (entry.object != .table) continue;
+                try testing.expect(entry.object.table != .unreadable);
+                try actual.writer.print("{s}|{d}\n", .{ entry.name, @intFromBool(entry.object.table == .virtual) });
+            }
+            const expected = try dump.query(arena, space, sqlite3, "virtual.db",
+                \\SELECT m.name, l.type = 'virtual' FROM sqlite_schema AS m, pragma_table_list(m.name) AS l
+                \\ WHERE m.type = 'table' AND l.schema = 'main' ORDER BY m.rowid;
+            , &log.writer);
+            try dump.compare(expected, actual.written(), &log.writer);
+            try testing.expectEqual(4, std.mem.countScalar(u8, expected, '\n'));
+        }
+    }.run);
+}

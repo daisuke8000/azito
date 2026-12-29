@@ -1,0 +1,4 @@
+$ azito tables reserved-12.db
+t
+large
+$ azito check reserved-12.db

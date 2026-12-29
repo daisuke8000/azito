@@ -1,0 +1,83 @@
+//! Reads SQLite 3 database files.
+
+const std = @import("std");
+const build_options = @import("build_options");
+
+/// The version in `build.zig.zon`.
+pub const version: []const u8 = build_options.version;
+
+/// A database opened for reading only. Other programs start here.
+pub const Database = @import("database.zig").Database;
+/// The types of the tables, cursors, and values that `Database` returns.
+pub const database = @import("database.zig");
+/// The interface that every read and write goes through.
+pub const Storage = @import("storage.zig").Storage;
+/// A clock passed in from outside.
+pub const Clock = @import("storage.zig").Clock;
+/// A `Storage` that works in memory only.
+pub const MemStorage = @import("mem_storage.zig").MemStorage;
+/// A clock that is advanced by hand.
+pub const ManualClock = @import("mem_storage.zig").ManualClock;
+/// A `Storage` that makes chosen operations fail. Used to test how failures are handled.
+pub const FaultStorage = @import("fault_storage.zig").FaultStorage;
+/// A `Storage` on real files of the OS.
+pub const OsStorage = @import("os_storage.zig").OsStorage;
+/// The file checker.
+pub const check = @import("check.zig");
+/// Reads `CREATE TABLE` statements.
+pub const create_table = @import("create_table.zig");
+/// A cursor that walks the tree of a table and reads the content bytes of its rows.
+pub const cursor = @import("cursor.zig");
+/// Reads the file header.
+pub const header = @import("header.zig");
+/// A cursor that walks the trees of indexes and `WITHOUT ROWID` tables.
+pub const index_cursor = @import("index_cursor.zig");
+/// Reads and writes the numbers that appear in the file.
+pub const number = @import("number.zig");
+/// Reads overflow pages.
+pub const overflow = @import("overflow.zig");
+/// The page cache.
+pub const pager = @import("pager.zig");
+/// Checks, before reading starts, whether it is safe to read the main file alone.
+pub const read_start = @import("read_start.zig");
+/// Converts between real numbers and decimal text.
+pub const real_text = @import("real_text.zig");
+/// Splits the content of a row into values.
+pub const record = @import("record.zig");
+/// Reads `sqlite_schema`.
+pub const schema = @import("schema.zig");
+/// Converts text encodings.
+pub const text = @import("text.zig");
+/// Reads a single tree page.
+pub const tree_page = @import("tree_page.zig");
+
+test {
+    // Run the tests of the imported files too.
+    _ = @import("storage.zig");
+    _ = @import("mem_storage.zig");
+    _ = @import("fault_storage.zig");
+    _ = @import("open_files.zig");
+    _ = @import("os_storage.zig");
+    _ = @import("check.zig");
+    _ = @import("create_table.zig");
+    _ = @import("cursor.zig");
+    _ = @import("database.zig");
+    _ = @import("default_value.zig");
+    _ = @import("filesystem.zig");
+    _ = @import("header.zig");
+    _ = @import("index_cursor.zig");
+    _ = @import("number.zig");
+    _ = @import("overflow.zig");
+    _ = @import("pager.zig");
+    _ = @import("read_start.zig");
+    _ = @import("real_text.zig");
+    _ = @import("record.zig");
+    _ = @import("schema.zig");
+    _ = @import("sql_token.zig");
+    _ = @import("text.zig");
+    _ = @import("tree_page.zig");
+}
+
+test "version is a semantic version" {
+    _ = try std.SemanticVersion.parse(version);
+}

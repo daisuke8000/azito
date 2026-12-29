@@ -1,0 +1,273 @@
+//! Tests that run the built `azito` command as a child process, and check its output and exit code.
+//!
+//! `test/cli/NAME.txt` holds the correct text for `test/fixtures/NAME.db`. A `$ azito ...` line is a command to run, and its output follows up to the next `$` line.
+//! Every command succeeds and prints nothing to stderr.
+//!
+//! The correct values are not a copy of what azito printed. They were made from the answers of `SELECT` in the real sqlite3. Do the same when you add or fix one.
+//! Text was read with `hex(CAST(column AS BLOB))`, so that a NUL does not cut it short, and then written in the form that `azito --help` describes.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const options = @import("options");
+const child = @import("oracle/child.zig");
+const fixtures_tests = @import("oracle/fixtures_tests.zig");
+const workspace = @import("oracle/workspace.zig");
+const Workspace = workspace.Workspace;
+
+const Term = std.process.Child.Term;
+
+/// Runs the command inside `cwd`. `args` does not include the name of the command.
+fn runAzito(arena: Allocator, cwd: Io.Dir, args: []const []const u8) !child.Result {
+    const path = try Io.Dir.cwd().realPathFileAlloc(testing.io, options.azito, arena);
+    const argv = try std.mem.concat(arena, []const u8, &.{ &.{path}, args });
+    return child.run(arena, testing.io, .{ .argv = argv, .cwd = cwd });
+}
+
+/// Returns the output of a command that succeeds.
+fn output(arena: Allocator, cwd: Io.Dir, args: []const []const u8) ![]const u8 {
+    const result = try runAzito(arena, cwd, args);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqual(Term{ .exited = 0 }, result.term);
+    return result.stdout;
+}
+
+/// Checks that the command gives no answer, and ends after writing the reason to stderr.
+fn expectFailure(arena: Allocator, cwd: Io.Dir, args: []const []const u8, message: []const u8) !void {
+    const result = try runAzito(arena, cwd, args);
+    try testing.expectEqualStrings("", result.stdout);
+    try testing.expectEqualStrings(message, result.stderr);
+    try testing.expectEqual(Term{ .exited = 2 }, result.term);
+}
+
+test "cli: the commands print the recorded output for every fixture" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    for (try fixtures_tests.listFixtures(arena)) |fixture| {
+        errdefer std.debug.print("test/cli/{s}.txt\n", .{fixture.name});
+        const path = try std.fmt.allocPrint(arena, "test/cli/{s}.txt", .{fixture.name});
+        const expected = try Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1024 * 1024));
+        var actual: Io.Writer.Allocating = .init(arena);
+        var lines = std.mem.splitScalar(u8, expected, '\n');
+        while (lines.next()) |line| {
+            const command = std.mem.cutPrefix(u8, line, "$ azito ") orelse continue;
+            var args: std.ArrayList([]const u8) = .empty;
+            var words = std.mem.splitScalar(u8, command, ' ');
+            while (words.next()) |word| try args.append(arena, word);
+            try actual.writer.print("{s}\n{s}", .{ line, try output(arena, dir, args.items) });
+        }
+        try testing.expectEqualStrings(expected, actual.written());
+        // Every fixture at least tries the table list and the check.
+        for ([_][]const u8{ "tables", "check" }) |name| {
+            const line = try std.fmt.allocPrint(arena, "$ azito {s} {s}.db\n", .{ name, fixture.name });
+            try testing.expect(std.mem.find(u8, expected, line) != null);
+        }
+    }
+}
+
+test "cli: dump --canonical agrees with the dump made by sqlite3 for every table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    var count: usize = 0;
+    for (try fixtures_tests.listFixtures(arena)) |fixture| {
+        const file_name = try std.mem.concat(arena, u8, &.{ fixture.name, ".db" });
+        var expected: std.ArrayList(u8) = .empty;
+        var table: ?[]const u8 = null;
+        var lines = std.mem.tokenizeScalar(u8, try fixture.read(arena, "dump"), '\n');
+        while (true) {
+            const line = lines.next();
+            const next_table = if (line) |text| std.mem.cutPrefix(u8, text, "table ") else null;
+            if (line != null and next_table == null) {
+                try appendCanonical(arena, &expected, line.?, fixture.name);
+                continue;
+            }
+            if (table) |name| {
+                errdefer std.debug.print("{s} {s}\n", .{ file_name, name });
+                try testing.expectEqualStrings(expected.items, try output(arena, dir, &.{ "dump", "--canonical", file_name, name }));
+                count += 1;
+            }
+            const quoted = next_table orelse break;
+            const name = try std.json.parseFromSliceLeaky([]const u8, arena, quoted, .{});
+            table = if (std.mem.eql(u8, name, "sqlite_schema")) null else name;
+            expected.clearRetainingCapacity();
+        }
+    }
+    try testing.expect(count > 0);
+}
+
+/// Turns one line in the form of `oracle/dump.zig` into the form of `--canonical`, without the rowid.
+fn appendCanonical(arena: Allocator, out: *std.ArrayList(u8), line: []const u8, fixture_name: []const u8) !void {
+    var values = std.mem.splitScalar(u8, line, '|');
+    _ = values.next(); // rowid
+    var separator: []const u8 = "";
+    while (values.next()) |value| {
+        try out.appendSlice(arena, separator);
+        separator = "\t";
+        const hex = std.mem.cutPrefix(u8, value, "text:") orelse {
+            try out.appendSlice(arena, value);
+            continue;
+        };
+        var bytes = try std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex);
+        const endian: ?std.builtin.Endian = if (std.mem.endsWith(u8, fixture_name, "16le")) .little else if (std.mem.endsWith(u8, fixture_name, "16be")) .big else null;
+        if (endian) |order| {
+            const units = try arena.alloc(u16, bytes.len / 2);
+            for (units, 0..) |*unit, i| unit.* = std.mem.nativeToLittle(u16, std.mem.readInt(u16, bytes[i * 2 ..][0..2], order));
+            bytes = try std.unicode.utf16LeToUtf8Alloc(arena, units);
+        }
+        // NUL is the only character in the text of the fixtures that needs escaping.
+        for (bytes) |byte| try testing.expect(byte == 0 or (!std.ascii.isControl(byte) and byte != '\\'));
+        try out.print(arena, "text:{s}", .{try std.mem.replaceOwned(u8, arena, bytes, "\x00", "\\x00")});
+    }
+    try out.append(arena, '\n');
+}
+
+/// Writes `bytes` to a file and checks it. The output must be `expected` and the exit code 1.
+fn expectProblems(arena: Allocator, space: Workspace, bytes: []const u8, expected: []const u8) !void {
+    try space.dir.writeFile(space.io, .{ .sub_path = "broken.db", .data = bytes });
+    const result = try runAzito(arena, space.dir, &.{ "check", "broken.db" });
+    try testing.expectEqualStrings(expected, result.stdout);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqual(Term{ .exited = 1 }, result.term);
+}
+
+test "cli: check of a broken file prints one problem per line and exits with 1" {
+    try workspace.run(testing.allocator, testing.io, struct {
+        fn run(space: Workspace) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const sound = try Io.Dir.cwd().readFileAlloc(space.io, "test/fixtures/reserved-0.db", arena, .limited(1024 * 1024));
+
+            const bytes = try arena.dupe(u8, sound);
+            bytes[39] = 1; // The last byte of the freelist count in the header. It was 0.
+            const wrong_count = "page 1: freelist_count: the header's count of free pages is wrong\n";
+            try expectProblems(arena, space, bytes, wrong_count);
+
+            const page_size = 4096;
+            bytes[3 * page_size] = 0; // The page type of the root of table `empty`.
+            const unreadable = "page 4: tree_page: part of this tree page cannot be read, or the page must not be where it is in its tree\n";
+            try expectProblems(arena, space, bytes, wrong_count ++ unreadable);
+            try expectFailure(
+                arena,
+                space.dir,
+                &.{ "dump", "broken.db", "empty" },
+                "azito: broken.db: the database is damaged; azito check may show where\n",
+            );
+
+            bytes[0] = 0;
+            const no_header = "page 1: header: the file header cannot be read, so nothing else was checked\n";
+            try expectProblems(arena, space, bytes, no_header);
+            try expectProblems(arena, space, sound[0..50], no_header);
+
+            // The last page is cut short.
+            try space.dir.writeFile(space.io, .{ .sub_path = "broken.db", .data = sound[0 .. sound.len - 1] });
+            const cut = try runAzito(arena, space.dir, &.{ "check", "broken.db" });
+            try testing.expect(std.mem.find(u8, cut.stdout, "page 10: truncated: ") != null);
+            try testing.expectEqual(Term{ .exited = 1 }, cut.term);
+        }
+    }.run, .{});
+}
+
+test "cli: a broken row value stops dump, and is outside of what check looks at" {
+    try workspace.run(testing.allocator, testing.io, struct {
+        fn run(space: Workspace) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const bytes = try Io.Dir.cwd().readFileAlloc(space.io, "test/fixtures/reserved-0.db", arena, .limited(1024 * 1024));
+            // The first row of table `people`: the header length, the type of the text, the type of a 1-byte integer, and the values.
+            const row = std.mem.find(u8, bytes, "\x03\x13\x01bob\x1e") orelse return error.RowNotFound;
+            bytes[row + 1] = 10; // A type number that is never used.
+            try space.dir.writeFile(space.io, .{ .sub_path = "broken.db", .data = bytes });
+            try expectFailure(
+                arena,
+                space.dir,
+                &.{ "dump", "broken.db", "people" },
+                "azito: broken.db: the database is damaged; azito check may show where\n",
+            );
+            try testing.expectEqualStrings("", try output(arena, space.dir, &.{ "check", "broken.db" }));
+        }
+    }.run, .{});
+}
+
+test "cli: a file whose changes are left in a neighbor is refused, and harmless leftovers are not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/interrupted", .{});
+    defer dir.close(testing.io);
+    const hot = "azito: hot-journal.db: an unfinished write is left in the -journal file; open the database with sqlite3 and read from it to undo the write, for example with PRAGMA schema_version\n";
+    const wal = "azito: wal-frames.db: changes are left in the -wal file; run PRAGMA wal_checkpoint(TRUNCATE) with sqlite3 first\n";
+    const garbage = "azito: garbage-journal.db: an unfinished write is left in the -journal file; open the database with sqlite3 and read from it to undo the write, for example with PRAGMA schema_version\n";
+    for ([_]struct { []const u8, []const u8 }{ .{ "hot-journal.db", hot }, .{ "garbage-journal.db", garbage }, .{ "wal-frames.db", wal } }) |case| {
+        try expectFailure(arena, dir, &.{ "tables", case[0] }, case[1]);
+        try expectFailure(arena, dir, &.{ "dump", case[0], "t" }, case[1]);
+        try expectFailure(arena, dir, &.{ "check", case[0] }, case[1]);
+    }
+    for ([_][]const u8{
+        "persist-journal.db", "truncate-journal.db", "zero-head-journal.db", "wal-empty.db",
+    }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try testing.expectEqualStrings("t\n", try output(arena, dir, &.{ "tables", name }));
+        try testing.expectEqualStrings("", try output(arena, dir, &.{ "check", name }));
+    }
+}
+
+test "cli: a neighbor that cannot be read is named" {
+    try workspace.run(testing.allocator, testing.io, struct {
+        fn run(space: Workspace) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const bytes = try Io.Dir.cwd().readFileAlloc(space.io, "test/fixtures/reserved-0.db", arena, .limited(1024 * 1024));
+            for ([_][]const u8{ "-journal", "-wal" }) |suffix| {
+                const name = try std.mem.concat(arena, u8, &.{ suffix[1..], ".db" });
+                try space.dir.writeFile(space.io, .{ .sub_path = name, .data = bytes });
+                // Unlike a file without permissions, a folder cannot be read even by root.
+                try space.dir.createDir(space.io, try std.mem.concat(arena, u8, &.{ name, suffix }), .default_dir);
+                const message = try std.fmt.allocPrint(arena, "azito: {s}: cannot open or read its {s} file: input/output error\n", .{ name, suffix });
+                try expectFailure(arena, space.dir, &.{ "tables", name }, message);
+                try expectFailure(arena, space.dir, &.{ "check", name }, message);
+            }
+            // When the main file cannot be read, the message does not name the neighbor.
+            try space.dir.createDir(space.io, "folder.db", .default_dir);
+            try expectFailure(arena, space.dir, &.{ "tables", "folder.db" }, "azito: folder.db: input/output error\n");
+        }
+    }.run, .{});
+}
+
+test "cli: what cannot be done is told on stderr and exits with 2" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    try expectFailure(arena, dir, &.{ "tables", "none.db" }, "azito: none.db: no such file\n");
+    try expectFailure(arena, dir, &.{ "check", "none.db" }, "azito: none.db: no such file\n");
+    try expectFailure(arena, dir, &.{ "tables", "SHA256SUMS" }, "azito: SHA256SUMS: not an SQLite database\n");
+    try expectFailure(arena, dir, &.{ "dump", "reserved-0.db", "people_name" }, "azito: reserved-0.db: no such table\n");
+    try testing.expectError(error.FileNotFound, dir.access(testing.io, "none.db", .{}));
+
+    const wrong = try runAzito(arena, dir, &.{"dump"});
+    try testing.expectEqualStrings("", wrong.stdout);
+    try testing.expect(std.mem.startsWith(u8, wrong.stderr, "usage: azito "));
+    try testing.expectEqual(Term{ .exited = 2 }, wrong.term);
+}
+
+test "cli: --help tells the form of every command" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    const text = try output(arena_state.allocator(), dir, &.{"--help"});
+    for ([_][]const u8{ "azito tables <file>", "azito dump [--canonical] <file> <table>", "azito check <file>", "It does not look at the values in rows", "exit status" }) |part| {
+        try testing.expect(std.mem.find(u8, text, part) != null);
+    }
+}

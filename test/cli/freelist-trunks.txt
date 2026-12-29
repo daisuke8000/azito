@@ -1,0 +1,9 @@
+$ azito tables freelist-trunks.db
+kept
+$ azito dump freelist-trunks.db kept
+before
+after
+$ azito dump --canonical freelist-trunks.db kept
+text:before
+text:after
+$ azito check freelist-trunks.db

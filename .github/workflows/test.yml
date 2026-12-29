@@ -1,0 +1,121 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: 0.17.1
+  # The key that signs the Zig releases, from https://ziglang.org/download/
+  ZIG_PUBLIC_KEY: RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+
+jobs:
+  check-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ZIG_TARGET: x86_64-linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Without qemu, the tests for 32-bit and big-endian machines are only built, not run.
+      - name: Install minisign, qemu and unzip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign qemu-user unzip
+      - name: Install Zig
+        run: |
+          cd "$RUNNER_TEMP"
+          name="zig-$ZIG_TARGET-$ZIG_VERSION"
+          curl -fsSL --retry 3 --retry-all-errors -o "$name.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$name.tar.xz.minisig" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz.minisig"
+          minisign -V -P "$ZIG_PUBLIC_KEY" -m "$name.tar.xz"
+          tar -xf "$name.tar.xz"
+          # Every release has the same key, so also check that this is the version asked for.
+          test "$("$name/zig" version)" = "$ZIG_VERSION"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      # The sqlite3 that comes with the OS is not used, because it can lack features that the tests need or behave differently.
+      - name: Install sqlite3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --retry-all-errors -o sqlite.zip https://sqlite.org/2026/sqlite-tools-linux-x64-3550000.zip
+          echo "77e83378033c617c880d5ee6973a4900118193d2ab5003992b7094e82f48aa59  sqlite.zip" | sha256sum -c
+          unzip -j -d sqlite sqlite.zip '*sqlite3'
+          echo "AZITO_SQLITE3=$RUNNER_TEMP/sqlite/sqlite3" >> "$GITHUB_ENV"
+      - name: Show the versions
+        run: |
+          uname -a
+          zig version
+          "$AZITO_SQLITE3" --version
+          qemu-arm --version
+          qemu-s390x --version
+      - name: Build and test
+        run: zig build check
+
+  check-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      ZIG_TARGET: aarch64-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install minisign
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install minisign
+      - name: Install Zig
+        run: |
+          cd "$RUNNER_TEMP"
+          name="zig-$ZIG_TARGET-$ZIG_VERSION"
+          curl -fsSL --retry 3 --retry-all-errors -o "$name.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$name.tar.xz.minisig" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz.minisig"
+          minisign -V -P "$ZIG_PUBLIC_KEY" -m "$name.tar.xz"
+          tar -xf "$name.tar.xz"
+          # Every release has the same key, so also check that this is the version asked for.
+          test "$("$name/zig" version)" = "$ZIG_VERSION"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      # The sqlite3 that comes with the OS is not used, because it can lack features that the tests need or behave differently.
+      - name: Install sqlite3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --retry-all-errors -o sqlite.zip https://sqlite.org/2026/sqlite-tools-osx-arm64-3550000.zip
+          echo "46953198ba5d158507d41b518c8e7aa5621e5ceb9da19f128f18b9f90195e9eb  sqlite.zip" | shasum -a 256 -c
+          unzip -j -d sqlite sqlite.zip '*sqlite3'
+          echo "AZITO_SQLITE3=$RUNNER_TEMP/sqlite/sqlite3" >> "$GITHUB_ENV"
+      - name: Show the versions
+        run: |
+          uname -a
+          zig version
+          "$AZITO_SQLITE3" --version
+      - name: Build and test
+        run: zig build check
+
+  # The one result that stands for the builds and tests on every OS.
+  ci:
+    needs: [check-linux, check-macos]
+    # Without this, a failure in either of them would skip this job, and GitHub counts a skipped job as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the builds and tests to pass on every OS
+        env:
+          LINUX_RESULT: ${{ needs.check-linux.result }}
+          MACOS_RESULT: ${{ needs.check-macos.result }}
+        run: |
+          echo "Linux: $LINUX_RESULT, macOS: $MACOS_RESULT"
+          test "$LINUX_RESULT" = success
+          test "$MACOS_RESULT" = success

@@ -1,0 +1,4 @@
+$ azito tables page-512.db
+t
+large
+$ azito check page-512.db

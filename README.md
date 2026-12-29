@@ -1,0 +1,56 @@
+# azito
+
+Rewriting SQLite 3 from scratch in Zig. Reads database files today.
+
+> [!WARNING]
+> Alpha. Do not use it in production.
+
+Needs Zig 0.17.1, on Linux or macOS.
+
+```console
+$ zig build
+$ ./zig-out/bin/azito tables test/fixtures/reserved-0.db
+values
+people
+empty
+$ ./zig-out/bin/azito dump test/fixtures/reserved-0.db people
+bob	30
+Alice	\N
+carol	25
+BOB	\N
+```
+
+## Roadmap
+
+- [x] Read SQLite files
+- [ ] SQL queries
+- [ ] Writes
+- [ ] Crash safety
+- [ ] Faster than SQLite
+
+## Use it from Zig
+
+```console
+$ zig fetch --save git+https://github.com/daisuke8000/azito
+```
+
+```zig
+const db: *azito.Database = try .open(gpa, file, .{});
+defer db.close();
+
+const people = try db.table("people");
+var cursor = try people.cursor();
+defer cursor.deinit();
+
+var found = try cursor.first();
+while (found) : (found = try cursor.next()) {
+    const row = try cursor.readRow();
+    try printPerson(gpa, out, row);
+}
+```
+
+See [`examples/people`](examples/people) for the whole program.
+
+## License
+
+[MIT](LICENSE)

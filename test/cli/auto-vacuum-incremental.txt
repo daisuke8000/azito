@@ -1,0 +1,4 @@
+$ azito tables auto-vacuum-incremental.db
+t
+later
+$ azito check auto-vacuum-incremental.db

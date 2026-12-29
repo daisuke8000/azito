@@ -1,0 +1,17 @@
+.{
+    .name = .azito,
+    .version = "0.0.0",
+    .fingerprint = 0xb7aad98c02714e70, // Tied to the name. Do not change it once the package is published.
+    .minimum_zig_version = "0.17.1",
+    // No third-party components. test/package.zig checks that this stays empty.
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "test",
+        "examples",
+        "README.md",
+        "LICENSE",
+    },
+}

@@ -1,0 +1,24 @@
+$ azito tables first-page-interior.db
+table_1
+table_2
+table_3
+table_4
+table_5
+table_6
+table_7
+table_8
+table_9
+table_10
+table_11
+table_12
+$ azito dump first-page-interior.db table_1
+1	one	1
+2	two	1
+$ azito dump --canonical first-page-interior.db table_1
+integer:1	text:one	integer:1
+integer:2	text:two	integer:1
+$ azito dump first-page-interior.db table_12
+1	twelve	12
+$ azito dump --canonical first-page-interior.db table_12
+integer:1	text:twelve	integer:12
+$ azito check first-page-interior.db
