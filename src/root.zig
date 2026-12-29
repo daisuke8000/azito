@@ -26,6 +26,8 @@ pub const OsStorage = @import("os_storage.zig").OsStorage;
 pub const check = @import("check.zig");
 /// Compares two values in the order of sqlite3.
 pub const compare = @import("compare.zig");
+/// Converts values between types as sqlite3 does for columns and `CAST`.
+pub const convert = @import("convert.zig");
 /// Reads `CREATE TABLE` statements.
 pub const create_table = @import("create_table.zig");
 /// A cursor that walks the tree of a table and reads the content bytes of its rows.
@@ -64,6 +66,7 @@ test {
     _ = @import("os_storage.zig");
     _ = @import("check.zig");
     _ = @import("compare.zig");
+    _ = @import("convert.zig");
     _ = @import("create_table.zig");
     _ = @import("cursor.zig");
     _ = @import("database.zig");
