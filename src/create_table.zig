@@ -128,7 +128,7 @@ pub fn isVirtual(sql: []const u8) bool {
 
 /// Words that cannot be used unquoted somewhere in a name or type. All other words can be used
 /// anywhere.
-const Keyword = enum {
+pub const Keyword = enum {
     /// Starts both a column constraint and a table constraint.
     constraint,
     column_constraint,
@@ -138,7 +138,8 @@ const Keyword = enum {
     reserved,
 };
 
-const keywords = std.static_string_map.StaticStringMapWithEql(Keyword, std.static_string_map.eqlAsciiIgnoreCase).initComptime(blk: {
+/// Every `Keyword`, found by its text in either case.
+pub const keywords = std.static_string_map.StaticStringMapWithEql(Keyword, std.static_string_map.eqlAsciiIgnoreCase).initComptime(blk: {
     const groups = [_]struct { Keyword, []const []const u8 }{
         .{ .constraint, &.{ "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK" } },
         .{ .column_constraint, &.{ "AS", "COLLATE", "DEFAULT", "DEFERRABLE", "NOT", "NULL", "REFERENCES" } },
@@ -710,14 +711,14 @@ fn normalizeType(arena: Allocator, raw: []const u8) Allocator.Error!Type {
 }
 
 /// The content of a token of the form `x'00'`.
-fn blobValue(arena: Allocator, raw: []const u8) (Allocator.Error || error{Unreadable})![]const u8 {
+pub fn blobValue(arena: Allocator, raw: []const u8) (Allocator.Error || error{Unreadable})![]const u8 {
     const hex = raw[2 .. raw.len - 1];
     return std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex) catch return error.Unreadable;
 }
 
 /// Returns the content of the first quoted part and drops everything after it. If the text does not
 /// start with a quote, returns it as it is.
-fn dequote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn dequote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (text.len == 0 or !isQuote(text[0])) return text;
     const close: u8 = if (text[0] == '[') ']' else text[0];
     var out: std.ArrayList(u8) = .empty;

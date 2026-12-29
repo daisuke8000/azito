@@ -54,6 +54,8 @@ pub const real_text = @import("real_text.zig");
 pub const record = @import("record.zig");
 /// Reads `sqlite_schema`.
 pub const schema = @import("schema.zig");
+/// Reads SQL expressions into trees.
+pub const sql_expression = @import("sql_expression.zig");
 /// Splits SQL statements into tokens.
 pub const sql_token = @import("sql_token.zig");
 /// Converts text encodings.
@@ -87,6 +89,7 @@ test {
     _ = @import("real_text.zig");
     _ = @import("record.zig");
     _ = @import("schema.zig");
+    _ = @import("sql_expression.zig");
     _ = @import("sql_token.zig");
     _ = @import("text.zig");
     _ = @import("tree_page.zig");
