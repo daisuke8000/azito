@@ -32,6 +32,8 @@ pub const convert = @import("convert.zig");
 pub const create_table = @import("create_table.zig");
 /// A cursor that walks the tree of a table and reads the content bytes of its rows.
 pub const cursor = @import("cursor.zig");
+/// The functions that SQL can call by name.
+pub const functions = @import("functions.zig");
 /// Reads the file header.
 pub const header = @import("header.zig");
 /// A cursor that walks the trees of indexes and `WITHOUT ROWID` tables.
@@ -70,6 +72,7 @@ test {
     _ = @import("database.zig");
     _ = @import("default_value.zig");
     _ = @import("filesystem.zig");
+    _ = @import("functions.zig");
     _ = @import("header.zig");
     _ = @import("index_cursor.zig");
     _ = @import("number.zig");
