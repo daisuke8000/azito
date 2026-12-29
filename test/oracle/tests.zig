@@ -36,6 +36,7 @@ test {
     _ = @import("schema_gen_tests.zig");
     _ = @import("schema_tests.zig");
     _ = @import("seeds.zig");
+    _ = @import("sql_token_tests.zig");
     _ = @import("statements_tests.zig");
     _ = @import("table_form_tests.zig");
     _ = @import("tree_page_tests.zig");

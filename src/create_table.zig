@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 const Tag = @import("sql_token.zig").Tag;
 const Token = @import("sql_token.zig").Token;
 const Tokenizer = @import("sql_token.zig").Tokenizer;
-const real_text = @import("real_text.zig");
+const isWordByte = @import("sql_token.zig").isWordByte;
+const readNumber = @import("sql_token.zig").readNumber;
 const Value = @import("record.zig").Value;
 const testing = std.testing;
 
@@ -465,11 +466,18 @@ const Parser = struct {
         const token = self.current orelse return error.Unreadable;
         const text = self.slice(token);
         const default: Default = switch (token.tag) {
-            .number => if (try numberValue(self.arena, text, negative, digits)) |value| .{ .value = value } else .expression,
+            .number => if (readNumber(self.arena, text, negative)) |number| blk: {
+                digits.* = number.wide_digits;
+                break :blk .{ .value = number.value };
+            } else |err| switch (err) {
+                // Even in sqlite3, its value depends on how it is read.
+                error.HexTooBig => .expression,
+                error.Unreadable, error.OutOfMemory => |e| return e,
+            },
             .quoted => .{ .value = .{ .text = try dequote(self.arena, text) } },
             .word => try self.defaultWord(text),
-            .other => .{ .value = .{ .blob = try blobValue(self.arena, text) } },
-            .left_paren, .right_paren, .comma, .semicolon, .plus, .minus => return error.Unreadable,
+            .blob => .{ .value = .{ .blob = try blobValue(self.arena, text) } },
+            else => return error.Unreadable,
         };
         try self.advance();
         // sqlite3 also accepts a sign in front of something that is not a number, and computes the
@@ -605,7 +613,7 @@ const Parser = struct {
                 .left_paren => depth += 1,
                 .right_paren => depth -= 1,
                 .semicolon => return error.Unreadable,
-                .word, .quoted, .number, .comma, .plus, .minus, .other => {},
+                else => {},
             }
         }
     }
@@ -614,8 +622,24 @@ const Parser = struct {
         return self.current == null or self.isTag(.semicolon);
     }
 
+    /// Reads the mark of a variable, such as `:`, as a token of its own, and its name or number as
+    /// the next one. sqlite3 stores no statement with a variable in it, so this matters only for
+    /// broken files: parentheses in a name count when matching parentheses.
     fn advance(self: *Parser) error{Unreadable}!void {
-        self.current = try self.tokenizer.next();
+        const tokenizer = &self.tokenizer;
+        tokenizer.skipBlank();
+        const start = tokenizer.index;
+        const rest = tokenizer.source[start..];
+        if (rest.len > 0) switch (rest[0]) {
+            '?', '$', '@', '#', ':' => {
+                if (rest[0] != '?' and !isWordByte(if (rest.len > 1) rest[1] else null)) return error.Unreadable;
+                tokenizer.index += 1;
+                self.current = .{ .tag = .variable, .start = start, .end = tokenizer.index };
+                return;
+            },
+            else => {},
+        };
+        self.current = try tokenizer.next();
     }
 
     fn expect(self: *Parser, tag: Tag) error{Unreadable}!void {
@@ -685,40 +709,8 @@ fn normalizeType(arena: Allocator, raw: []const u8) Allocator.Error!Type {
     return .{ .text = try dequote(arena, text), .is_integer = false };
 }
 
-/// The value of a number token. Returns null for a hexadecimal number that does not fit in 64 bits,
-/// because even in sqlite3 its value depends on how it is read. For a decimal integer that does not
-/// fit in 64 bits, puts its sign and digits in `digits`.
-fn numberValue(arena: Allocator, raw: []const u8, negative: bool, digits: *?[]const u8) (Allocator.Error || error{Unreadable})!?Value {
-    const is_hex = raw.len > 2 and std.ascii.toLower(raw[1]) == 'x';
-    var signed: std.ArrayList(u8) = .empty;
-    if (negative) try signed.append(arena, '-');
-    const sign_len = signed.items.len;
-    for (raw, 0..) |byte, i| {
-        if (byte != '_') {
-            try signed.append(arena, byte);
-            continue;
-        }
-        // `_` can only be written between two digits.
-        const isDigit = if (is_hex) &std.ascii.isHex else &std.ascii.isDigit;
-        if (i == 0 or i + 1 == raw.len or !isDigit(raw[i - 1]) or !isDigit(raw[i + 1])) return error.Unreadable;
-    }
-    const text = signed.items;
-    if (is_hex) {
-        const bits = std.fmt.parseInt(u64, text[sign_len + 2 ..], 16) catch return null;
-        const integer: i64 = @bitCast(bits);
-        return .{ .integer = if (negative) std.math.negate(integer) catch return null else integer };
-    }
-    if (std.mem.findAny(u8, text, ".eE") == null) {
-        // An integer that does not fit becomes a real number.
-        if (std.fmt.parseInt(i64, text, 10)) |integer| return .{ .integer = integer } else |_| {}
-        digits.* = text;
-    }
-    return .{ .real = real_text.parse(text) catch return error.Unreadable };
-}
-
 /// The content of a token of the form `x'00'`.
 fn blobValue(arena: Allocator, raw: []const u8) (Allocator.Error || error{Unreadable})![]const u8 {
-    if (raw.len < 3 or std.ascii.toLower(raw[0]) != 'x') return error.Unreadable; // Some other symbol.
     const hex = raw[2 .. raw.len - 1];
     return std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex) catch return error.Unreadable;
 }
@@ -919,6 +911,28 @@ test "create_table: any bytes give columns or nothing" {
     }
     try testing.expect(readable > 100);
     try testing.expect(readable < rounds - 100);
+}
+
+test "create_table: variables in skipped expressions are matched up by their characters" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "? = ?1 OR :a = @b OR #c = $d" },
+        .{ true, "$a(b)" },
+        .{ true, "$a(b c)" },
+        .{ true, "$$a" },
+        .{ true, "a > 1__0" },
+        .{ false, "$a(()" },
+        .{ false, "$a::b" },
+        .{ false, "$::a" },
+        .{ false, "?1a" },
+        .{ false, ": a" },
+        .{ false, "a ! b" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        const sql = try std.fmt.allocPrint(arena.allocator(), "CREATE TABLE t(a CHECK ({s}), b)", .{case[1]});
+        try testing.expectEqual(case[0], try parse(arena.allocator(), sql) != null);
+    }
 }
 
 test "create_table: running out of memory is reported" {
