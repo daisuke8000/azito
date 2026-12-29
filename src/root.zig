@@ -54,6 +54,8 @@ pub const read_start = @import("read_start.zig");
 pub const real_text = @import("real_text.zig");
 /// Splits the content of a row into values.
 pub const record = @import("record.zig");
+/// Finds what the names in a `SELECT` statement stand for.
+pub const resolve = @import("resolve.zig");
 /// Reads `sqlite_schema`.
 pub const schema = @import("schema.zig");
 /// Reads SQL expressions into trees.
@@ -93,6 +95,7 @@ test {
     _ = @import("read_start.zig");
     _ = @import("real_text.zig");
     _ = @import("record.zig");
+    _ = @import("resolve.zig");
     _ = @import("schema.zig");
     _ = @import("sql_expression.zig");
     _ = @import("sql_select.zig");

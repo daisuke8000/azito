@@ -46,6 +46,9 @@ pub const Column = struct {
     /// and empty if it is written as `""`.
     declared_type: ?[]const u8,
     affinity: Affinity,
+    /// The name in the last `COLLATE` of the column, as it is written. Upper and lower case mean the
+    /// same. Whether there is such a collation is not checked.
+    collation: []const u8 = "BINARY",
     /// Whether NULL is refused. Besides columns declared `NOT NULL`, this is the case for primary
     /// key columns of a `WITHOUT ROWID` or `STRICT` table, unless the column is an alias of the
     /// rowid.
@@ -194,7 +197,6 @@ const Parser = struct {
 
     const Detail = struct {
         is_integer: bool,
-        collation: []const u8 = "BINARY",
     };
 
     const Error = Allocator.Error || error{Unreadable};
@@ -273,7 +275,7 @@ const Parser = struct {
         // The name of a collation is converted to a number only once for each place it is written.
         var collations: std.StringHashMapUnmanaged(usize) = .empty;
         const column_collations = try self.arena.alloc(usize, self.columns.items.len);
-        for (column_collations, self.details.items) |*number, detail| number.* = try self.collationNumber(&collations, detail.collation);
+        for (column_collations, self.columns.items) |*number, column| number.* = try self.collationNumber(&collations, column.collation);
         var seen: std.AutoHashMapUnmanaged(struct { column: usize, collation: usize }, void) = .empty;
         var primary_key: std.ArrayList(usize) = .empty;
         for (terms) |term| {
@@ -322,11 +324,10 @@ const Parser = struct {
         });
         try self.details.append(self.arena, .{ .is_integer = column_type.is_integer });
         const column = &self.columns.items[self.columns.items.len - 1];
-        const detail = &self.details.items[self.details.items.len - 1];
-        while (!self.isTag(.comma) and !self.isTag(.right_paren)) try self.columnConstraint(column, detail);
+        while (!self.isTag(.comma) and !self.isTag(.right_paren)) try self.columnConstraint(column);
     }
 
-    fn columnConstraint(self: *Parser, column: *Column, detail: *Detail) Error!void {
+    fn columnConstraint(self: *Parser, column: *Column) Error!void {
         if (try self.takeWord("CONSTRAINT")) {
             _ = try self.name();
         } else if (try self.takeWord("PRIMARY")) {
@@ -355,7 +356,7 @@ const Parser = struct {
             column.default_digits = null;
             column.default = try self.defaultValue(&column.default_digits);
         } else if (try self.takeWord("COLLATE")) {
-            detail.collation = try self.name();
+            column.collation = try self.name();
         } else if (try self.takeWord("REFERENCES")) {
             try self.references();
         } else if (try self.takeWord("DEFERRABLE")) {
@@ -1037,6 +1038,24 @@ test "create_table: repeated key columns are dropped only without a rowid and wi
         const definition = (try parse(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "CREATE TABLE t({s}", .{case.sql}))).?;
         try testing.expectEqualSlices(usize, case.key, definition.primary_key);
         try testing.expectEqualSlices(usize, case.record, definition.record_columns);
+    }
+}
+
+test "create_table: the last COLLATE of a column is its collation" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "BINARY", "" },
+        .{ "NoCase", "TEXT COLLATE NoCase NOT NULL" },
+        .{ "nocase", "COLLATE rtrim DEFAULT 'COLLATE x' COLLATE \"nocase\"" },
+        .{ "BINARY", "DEFAULT ('a' COLLATE nocase) CHECK (c = 'a' COLLATE nocase)" },
+    }) |case| {
+        errdefer std.debug.print("column: {s}\n", .{case[1]});
+        // A collation in the primary key belongs only to the key.
+        const sql = try std.fmt.allocPrint(arena.allocator(), "CREATE TABLE t(c {s}, z COLLATE x, PRIMARY KEY(c COLLATE y))", .{case[1]});
+        const columns = (try parse(arena.allocator(), sql)).?.columns;
+        try testing.expectEqualStrings(case[0], columns[0].collation);
+        try testing.expectEqualStrings("x", columns[1].collation);
     }
 }
 
