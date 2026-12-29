@@ -56,20 +56,47 @@ pub fn cast(arena: Allocator, value: Value, target: Affinity) Allocator.Error!Va
             .text, .blob => |bytes| bytes,
             .integer, .real => try numberText(arena, value),
         } },
-        .integer, .numeric, .real => {},
+        .integer => return .{ .integer = toInteger(value) },
+        .real => return .{ .real = toReal(value) },
+        .numeric => return switch (value) {
+            .null => unreachable,
+            .integer, .real => value,
+            .text, .blob => |bytes| if (Number.read(bytes)) |number| number.toNumeric() else .{ .integer = 0 },
+        },
     }
-    const number: ?Number = switch (value) {
+}
+
+/// The integer that `CAST` and the bit operators make from `value`. Drops the fraction, and beyond
+/// 64 bits gives the nearest limit. `value` must be neither NULL nor NaN.
+pub fn toInteger(value: Value) i64 {
+    return switch (value) {
         .null => unreachable,
-        .integer => |integer| return if (target == .real) .{ .real = @floatFromInt(integer) } else value,
-        .real => |real| return if (target == .integer) .{ .integer = std.math.lossyCast(i64, real) } else value,
-        .text, .blob => |bytes| .read(bytes),
+        .integer => |integer| integer,
+        .real => |real| std.math.lossyCast(i64, real),
+        .text, .blob => |bytes| if (Number.read(bytes)) |number| number.leadingInteger() else 0,
     };
-    return switch (target) {
-        .text, .blob => unreachable,
-        .integer => .{ .integer = if (number) |found| found.leadingInteger() else 0 },
-        .real => .{ .real = if (number) |found| found.toReal() else 0 },
-        .numeric => if (number) |found| found.toNumeric() else .{ .integer = 0 },
+}
+
+/// The real number that `CAST` and arithmetic make from `value`, which must not be NULL.
+pub fn toReal(value: Value) f64 {
+    return switch (value) {
+        .null => unreachable,
+        .integer => |integer| @floatFromInt(integer),
+        .real => |real| real,
+        .text, .blob => |bytes| if (Number.read(bytes)) |number| number.toReal() else 0,
     };
+}
+
+/// The number that arithmetic reads from the start of `text`. Text without a number counts as the
+/// integer 0. Unlike `CAST(... AS NUMERIC)`, this keeps a number with a decimal point or an exponent
+/// a real number.
+pub fn leadingNumber(text: []const u8) Value {
+    const number = Number.read(text) orelse return .{ .integer = 0 };
+    // Before a NUL, sqlite3 reads an integer as a real number.
+    if (!number.endsAtNul()) {
+        if (number.toInteger()) |integer| return .{ .integer = integer };
+    }
+    return .{ .real = number.toReal() };
 }
 
 /// The text that sqlite3 makes from a number. `value` must be an integer, or a real number other
@@ -89,7 +116,7 @@ pub fn wholeNumber(text: []const u8) ?Value {
     const number = Number.read(text) orelse return null;
     const rest = std.mem.trimStart(u8, number.rest, whitespace);
     // sqlite3 ignores a NUL and all that follows.
-    const ends_at_nul = rest.len > 0 and rest[0] == 0;
+    const ends_at_nul = number.endsAtNul();
     if (rest.len > 0 and !ends_at_nul) return null;
     if (number.toInteger()) |integer| {
         // Before a NUL, sqlite3 reads an integer as a real number, but `-0` does not become -0.0.
@@ -133,6 +160,12 @@ const Number = struct {
             if (exponent_end > exponent) end = exponent_end;
         }
         return .{ .text = text[0..end], .is_integer = end == whole_end, .rest = text[end..] };
+    }
+
+    /// Whether a NUL follows, possibly after white space.
+    fn endsAtNul(self: Number) bool {
+        const rest = std.mem.trimStart(u8, self.rest, whitespace);
+        return rest.len > 0 and rest[0] == 0;
     }
 
     /// Returns null if this is not an integer or does not fit in 64 bits.
@@ -280,6 +313,32 @@ test "convert: CAST reads the number at the start of text and blobs" {
             try expectSame(.{ .real = real }, try cast(arena.allocator(), value, .real));
             try expectSame(numeric, try cast(arena.allocator(), value, .numeric));
         }
+    }
+}
+
+test "convert: arithmetic keeps the type of the number at the start of text" {
+    for ([_]struct { []const u8, Value }{
+        .{ "12abc", .{ .integer = 12 } },
+        .{ " 12 x", .{ .integer = 12 } },
+        .{ "12e", .{ .integer = 12 } },
+        .{ "12.", .{ .real = 12 } },
+        .{ "1e2", .{ .real = 100 } },
+        .{ "-0", .{ .integer = 0 } },
+        .{ "-0.0x", .{ .real = -0.0 } },
+        .{ "12\x00", .{ .real = 12 } },
+        .{ "12 \x00x", .{ .real = 12 } },
+        .{ "12x\x00", .{ .integer = 12 } },
+        .{ "-0\x00", .{ .real = -0.0 } },
+        .{ "9223372036854775807", max },
+        .{ "9223372036854775808x", .{ .real = 0x1p63 } },
+        .{ "-9223372036854775808", min },
+        .{ "abc", .{ .integer = 0 } },
+        .{ "\x00", .{ .integer = 0 } },
+        .{ ".", .{ .integer = 0 } },
+        .{ "", .{ .integer = 0 } },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case[0]});
+        try expectSame(case[1], leadingNumber(case[0]));
     }
 }
 
