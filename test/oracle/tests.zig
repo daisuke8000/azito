@@ -34,6 +34,7 @@ test {
     _ = @import("page_walk_tests.zig");
     _ = @import("pager_tests.zig");
     _ = @import("record_tests.zig");
+    _ = @import("resolve_tests.zig");
     _ = @import("schema_gen_tests.zig");
     _ = @import("schema_tests.zig");
     _ = @import("seeds.zig");

@@ -356,6 +356,46 @@ test "definition: odd ways to write constraints give the keys, defaults, records
     }.run);
 }
 
+test "definition: every column has the collation of sqlite3" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}\n", .{log.written()});
+            var script: Io.Writer.Allocating = .init(arena);
+            for (try schema_gen.generate(arena, 0, schema_tests.statement_count)) |statement| try script.writer.print("{s};\n", .{statement.sql});
+            try script.writer.writeAll(
+                \\CREATE TABLE odd(a COLLATE rtrim DEFAULT 'COLLATE binary' COLLATE "NoCase", b COLLATE [Rtrim] /* COLLATE nocase */ NOT NULL,
+                \\ c DEFAULT ('a' COLLATE nocase), d AS (a COLLATE nocase), e AS (a) COLLATE 'nocase', PRIMARY KEY(c COLLATE nocase, a COLLATE binary));
+                \\ALTER TABLE odd ADD COLUMN f COLLATE nocase;
+                \\
+            );
+            const subject: Subject = try .create(arena, space, sqlite3, "collation.db", script.written(), &log.writer);
+
+            // Only an index tells the collation of a column that it takes over.
+            var indexes: Io.Writer.Allocating = .init(arena);
+            var actual: Io.Writer.Allocating = .init(arena);
+            var others: usize = 0;
+            try indexes.writer.writeAll("BEGIN;\n");
+            for (subject.tables, 0..) |table, number| {
+                for (table.definition.columns, 0..) |column, i| {
+                    try indexes.writer.print("CREATE INDEX \"collation {0d} {1d}\" ON {2s}({3s});\nSELECT {0d}, {1d}, upper(coll) FROM pragma_index_xinfo('collation {0d} {1d}') WHERE seqno = 0;\n", .{
+                        number, i, try dump.quoteName(arena, table.name), try dump.quoteName(arena, column.name),
+                    });
+                    const collation = try std.ascii.allocUpperString(arena, column.collation);
+                    if (!std.mem.eql(u8, collation, "BINARY")) others += 1;
+                    try actual.writer.print("{d}|{d}|{s}\n", .{ number, i, collation });
+                }
+            }
+            try indexes.writer.writeAll("ROLLBACK;\n");
+            try dump.compare(try subject.query(indexes.written()), actual.written(), &log.writer);
+            try testing.expect(others > 100);
+        }
+    }.run);
+}
+
 test "definition: only a virtual table is marked as virtual" {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {

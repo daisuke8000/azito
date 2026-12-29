@@ -59,6 +59,15 @@ pub const Name = struct {
     schema: ?Identifier = null,
     table: ?Identifier = null,
     column: Identifier,
+
+    /// Writes the name as SQL, with quotes where there were some.
+    pub fn format(self: Name, out: *Io.Writer) Io.Writer.Error!void {
+        for ([_]?Identifier{ self.schema, self.table }) |part| {
+            try writeIdentifier(out, part orelse continue);
+            try out.writeByte('.');
+        }
+        try writeIdentifier(out, self.column);
+    }
 };
 
 /// An operator with one operand.
@@ -181,174 +190,176 @@ pub const MatchOperator = enum {
     }
 };
 
-/// One node of the tree, with everything below it. `parse` makes no tree deeper than `max_depth`, so
-/// it is safe to walk one by recursion.
-pub const Expression = union(enum) {
-    null,
-    /// The text of the number, without a sign. Whether 9223372036854775808 is an integer, and
-    /// whether a hexadecimal number is too big, depends on a `negate` right above it, so
-    /// `sql_token.readNumber` has to read it together with that.
-    number: []const u8,
-    text: []const u8,
-    blob: []const u8,
-    name: Name,
-    unary: Unary,
-    binary: Binary,
-    match: Match,
-    between: Between,
-    in: In,
-    case: Case,
-    collate: Collate,
-    cast: Cast,
-    call: Call,
+/// The expression as it is written. `parse` makes no tree deeper than `max_depth`, so it is safe to
+/// walk one by recursion.
+pub const Expression = Tree(Name);
 
-    /// An operator and its operand.
-    pub const Unary = struct {
-        operator: UnaryOperator,
-        operand: *const Expression,
-    };
+/// One node of a tree, with everything below it. `Leaf` is what a name is in this tree. It has a
+/// `format` that writes it as SQL.
+pub fn Tree(comptime Leaf: type) type {
+    return union(enum) {
+        null,
+        /// The text of the number, without a sign. Whether 9223372036854775808 is an integer, and
+        /// whether a hexadecimal number is too big, depends on a `negate` right above it, so
+        /// `sql_token.readNumber` has to read it together with that.
+        number: []const u8,
+        text: []const u8,
+        blob: []const u8,
+        name: Leaf,
+        unary: Unary,
+        binary: Binary,
+        match: Match,
+        between: Between,
+        in: In,
+        case: Case,
+        collate: Collate,
+        cast: Cast,
+        call: Call,
 
-    /// An operator and its operands.
-    pub const Binary = struct {
-        operator: BinaryOperator,
-        left: *const Expression,
-        right: *const Expression,
-    };
-
-    /// `value LIKE pattern ESCAPE escape`. `NOT LIKE` is a `not` above it.
-    pub const Match = struct {
-        operator: MatchOperator,
-        value: *const Expression,
-        pattern: *const Expression,
-        /// null if there is no `ESCAPE`.
-        escape: ?*const Expression,
-    };
-
-    /// `value BETWEEN lower AND upper`. `NOT BETWEEN` is a `not` above it.
-    pub const Between = struct {
-        value: *const Expression,
-        lower: *const Expression,
-        upper: *const Expression,
-    };
-
-    /// `value IN (items)`. `NOT IN` is a `not` above it.
-    pub const In = struct {
-        value: *const Expression,
-        /// If there are none, the result is 0 even if `value` is NULL. sqlite3 then does not compute
-        /// `value`, and does not even look up its names unless there is a function in it.
-        items: []const Expression,
-    };
-
-    /// `CASE operand WHEN when THEN then ELSE otherwise END`
-    pub const Case = struct {
-        /// null if a `WHEN` follows the `CASE` directly. Each `when` is then a condition, not a value to
-        /// compare with.
-        operand: ?*const Expression,
-        /// There is at least one.
-        branches: []const Branch,
-        /// null if there is no `ELSE`. The result is then NULL if no branch is taken.
-        otherwise: ?*const Expression,
-
-        /// `WHEN when THEN then`
-        pub const Branch = struct {
-            when: Expression,
-            then: Expression,
+        /// An operator and its operand.
+        pub const Unary = struct {
+            operator: UnaryOperator,
+            operand: *const Self,
         };
-    };
 
-    /// `operand COLLATE collation`
-    pub const Collate = struct {
-        operand: *const Expression,
-        collation: []const u8,
-    };
+        /// An operator and its operands.
+        pub const Binary = struct {
+            operator: BinaryOperator,
+            left: *const Self,
+            right: *const Self,
+        };
 
-    /// `CAST(operand AS type_name)`
-    pub const Cast = struct {
-        operand: *const Expression,
-        /// `Affinity.ofType` tells what to convert to. Empty if no type is written.
-        type_name: []const u8,
-    };
+        /// `value LIKE pattern ESCAPE escape`. `NOT LIKE` is a `not` above it.
+        pub const Match = struct {
+            operator: MatchOperator,
+            value: *const Self,
+            pattern: *const Self,
+            /// null if there is no `ESCAPE`.
+            escape: ?*const Self,
+        };
 
-    /// A function call. Whether there is such a function, and whether it takes these arguments, is not
-    /// checked.
-    pub const Call = struct {
-        name: Identifier,
-        arguments: []const Expression = &.{},
-        /// Whether there is a `*` in place of the arguments.
-        has_star: bool = false,
-        /// Whether there is a `DISTINCT` before the arguments.
-        is_distinct: bool = false,
-    };
+        /// `value BETWEEN lower AND upper`. `NOT BETWEEN` is a `not` above it.
+        pub const Between = struct {
+            value: *const Self,
+            lower: *const Self,
+            upper: *const Self,
+        };
 
-    /// Writes SQL that reads back as the same tree, whatever the precedence is, because every
-    /// operator is in parentheses with its operands.
-    pub fn format(self: *const Expression, out: *Io.Writer) Io.Writer.Error!void {
-        switch (self.*) {
-            .null => try out.writeAll("NULL"),
-            .number => |digits| try out.writeAll(digits),
-            .text => |text| try writeQuoted(out, '\'', text),
-            .blob => |bytes| try out.print("X'{X}'", .{bytes}),
-            .name => |name| {
-                for ([_]?Identifier{ name.schema, name.table }) |part| {
-                    try writeIdentifier(out, part orelse continue);
-                    try out.writeByte('.');
-                }
-                try writeIdentifier(out, name.column);
-            },
-            .unary => |unary| switch (unary.operator) {
-                .not => try out.print("(NOT {f})", .{unary.operand}),
-                .negate => try out.print("(-{f})", .{unary.operand}),
-                .plus => try out.print("(+{f})", .{unary.operand}),
-                .bit_not => try out.print("(~{f})", .{unary.operand}),
-                .is_null => try out.print("({f} ISNULL)", .{unary.operand}),
-                .not_null => try out.print("({f} NOTNULL)", .{unary.operand}),
-            },
-            .binary => |binary| try out.print("({f} {s} {f})", .{ binary.left, binary.operator.symbol(), binary.right }),
-            .match => |match| {
-                try out.print("({f} {s} {f}", .{ match.value, match.operator.symbol(), match.pattern });
-                if (match.escape) |escape| try out.print(" ESCAPE {f}", .{escape});
-                try out.writeByte(')');
-            },
-            .between => |between| try out.print("({f} BETWEEN {f} AND {f})", .{ between.value, between.lower, between.upper }),
-            .in => |in| {
-                try out.print("({f} IN (", .{in.value});
-                try writeList(out, in.items);
-                try out.writeAll("))");
-            },
-            .case => |case| {
-                try out.writeAll("CASE");
-                if (case.operand) |operand| try out.print(" {f}", .{operand});
-                for (case.branches) |*branch| try out.print(" WHEN {f} THEN {f}", .{ &branch.when, &branch.then });
-                if (case.otherwise) |otherwise| try out.print(" ELSE {f}", .{otherwise});
-                try out.writeAll(" END");
-            },
-            .collate => |collate| {
-                try out.print("({f} COLLATE ", .{collate.operand});
-                try writeQuoted(out, '"', collate.collation);
-                try out.writeByte(')');
-            },
-            .cast => |cast| {
-                try out.print("CAST({f} AS ", .{cast.operand});
-                try writeQuoted(out, '"', cast.type_name);
-                try out.writeByte(')');
-            },
-            .call => |call| {
-                try writeIdentifier(out, call.name);
-                try out.writeByte('(');
-                if (call.is_distinct) try out.writeAll("DISTINCT ");
-                if (call.has_star) try out.writeByte('*');
-                try writeList(out, call.arguments);
-                try out.writeByte(')');
-            },
+        /// `value IN (items)`. `NOT IN` is a `not` above it.
+        pub const In = struct {
+            value: *const Self,
+            /// If there are none, the result is 0 even if `value` is NULL. sqlite3 then does not compute
+            /// `value`, and does not even look up its names unless there is a function in it.
+            items: []const Self,
+        };
+
+        /// `CASE operand WHEN when THEN then ELSE otherwise END`
+        pub const Case = struct {
+            /// null if a `WHEN` follows the `CASE` directly. Each `when` is then a condition, not a value to
+            /// compare with.
+            operand: ?*const Self,
+            /// There is at least one.
+            branches: []const Branch,
+            /// null if there is no `ELSE`. The result is then NULL if no branch is taken.
+            otherwise: ?*const Self,
+
+            /// `WHEN when THEN then`
+            pub const Branch = struct {
+                when: Self,
+                then: Self,
+            };
+        };
+
+        /// `operand COLLATE collation`
+        pub const Collate = struct {
+            operand: *const Self,
+            collation: []const u8,
+        };
+
+        /// `CAST(operand AS type_name)`
+        pub const Cast = struct {
+            operand: *const Self,
+            /// `Affinity.ofType` tells what to convert to. Empty if no type is written.
+            type_name: []const u8,
+        };
+
+        /// A function call. Whether there is such a function, and whether it takes these arguments, is not
+        /// checked.
+        pub const Call = struct {
+            name: Identifier,
+            arguments: []const Self = &.{},
+            /// Whether there is a `*` in place of the arguments.
+            has_star: bool = false,
+            /// Whether there is a `DISTINCT` before the arguments.
+            is_distinct: bool = false,
+        };
+
+        /// Writes SQL that reads back as the same tree, whatever the precedence is, because every
+        /// operator is in parentheses with its operands.
+        pub fn format(self: *const Self, out: *Io.Writer) Io.Writer.Error!void {
+            switch (self.*) {
+                .null => try out.writeAll("NULL"),
+                .number => |digits| try out.writeAll(digits),
+                .text => |text| try writeQuoted(out, '\'', text),
+                .blob => |bytes| try out.print("X'{X}'", .{bytes}),
+                .name => |name| try name.format(out),
+                .unary => |unary| switch (unary.operator) {
+                    .not => try out.print("(NOT {f})", .{unary.operand}),
+                    .negate => try out.print("(-{f})", .{unary.operand}),
+                    .plus => try out.print("(+{f})", .{unary.operand}),
+                    .bit_not => try out.print("(~{f})", .{unary.operand}),
+                    .is_null => try out.print("({f} ISNULL)", .{unary.operand}),
+                    .not_null => try out.print("({f} NOTNULL)", .{unary.operand}),
+                },
+                .binary => |binary| try out.print("({f} {s} {f})", .{ binary.left, binary.operator.symbol(), binary.right }),
+                .match => |match| {
+                    try out.print("({f} {s} {f}", .{ match.value, match.operator.symbol(), match.pattern });
+                    if (match.escape) |escape| try out.print(" ESCAPE {f}", .{escape});
+                    try out.writeByte(')');
+                },
+                .between => |between| try out.print("({f} BETWEEN {f} AND {f})", .{ between.value, between.lower, between.upper }),
+                .in => |in| {
+                    try out.print("({f} IN (", .{in.value});
+                    try writeList(out, in.items);
+                    try out.writeAll("))");
+                },
+                .case => |case| {
+                    try out.writeAll("CASE");
+                    if (case.operand) |operand| try out.print(" {f}", .{operand});
+                    for (case.branches) |*branch| try out.print(" WHEN {f} THEN {f}", .{ &branch.when, &branch.then });
+                    if (case.otherwise) |otherwise| try out.print(" ELSE {f}", .{otherwise});
+                    try out.writeAll(" END");
+                },
+                .collate => |collate| {
+                    try out.print("({f} COLLATE ", .{collate.operand});
+                    try writeQuoted(out, '"', collate.collation);
+                    try out.writeByte(')');
+                },
+                .cast => |cast| {
+                    try out.print("CAST({f} AS ", .{cast.operand});
+                    try writeQuoted(out, '"', cast.type_name);
+                    try out.writeByte(')');
+                },
+                .call => |call| {
+                    try writeIdentifier(out, call.name);
+                    try out.writeByte('(');
+                    if (call.is_distinct) try out.writeAll("DISTINCT ");
+                    if (call.has_star) try out.writeByte('*');
+                    try writeList(out, call.arguments);
+                    try out.writeByte(')');
+                },
+            }
         }
-    }
-};
 
-fn writeList(out: *Io.Writer, items: []const Expression) Io.Writer.Error!void {
-    for (items, 0..) |*item, i| {
-        if (i > 0) try out.writeAll(", ");
-        try item.format(out);
-    }
+        fn writeList(out: *Io.Writer, items: []const Self) Io.Writer.Error!void {
+            for (items, 0..) |*item, i| {
+                if (i > 0) try out.writeAll(", ");
+                try item.format(out);
+            }
+        }
+
+        const Self = @This();
+    };
 }
 
 fn writeIdentifier(out: *Io.Writer, identifier: Identifier) Io.Writer.Error!void {
