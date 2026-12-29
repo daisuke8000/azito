@@ -1,15 +1,17 @@
-//! The functions of SQL that work on text, with the answers of sqlite3 3.55.
+//! The functions of SQL that work on text and numbers, with the answers of sqlite3 3.55.
 //!
 //! All text is UTF-8, and blobs are read as UTF-8 where a function needs text. Nothing is checked
 //! for being valid UTF-8. NaN counts as NULL, because sqlite3 stores it so.
 //!
-//! sqlite3 does not treat a NUL in the same way everywhere. `length`, `substr`, and the characters
-//! to trim end at the first one. The other functions take it as a character like any other.
+//! sqlite3 does not treat a NUL in the same way everywhere. `length`, `substr`, `quote`, and the
+//! characters to trim end at the first one. The other functions of text take it as a character like
+//! any other.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = @import("record.zig").Value;
 const convert = @import("convert.zig");
+const real_text = @import("real_text.zig");
 const testing = std.testing;
 
 /// The longest text or blob that sqlite3 makes, in bytes, unless it was built with another limit.
@@ -25,8 +27,11 @@ pub const FindError = error{
 
 /// The errors of calling a function.
 pub const CallError = Allocator.Error || error{
-    /// The result would be longer than `max_length`.
+    /// The result would be longer than `max_length`. sqlite3 also counts a few bytes that it needs
+    /// while it makes the result, so some functions refuse a result that is a little shorter.
     TooBig,
+    /// The result would be an integer that does not fit in 64 bits.
+    IntegerOverflow,
 };
 
 /// A function that SQL can call by name.
@@ -62,6 +67,11 @@ pub const table = [_]Function{
     .{ .name = "rtrim", .min_arguments = 1, .max_arguments = 2, .run = Trim(.{ .start = false, .end = true }).run },
     .{ .name = "replace", .min_arguments = 3, .max_arguments = 3, .run = replace },
     .{ .name = "instr", .min_arguments = 2, .max_arguments = 2, .run = instr },
+    .{ .name = "hex", .min_arguments = 1, .max_arguments = 1, .run = hex },
+    .{ .name = "quote", .min_arguments = 1, .max_arguments = 1, .run = quote },
+    .{ .name = "abs", .min_arguments = 1, .max_arguments = 1, .run = abs },
+    .{ .name = "round", .min_arguments = 1, .max_arguments = 2, .run = round },
+    .{ .name = "typeof", .min_arguments = 1, .max_arguments = 1, .run = typeOf },
 };
 
 /// Finds the function that a call with `argument_count` arguments means. The case of ASCII letters
@@ -180,6 +190,79 @@ fn instr(arena: Allocator, arguments: []const Value) CallError!Value {
     return .{ .integer = 0 };
 }
 
+/// Writes the bytes of the argument as hexadecimal digits. For a number, those are the bytes of its
+/// text. NULL gives an empty text.
+fn hex(arena: Allocator, arguments: []const Value) CallError!Value {
+    const bytes = try textOf(arena, arguments[0]) orelse "";
+    if (@as(u64, bytes.len) * 2 + 1 > max_length) return error.TooBig;
+    const out = try arena.alloc(u8, bytes.len * 2);
+    writeHex(out, bytes);
+    return .{ .text = out };
+}
+
+/// Writes the argument as SQL. NULL gives the text `NULL`. What follows a NUL in a text is lost.
+fn quote(arena: Allocator, arguments: []const Value) CallError!Value {
+    const value = arguments[0];
+    switch (value) {
+        .null => return .{ .text = "NULL" },
+        .integer => return .{ .text = try convert.numberText(arena, value) },
+        .real => |real| {
+            if (std.math.isNan(real)) return .{ .text = "NULL" };
+            // SQL has no word for infinity, but reads a number that is too large as it.
+            if (std.math.isInf(real)) return .{ .text = if (real < 0) "-9.0e+999" else "9.0e+999" };
+            return .{ .text = try convert.numberText(arena, value) };
+        },
+        .text => |bytes| {
+            const text = untilNul(bytes);
+            const len = @as(u64, text.len) + std.mem.countScalar(u8, text, '\'') + 2;
+            if (len + 1 > max_length) return error.TooBig;
+            const out = try arena.alloc(u8, @intCast(len));
+            out[0] = '\'';
+            _ = std.mem.replace(u8, text, "'", "''", out[1..]);
+            out[out.len - 1] = '\'';
+            return .{ .text = out };
+        },
+        .blob => |bytes| {
+            if (@as(u64, bytes.len) * 2 + 5 > max_length) return error.TooBig;
+            const out = try arena.alloc(u8, bytes.len * 2 + 3);
+            out[0..2].* = "X'".*;
+            writeHex(out[2 .. out.len - 1], bytes);
+            out[out.len - 1] = '\'';
+            return .{ .text = out };
+        },
+    }
+}
+
+/// `out` must be twice as long as `bytes`.
+fn writeHex(out: []u8, bytes: []const u8) void {
+    for (bytes, 0..) |byte, i| out[i * 2 ..][0..2].* = std.fmt.hex(byte);
+    for (out) |*digit| digit.* = std.ascii.toUpper(digit.*);
+}
+
+/// Removes the sign. Text and blobs always give a real number, even if they hold an integer.
+fn abs(arena: Allocator, arguments: []const Value) CallError!Value {
+    if (arguments[0] == .integer) {
+        const magnitude = @abs(arguments[0].integer);
+        return .{ .integer = std.math.cast(i64, magnitude) orelse return error.IntegerOverflow };
+    }
+    return .{ .real = @abs(try realOf(arena, arguments[0]) orelse return .null) };
+}
+
+/// Rounds to the number of decimal places in the second argument, or to none without it. Always
+/// gives a real number.
+fn round(arena: Allocator, arguments: []const Value) CallError!Value {
+    const places = if (arguments.len == 2) try integerOf(arena, arguments[1]) orelse return .null else 0;
+    const real = try realOf(arena, arguments[0]) orelse return .null;
+    // sqlite3 has these limits too.
+    return .{ .real = real_text.round(real, @intCast(std.math.clamp(places, 0, 30))) };
+}
+
+/// Names the type of the argument.
+fn typeOf(_: Allocator, arguments: []const Value) CallError!Value {
+    const is_nan = arguments[0] == .real and std.math.isNan(arguments[0].real);
+    return .{ .text = if (is_nan) "null" else @tagName(arguments[0]) };
+}
+
 /// The bytes of text and blobs, and the text of numbers. Returns null for NULL.
 fn textOf(arena: Allocator, value: Value) Allocator.Error!?[]const u8 {
     return switch (try convert.cast(arena, value, .text)) {
@@ -195,6 +278,15 @@ fn integerOf(arena: Allocator, value: Value) Allocator.Error!?i64 {
         .null => null,
         .integer => |integer| integer,
         .real, .text, .blob => unreachable,
+    };
+}
+
+/// The real number that `CAST` gives. Returns null for NULL.
+fn realOf(arena: Allocator, value: Value) Allocator.Error!?f64 {
+    return switch (try convert.cast(arena, value, .real)) {
+        .null => null,
+        .real => |real| real,
+        .integer, .text, .blob => unreachable,
     };
 }
 
@@ -415,6 +507,11 @@ test "functions: instr counts characters, and bytes only in two blobs" {
 
 test "functions: a NULL or NaN argument makes the result NULL" {
     for (&table) |*function| {
+        // These describe their argument, and NULL is as good as any other. Another test has their answers.
+        const describes = for ([_][]const u8{ "hex", "quote", "typeof" }) |name| {
+            if (std.mem.eql(u8, function.name, name)) break true;
+        } else false;
+        if (describes) continue;
         for (function.min_arguments..function.max_arguments + 1) |count| {
             for (0..count) |place| {
                 for ([_]Value{ .null, .{ .real = std.math.nan(f64) } }) |missing| {
@@ -430,4 +527,99 @@ test "functions: a NULL or NaN argument makes the result NULL" {
 test "functions: a result over the length limit is refused before it is made" {
     const text: Value = .{ .text = &@as([40_000]u8, @splat('a')) };
     try testing.expectError(error.TooBig, (try find("replace", 3)).call(testing.failing_allocator, &.{ text, .{ .text = "a" }, text }));
+}
+
+test "functions: the functions of numbers and types are found with the right number of arguments" {
+    for ([_]struct { []const u8, usize }{
+        .{ "HEX", 1 },
+        .{ "quote", 1 },
+        .{ "Abs", 1 },
+        .{ "round", 2 },
+        .{ "TypeOf", 1 },
+    }) |case| {
+        const name, const max = case;
+        for (0..4) |count| {
+            errdefer std.debug.print("{s} with {d} arguments\n", .{ name, count });
+            if (count < 1 or count > max) {
+                try testing.expectError(error.WrongArgumentCount, find(name, count));
+            } else {
+                try testing.expect(std.ascii.eqlIgnoreCase(name, (try find(name, count)).name));
+            }
+        }
+    }
+}
+
+test "functions: hex, quote and typeof describe NULL and NaN" {
+    for ([_]Value{ .null, .{ .real = std.math.nan(f64) } }) |missing| {
+        try expectCall(.{ .text = "" }, "hex", &.{missing});
+        try expectCall(.{ .text = "NULL" }, "quote", &.{missing});
+        try expectCall(.{ .text = "null" }, "typeof", &.{missing});
+    }
+}
+
+test "functions: hex writes the bytes of a text or blob, and of the text of a number" {
+    try expectCall(.{ .text = "6100C3A9" }, "hex", &.{.{ .text = "a\x00é" }});
+    try expectCall(.{ .text = "00FF" }, "hex", &.{.{ .blob = "\x00\xff" }});
+    try expectCall(.{ .text = "" }, "hex", &.{.{ .blob = "" }});
+    try expectCall(.{ .text = "323535" }, "hex", &.{.{ .integer = 255 }});
+    try expectCall(.{ .text = "2D312E35" }, "hex", &.{.{ .real = -1.5 }});
+}
+
+test "functions: quote writes a value as SQL" {
+    for ([_]struct { Value, []const u8 }{
+        .{ min_integer, "-9223372036854775808" },
+        .{ .{ .real = 1 }, "1.0" },
+        .{ .{ .real = -0.0 }, "0.0" },
+        .{ .{ .real = 0.30000000000000004 }, "0.30000000000000004" },
+        .{ .{ .real = std.math.inf(f64) }, "9.0e+999" },
+        .{ .{ .real = -std.math.inf(f64) }, "-9.0e+999" },
+        .{ .{ .text = "" }, "''" },
+        .{ .{ .text = "it's é" }, "'it''s é'" },
+        .{ .{ .text = "''" }, "''''''" },
+        .{ .{ .text = "a\x00'b" }, "'a'" },
+        .{ .{ .blob = "" }, "X''" },
+        .{ .{ .blob = "\x00\xff'" }, "X'00FF27'" },
+    }) |case| try expectCall(.{ .text = case[1] }, "quote", &.{case[0]});
+}
+
+test "functions: abs keeps an integer and refuses the smallest one" {
+    try expectCall(max_integer, "abs", &.{.{ .integer = -std.math.maxInt(i64) }});
+    try expectCall(.{ .integer = 0 }, "abs", &.{.{ .integer = 0 }});
+    try expectCall(.{ .real = 1.5 }, "abs", &.{.{ .real = -1.5 }});
+    try expectCall(.{ .real = 2 }, "abs", &.{.{ .text = "-2" }});
+    try expectCall(.{ .real = 0 }, "abs", &.{.{ .text = "abc" }});
+    try expectCall(.{ .real = 2 }, "abs", &.{.{ .blob = " -2x" }});
+    try expectCall(.{ .real = 0x1p63 }, "abs", &.{.{ .text = "-9223372036854775808" }});
+    try testing.expectError(error.IntegerOverflow, (try find("abs", 1)).call(testing.failing_allocator, &.{min_integer}));
+}
+
+test "functions: round takes from 0 to 30 places and gives a real number" {
+    try expectCall(.{ .real = 5 }, "round", &.{.{ .integer = 5 }});
+    try expectCall(.{ .real = 3 }, "round", &.{.{ .real = 2.5 }});
+    try expectCall(.{ .real = 1.3 }, "round", &.{ .{ .text = "1.25x" }, .{ .blob = "1" } });
+    try expectCall(.{ .real = 1.5 }, "round", &.{ .{ .real = 1.5 }, .{ .real = 1.9 } });
+    try expectCall(.{ .real = 2 }, "round", &.{ .{ .real = 1.5 }, .{ .integer = -1 } });
+    try expectCall(.{ .real = 2 }, "round", &.{ .{ .real = 1.5 }, min_integer });
+    try expectCall(.{ .real = 0 }, "round", &.{ .{ .real = 1e-40 }, max_integer });
+    try expectCall(.null, "round", &.{ .{ .integer = 1 }, .null });
+}
+
+test "functions: typeof names the type" {
+    try expectCall(.{ .text = "integer" }, "typeof", &.{.{ .integer = 1 }});
+    try expectCall(.{ .text = "real" }, "typeof", &.{.{ .real = 1 }});
+    try expectCall(.{ .text = "text" }, "typeof", &.{.{ .text = "1" }});
+    try expectCall(.{ .text = "blob" }, "typeof", &.{.{ .blob = "1" }});
+}
+
+test "functions: hex and quote refuse a blob whose digits would be over the length limit" {
+    // Only the lengths are looked at, never the bytes.
+    const start: [*]const u8 = "";
+    const refused = [_]struct { []const u8, usize }{ .{ "hex", 500_000_000 }, .{ "quote", 499_999_998 } };
+    for (refused) |case| {
+        const name, const len = case;
+        const function = try find(name, 1);
+        try testing.expectError(error.TooBig, function.call(testing.failing_allocator, &.{.{ .blob = start[0..len] }}));
+        // One byte less is accepted, and gets as far as asking for memory.
+        try testing.expectError(error.OutOfMemory, function.call(testing.failing_allocator, &.{.{ .blob = start[0 .. len - 1] }}));
+    }
 }

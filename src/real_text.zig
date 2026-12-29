@@ -81,6 +81,22 @@ pub fn format(arena: Allocator, real: f64) Allocator.Error![]const u8 {
     return out.items;
 }
 
+/// Rounds `real` to `places` digits after the decimal point, and halves away from zero. sqlite3
+/// rounds the digits of an approximation, so its result can differ from rounding the exact value.
+/// The result is never -0.0. NaN must not be passed.
+pub fn round(real: f64, places: u8) f64 {
+    // From here on, the only digits after the point are zeros.
+    if (@abs(real) > 0x1p52) return real;
+    if (real == 0) return 0;
+    const wide: Decimal = .widen(@abs(real));
+    const dropped_len = @max(0, -wide.exponent - places);
+    // If the power does not fit in 64 bits, all the digits are too far behind the last place.
+    const unit = std.math.powi(u64, 10, @intCast(dropped_len)) catch return 0;
+    const significand = (wide.significand + unit / 2) / unit;
+    if (significand == 0) return 0;
+    return std.math.copysign(scaled(significand, wide.exponent + dropped_len), real);
+}
+
 /// `significand * 10^exponent`.
 const Decimal = struct {
     significand: u64,
@@ -220,6 +236,40 @@ test "real_text: any real has text that reads back almost as itself" {
         try testing.expect(text.len <= 24);
         const read = try std.fmt.parseFloat(f64, text);
         try testing.expect(@abs(@as(i64, @bitCast(read)) -% @as(i64, @bitCast(real))) <= 1);
+    }
+}
+
+test "real_text: rounding goes by the decimal digits of sqlite3" {
+    for ([_]struct { f64, u8, f64 }{
+        .{ 2.5, 0, 3 },
+        .{ -2.5, 0, -3 },
+        // Adding 0.5 to this gives 1.0.
+        .{ 0.49999999999999994, 0, 0 },
+        // These are a little less than they look.
+        .{ 1.005, 2, 1 },
+        .{ 2.675, 2, 2.67 },
+        .{ 0.15, 1, 0.1 },
+        .{ 0.25, 1, 0.3 },
+        .{ 99.96, 1, 100 },
+        .{ 0.96, 0, 1 },
+        .{ 0.30000000000000004, 17, 0.30000000000000004 },
+        .{ 0.30000000000000004, 16, 0.3 },
+        .{ 123.456, 30, 123.456 },
+        .{ 1e-20, 25, 1e-20 },
+        .{ 6e-31, 30, 1e-30 },
+        .{ 4e-31, 30, 0 },
+        .{ std.math.floatTrueMin(f64), 30, 0 },
+        // Both ends of the range where there is something to round.
+        .{ 0x1p52 - 0.5, 0, 0x1p52 },
+        .{ 0x1p52 + 1, 0, 0x1p52 + 1 },
+        .{ -std.math.floatMax(f64), 2, -std.math.floatMax(f64) },
+        .{ std.math.inf(f64), 2, std.math.inf(f64) },
+        .{ -0.0, 0, 0 },
+        .{ -0.04, 1, 0 },
+    }) |case| {
+        const real, const places, const expected = case;
+        errdefer std.debug.print("{d} to {d} places\n", .{ real, places });
+        try testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(round(real, places))));
     }
 }
 
