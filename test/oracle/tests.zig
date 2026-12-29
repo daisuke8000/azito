@@ -17,6 +17,7 @@ test {
     _ = oracle;
     _ = @import("check_tests.zig");
     _ = @import("compare_tests.zig");
+    _ = @import("convert_tests.zig");
     _ = @import("cursor_tests.zig");
     _ = @import("data_gen_tests.zig");
     _ = @import("database_tests.zig");

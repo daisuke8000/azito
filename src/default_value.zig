@@ -7,8 +7,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Affinity = @import("create_table.zig").Affinity;
 const Column = @import("create_table.zig").Column;
+const convert = @import("convert.zig");
 const create_table = @import("create_table.zig");
-const real_text = @import("real_text.zig");
 const Value = @import("record.zig").Value;
 const testing = std.testing;
 
@@ -30,61 +30,15 @@ pub fn missingValue(arena: Allocator, column: Column) Error!Value {
         .blob => value,
         .text => switch (value) {
             .null, .text, .blob => value,
-            .integer => |integer| .{ .text = try std.fmt.allocPrint(arena, "{d}", .{integer}) },
-            .real => |real| .{ .text = column.default_digits orelse try real_text.format(arena, real) },
+            .integer => .{ .text = try convert.numberText(arena, value) },
+            .real => .{ .text = column.default_digits orelse try convert.numberText(arena, value) },
         },
         .integer, .numeric, .real => switch (value) {
             .null, .integer, .blob => value,
-            .text => |text| toInteger(parseNumber(text) orelse return value),
-            .real => toInteger(value),
+            .text => |text| convert.wholeNumber(text) orelse value,
+            .real => |real| convert.exactInteger(real),
         },
     };
-}
-
-/// Turns a real number into an integer if that does not change its value.
-fn toInteger(value: Value) Value {
-    const real = switch (value) {
-        .real => |real| real,
-        .null, .integer, .text, .blob => return value,
-    };
-    // sqlite3 keeps -0.0 and the real numbers equal to the largest or smallest integer as real
-    // numbers.
-    if (!(real > -0x1p63 and real < 0x1p63) or @trunc(real) != real or std.math.isNegativeZero(real)) return value;
-    return .{ .integer = @trunc(real) };
-}
-
-/// If everything except the surrounding whitespace is a decimal number, returns its value. An
-/// integer that fits in 64 bits stays an integer, and anything else becomes a real number.
-fn parseNumber(text: []const u8) ?Value {
-    const number = std.mem.trim(u8, text, " \t\n\x0b\x0c\r");
-    var rest = number;
-    if (rest.len > 0 and (rest[0] == '+' or rest[0] == '-')) rest = rest[1..];
-    var digit_count = skipDigits(&rest);
-    const is_integer = rest.len == 0;
-    if (rest.len > 0 and rest[0] == '.') {
-        rest = rest[1..];
-        digit_count += skipDigits(&rest);
-    }
-    if (digit_count == 0) return null;
-    if (rest.len > 0 and (rest[0] == 'e' or rest[0] == 'E')) {
-        rest = rest[1..];
-        if (rest.len > 0 and (rest[0] == '+' or rest[0] == '-')) rest = rest[1..];
-        if (skipDigits(&rest) == 0) return null;
-    }
-    if (rest.len > 0) return null;
-    if (is_integer) {
-        if (std.fmt.parseInt(i64, number, 10)) |integer| return .{ .integer = integer } else |_| {}
-    }
-    return .{ .real = real_text.parse(number) catch unreachable }; // The form was checked above.
-}
-
-/// Skips the leading digits and returns how many there were.
-fn skipDigits(rest: *[]const u8) usize {
-    const end = for (rest.*, 0..) |byte, i| {
-        if (!std.ascii.isDigit(byte)) break i;
-    } else rest.len;
-    rest.* = rest.*[end..];
-    return end;
 }
 
 /// The missing value of a column with the type `declared_type` and the default `source`.
@@ -190,6 +144,18 @@ test "default_value: NULL, blobs and a missing DEFAULT ignore the affinity" {
         try testing.expectError(error.Unsupported, missingOf(arena.allocator(), declared_type, "(1)"));
         try testing.expectError(error.Unsupported, missingOf(arena.allocator(), declared_type, "CURRENT_TIME"));
         try expectSame(.null, try missingValue(arena.allocator(), .{ .name = "c", .declared_type = null, .affinity = .ofType(declared_type) }));
+    }
+}
+
+test "default_value: real numbers at the ends of the integers stay real" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "INTEGER", "NUMERIC", "REAL" }) |declared_type| {
+        for ([_][]const u8{ "-9223372036854775808.0", "'-9223372036854775808.0'" }) |source| {
+            try expectSame(.{ .real = -0x1p63 }, try missingOf(arena.allocator(), declared_type, source));
+        }
+        try expectSame(.{ .real = 0x1p63 }, try missingOf(arena.allocator(), declared_type, "9223372036854775807.0"));
+        try expectSame(.{ .integer = -9223372036854774784 }, try missingOf(arena.allocator(), declared_type, "-9223372036854774784.0"));
     }
 }
 
