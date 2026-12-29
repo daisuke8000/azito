@@ -28,6 +28,7 @@ test {
     _ = @import("header_tests.zig");
     _ = @import("index_cursor_tests.zig");
     _ = @import("interrupted_tests.zig");
+    _ = @import("like_tests.zig");
     _ = @import("overflow_tests.zig");
     _ = @import("page_shape_tests.zig");
     _ = @import("page_walk_tests.zig");
