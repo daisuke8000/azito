@@ -2,8 +2,8 @@
 //! writes a tree back as text.
 //!
 //! No value is computed, and no name is looked up. These are refused with `error.Unsupported`:
-//! subqueries, row values, `CASE`, `BETWEEN`, `IN`, `RAISE`, `CURRENT_TIME` and its relatives,
-//! variables, and `FILTER`, `OVER` and `ORDER BY` in a function call.
+//! subqueries, row values, `IN` with a table, `MATCH`, `REGEXP`, `RAISE`, `CURRENT_TIME` and its
+//! relatives, variables, and `FILTER`, `OVER` and `ORDER BY` in a function call.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -18,8 +18,10 @@ const Tokenizer = @import("sql_token.zig").Tokenizer;
 const testing = std.testing;
 
 /// The largest depth of a tree. A constant or a name has a depth of 1, and every operator, function,
-/// `CAST` and `COLLATE` adds 1 to its deepest operand. Parentheses add nothing. This is the default
-/// limit of sqlite3. sqlite3 also refuses parentheses that are thousands deep, but here they are read.
+/// `CASE`, `CAST` and `COLLATE` adds 1 to its deepest operand. Parentheses add nothing. This is the
+/// default limit of sqlite3. sqlite3 also refuses parentheses that are thousands deep, but here they
+/// are read. For `IN`, sqlite3 counts 1 more if a constant is alone in the list, and nothing below an
+/// empty list unless there is a function.
 pub const max_depth = 1000;
 
 /// The errors of reading an expression.
@@ -169,15 +171,11 @@ pub const BinaryOperator = enum {
 pub const MatchOperator = enum {
     like,
     glob,
-    regexp,
-    match,
 
     fn symbol(self: MatchOperator) []const u8 {
         return switch (self) {
             .like => "LIKE",
             .glob => "GLOB",
-            .regexp => "REGEXP",
-            .match => "MATCH",
         };
     }
 };
@@ -196,6 +194,9 @@ pub const Expression = union(enum) {
     unary: Unary,
     binary: Binary,
     match: Match,
+    between: Between,
+    in: In,
+    case: Case,
     collate: Collate,
     cast: Cast,
     call: Call,
@@ -220,6 +221,38 @@ pub const Expression = union(enum) {
         pattern: *const Expression,
         /// null if there is no `ESCAPE`.
         escape: ?*const Expression,
+    };
+
+    /// `value BETWEEN lower AND upper`. `NOT BETWEEN` is a `not` above it.
+    pub const Between = struct {
+        value: *const Expression,
+        lower: *const Expression,
+        upper: *const Expression,
+    };
+
+    /// `value IN (items)`. `NOT IN` is a `not` above it.
+    pub const In = struct {
+        value: *const Expression,
+        /// If there are none, the result is 0 even if `value` is NULL. sqlite3 then does not compute
+        /// `value`, and does not even look up its names unless there is a function in it.
+        items: []const Expression,
+    };
+
+    /// `CASE operand WHEN when THEN then ELSE otherwise END`
+    pub const Case = struct {
+        /// null if a `WHEN` follows the `CASE` directly. Each `when` is then a condition, not a value to
+        /// compare with.
+        operand: ?*const Expression,
+        /// There is at least one.
+        branches: []const Branch,
+        /// null if there is no `ELSE`. The result is then NULL if no branch is taken.
+        otherwise: ?*const Expression,
+
+        /// `WHEN when THEN then`
+        pub const Branch = struct {
+            when: Expression,
+            then: Expression,
+        };
     };
 
     /// `operand COLLATE collation`
@@ -275,6 +308,19 @@ pub const Expression = union(enum) {
                 if (match.escape) |escape| try out.print(" ESCAPE {f}", .{escape});
                 try out.writeByte(')');
             },
+            .between => |between| try out.print("({f} BETWEEN {f} AND {f})", .{ between.value, between.lower, between.upper }),
+            .in => |in| {
+                try out.print("({f} IN (", .{in.value});
+                try writeList(out, in.items);
+                try out.writeAll("))");
+            },
+            .case => |case| {
+                try out.writeAll("CASE");
+                if (case.operand) |operand| try out.print(" {f}", .{operand});
+                for (case.branches) |*branch| try out.print(" WHEN {f} THEN {f}", .{ &branch.when, &branch.then });
+                if (case.otherwise) |otherwise| try out.print(" ELSE {f}", .{otherwise});
+                try out.writeAll(" END");
+            },
             .collate => |collate| {
                 try out.print("({f} COLLATE ", .{collate.operand});
                 try writeQuoted(out, '"', collate.collation);
@@ -290,15 +336,19 @@ pub const Expression = union(enum) {
                 try out.writeByte('(');
                 if (call.is_distinct) try out.writeAll("DISTINCT ");
                 if (call.has_star) try out.writeByte('*');
-                for (call.arguments, 0..) |*argument, i| {
-                    if (i > 0) try out.writeAll(", ");
-                    try argument.format(out);
-                }
+                try writeList(out, call.arguments);
                 try out.writeByte(')');
             },
         }
     }
 };
+
+fn writeList(out: *Io.Writer, items: []const Expression) Io.Writer.Error!void {
+    for (items, 0..) |*item, i| {
+        if (i > 0) try out.writeAll(", ");
+        try item.format(out);
+    }
+}
 
 fn writeIdentifier(out: *Io.Writer, identifier: Identifier) Io.Writer.Error!void {
     switch (identifier.quote) {
@@ -330,7 +380,7 @@ const Precedence = enum {
     @"or",
     @"and",
     not,
-    /// Also `LIKE` and its relatives, `ISNULL`, and `NOTNULL`.
+    /// Also `LIKE`, `GLOB`, `BETWEEN`, `IN`, `ISNULL`, and `NOTNULL`.
     equality,
     comparison,
     bitwise,
@@ -349,6 +399,17 @@ const Pending = union(enum) {
     unary: UnaryOperator,
     binary: BinaryOperator,
     match: struct { operator: MatchOperator, is_negated: bool, has_escape: bool = false },
+    /// Until its `AND` is read, this is like something opened by a `(`: every operator belongs to the
+    /// operand in between.
+    between: struct { is_negated: bool, has_and: bool = false },
+    /// Only its `END` completes this.
+    case: struct {
+        /// What was read last, so the operand that comes next belongs to it.
+        part: enum { case, when, then, @"else" },
+        has_operand: bool,
+        /// The index in `Parser.operands` of the first operand.
+        first_operand: usize,
+    },
     /// The rest are opened by a `(`, and only its `)` completes them.
     parenthesis,
     cast,
@@ -358,14 +419,20 @@ const Pending = union(enum) {
         /// The index in `Parser.operands` of the first argument.
         first_argument: usize,
     },
+    in: struct {
+        is_negated: bool,
+        /// The index in `Parser.operands` of the first item. The value is right before it.
+        first_item: usize,
+    },
 
-    /// Returns null if this is opened by a `(`.
+    /// Returns null if this ends only at a certain token, whatever operators come before that.
     fn precedence(self: Pending) ?Precedence {
         return switch (self) {
             .unary => |operator| if (operator == .not) .not else .sign,
             .binary => |operator| operator.precedence(),
             .match => .equality,
-            .parenthesis, .cast, .call => null,
+            .between => |between| if (between.has_and) .equality else null,
+            .case, .parenthesis, .cast, .call, .in => null,
         };
     }
 };
@@ -394,7 +461,7 @@ const Parser = struct {
                 if (try self.continueOperand(token)) break;
             } else {
                 try self.complete(.weakest);
-                // Something is left only if a `(` has no `)`.
+                // Something is left only if a `(` has no `)`, a `BETWEEN` no `AND`, or a `CASE` no `END`.
                 if (self.pending.items.len > 0) return error.Syntax;
                 return self.operands.items[0].expression;
             }
@@ -409,7 +476,7 @@ const Parser = struct {
         try self.advance();
         switch (token.tag) {
             .left_paren => {
-                for ([_][]const u8{ "SELECT", "VALUES", "WITH" }) |word| if (self.isWord(word)) return error.Unsupported;
+                if (self.isSubquery()) return error.Unsupported;
                 return self.expectOperand(.parenthesis);
             },
             .minus => return self.expectOperand(.{ .unary = .negate }),
@@ -442,13 +509,21 @@ const Parser = struct {
             try self.push(.null, 0);
             return true;
         }
+        if (std.ascii.eqlIgnoreCase(text, "CASE")) {
+            const has_operand = !try self.takeWord("WHEN");
+            return self.expectOperand(.{ .case = .{
+                .part = if (has_operand) .case else .when,
+                .has_operand = has_operand,
+                .first_operand = self.operands.items.len,
+            } });
+        }
         // These two are names only where nothing but a name can be, as after a dot.
         if (std.ascii.eqlIgnoreCase(text, "CAST")) {
             try self.expect(.left_paren);
             return self.expectOperand(.cast);
         }
         if (std.ascii.eqlIgnoreCase(text, "RAISE")) return if (self.isTag(.left_paren)) error.Unsupported else error.Syntax;
-        for ([_][]const u8{ "CASE", "EXISTS", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP" }) |word| {
+        for ([_][]const u8{ "EXISTS", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP" }) |word| {
             if (std.ascii.eqlIgnoreCase(text, word)) return error.Unsupported;
         }
         if (!isName(text)) return error.Syntax;
@@ -507,18 +582,13 @@ const Parser = struct {
                 switch (self.pending.pop() orelse return error.Syntax) {
                     .parenthesis => {},
                     .call => |call| {
-                        const arguments = self.operands.items[call.first_argument..];
-                        const expressions = try self.arena.alloc(Expression, arguments.len);
-                        var depth: usize = 0;
-                        for (expressions, arguments) |*expression, argument| {
-                            expression.* = argument.expression;
-                            depth = @max(depth, argument.depth);
-                        }
-                        self.operands.shrinkRetainingCapacity(call.first_argument);
-                        try self.pushCall(.{ .name = call.name, .arguments = expressions, .is_distinct = call.is_distinct }, depth);
+                        const depth = self.depthFrom(call.first_argument);
+                        const arguments = try self.popFrom(call.first_argument);
+                        try self.pushCall(.{ .name = call.name, .arguments = arguments, .is_distinct = call.is_distinct }, depth);
                     },
-                    // There is no `AS`.
-                    .cast => return error.Syntax,
+                    .in => |in| try self.pushIn(in.first_item, in.is_negated),
+                    // There is no `AS`, `AND`, or `END`.
+                    .cast, .between, .case => return error.Syntax,
                     .unary, .binary, .match => unreachable, // `complete` removed them.
                 }
                 return false;
@@ -526,10 +596,10 @@ const Parser = struct {
             .comma => {
                 try self.complete(.weakest);
                 switch (self.pending.getLastOrNull() orelse return error.Syntax) {
-                    .call => {},
+                    .call, .in => {},
                     // A row value.
                     .parenthesis => return error.Unsupported,
-                    .cast => return error.Syntax,
+                    .cast, .between, .case => return error.Syntax,
                     .unary, .binary, .match => unreachable, // `complete` removed them.
                 }
                 try self.advance();
@@ -545,7 +615,7 @@ const Parser = struct {
 
     /// `continueOperand` for an unquoted word.
     fn continueWord(self: *Parser) Error!bool {
-        if (try self.takeWord("AND")) return self.infix(.{ .binary = .@"and" });
+        if (try self.takeWord("AND")) return self.andOperand();
         if (try self.takeWord("OR")) return self.infix(.{ .binary = .@"or" });
         if (try self.takeWord("IS")) {
             var is_negated = try self.takeWord("NOT");
@@ -560,6 +630,10 @@ const Parser = struct {
         if (try self.takeWord("COLLATE")) return self.collation();
         if (try self.takeWord("ESCAPE")) return self.escape();
         if (try self.takeWord("AS")) return self.castType();
+        if (try self.takeWord("WHEN")) return self.casePart(.when);
+        if (try self.takeWord("THEN")) return self.casePart(.then);
+        if (try self.takeWord("ELSE")) return self.casePart(.@"else");
+        if (try self.takeWord("END")) return self.endCase();
         if (self.isWord("ORDER")) {
             try self.complete(.weakest);
             const outer = self.pending.getLastOrNull() orelse return error.Syntax;
@@ -571,7 +645,86 @@ const Parser = struct {
         for (std.enums.values(MatchOperator)) |operator| {
             if (try self.takeWord(operator.symbol())) return self.infix(.{ .match = .{ .operator = operator, .is_negated = is_negated } });
         }
-        return if (self.isWord("BETWEEN") or self.isWord("IN")) error.Unsupported else error.Syntax;
+        if (try self.takeWord("BETWEEN")) {
+            try self.complete(.equality);
+            try self.pending.append(self.arena, .{ .between = .{ .is_negated = is_negated } });
+            return true;
+        }
+        if (try self.takeWord("IN")) return self.startIn(is_negated);
+        return if (self.isWord("MATCH") or self.isWord("REGEXP")) error.Unsupported else error.Syntax;
+    }
+
+    /// Reads what follows an `AND`, which belongs to a `BETWEEN` if one still waits for it. As in
+    /// sqlite3, it does not if there is an `OR` in between: `1 BETWEEN 0 OR 1 AND 2` is not complete.
+    fn andOperand(self: *Parser) Error!bool {
+        try self.complete(.@"and");
+        if (self.lastPending()) |last| if (last.* == .between) {
+            // `complete` removed it if it already had its `AND`.
+            last.between.has_and = true;
+            return true;
+        };
+        return self.infix(.{ .binary = .@"and" });
+    }
+
+    /// Reads what follows `IN`.
+    fn startIn(self: *Parser, is_negated: bool) Error!bool {
+        try self.complete(.equality);
+        const token = self.current orelse return error.Syntax;
+        if (token.tag != .left_paren) {
+            // The name of a table.
+            const is_table = token.tag == .quoted or (token.tag == .word and isName(self.slice(token)));
+            return if (is_table) error.Unsupported else error.Syntax;
+        }
+        try self.advance();
+        if (self.isSubquery()) return error.Unsupported;
+        const first_item = self.operands.items.len;
+        if (self.isTag(.right_paren)) {
+            try self.advance();
+            try self.pushIn(first_item, is_negated);
+            return false;
+        }
+        try self.pending.append(self.arena, .{ .in = .{ .is_negated = is_negated, .first_item = first_item } });
+        return true;
+    }
+
+    /// Reads what follows `WHEN`, `THEN`, or `ELSE`. The first `WHEN` is not read here if it follows the
+    /// `CASE` directly.
+    fn casePart(self: *Parser, part: @FieldType(@FieldType(Pending, "case"), "part")) Error!bool {
+        try self.complete(.weakest);
+        const outer = self.lastPending() orelse return error.Syntax;
+        if (outer.* != .case) return error.Syntax;
+        const last = outer.case.part;
+        const can_follow = switch (part) {
+            .case => unreachable, // This starts a new one.
+            .when => last == .case or last == .then,
+            .then => last == .when,
+            .@"else" => last == .then,
+        };
+        if (!can_follow) return error.Syntax;
+        outer.case.part = part;
+        return true;
+    }
+
+    /// Completes a `CASE` whose `END` was just read.
+    fn endCase(self: *Parser) Error!bool {
+        try self.complete(.weakest);
+        const outer = self.pending.pop() orelse return error.Syntax;
+        if (outer != .case) return error.Syntax;
+        const case = outer.case;
+        if (case.part != .then and case.part != .@"else") return error.Syntax;
+
+        const depth = self.depthFrom(case.first_operand);
+        const otherwise = if (case.part == .@"else") try self.node(self.pop()) else null;
+        const operands = self.operands.items[case.first_operand..];
+        const pairs = operands[@intFromBool(case.has_operand)..];
+        const branches = try self.arena.alloc(Expression.Case.Branch, pairs.len / 2);
+        for (branches, 0..) |*branch, i| {
+            branch.* = .{ .when = pairs[2 * i].expression, .then = pairs[2 * i + 1].expression };
+        }
+        const operand = if (case.has_operand) try self.node(operands[0]) else null;
+        self.operands.shrinkRetainingCapacity(case.first_operand);
+        try self.push(.{ .case = .{ .operand = operand, .branches = branches, .otherwise = otherwise } }, depth);
+        return false;
     }
 
     /// Reads what follows `COLLATE`.
@@ -589,8 +742,7 @@ const Parser = struct {
     /// Finds the pattern that an `ESCAPE` belongs to. No operator between the two can go on with an
     /// `ESCAPE`, so all of them are complete, even those that bind weaker.
     fn escape(self: *Parser) Error!bool {
-        while (self.pending.items.len > 0) {
-            const last = &self.pending.items[self.pending.items.len - 1];
+        while (self.lastPending()) |last| {
             if (last.* == .match and !last.match.has_escape) {
                 last.match.has_escape = true;
                 return true;
@@ -698,7 +850,18 @@ const Parser = struct {
                 } }, depth);
                 if (match.is_negated) try self.pushUnary(.not);
             },
-            .parenthesis, .cast, .call => unreachable, // Only a `)` completes these.
+            .between => |between| {
+                const upper = self.pop();
+                const lower = self.pop();
+                const value = self.pop();
+                try self.push(.{ .between = .{
+                    .value = try self.node(value),
+                    .lower = try self.node(lower),
+                    .upper = try self.node(upper),
+                } }, @max(value.depth, lower.depth, upper.depth));
+                if (between.is_negated) try self.pushUnary(.not);
+            },
+            .case, .parenthesis, .cast, .call, .in => unreachable, // Only an `END` or a `)` completes these.
         }
     }
 
@@ -720,6 +883,15 @@ const Parser = struct {
         try self.push(.{ .call = call }, depth_below);
     }
 
+    /// Makes an `IN` of the operands from `first_item` on, and the one before them.
+    fn pushIn(self: *Parser, first_item: usize, is_negated: bool) Error!void {
+        const depth = self.depthFrom(first_item - 1);
+        const items = try self.popFrom(first_item);
+        const value = self.pop();
+        try self.push(.{ .in = .{ .value = try self.node(value), .items = items } }, depth);
+        if (is_negated) try self.pushUnary(.not);
+    }
+
     /// Adds a complete operand. `depth_below` is the depth of the deepest one inside it.
     fn push(self: *Parser, expression: Expression, depth_below: usize) Error!void {
         if (depth_below >= max_depth) return error.TooDeep;
@@ -729,6 +901,28 @@ const Parser = struct {
     /// Every pending operator has its operands in the list, so there is always one here.
     fn pop(self: *Parser) Operand {
         return self.operands.pop().?;
+    }
+
+    /// Removes the operands from the index `first` on, and returns them in order.
+    fn popFrom(self: *Parser, first: usize) Allocator.Error![]const Expression {
+        const operands = self.operands.items[first..];
+        const expressions = try self.arena.alloc(Expression, operands.len);
+        for (expressions, operands) |*expression, operand| expression.* = operand.expression;
+        self.operands.shrinkRetainingCapacity(first);
+        return expressions;
+    }
+
+    /// The depth of the deepest operand from the index `first` on.
+    fn depthFrom(self: *const Parser, first: usize) usize {
+        var depth: usize = 0;
+        for (self.operands.items[first..]) |operand| depth = @max(depth, operand.depth);
+        return depth;
+    }
+
+    /// The pointer is valid until something is added to `pending`.
+    fn lastPending(self: *Parser) ?*Pending {
+        const items = self.pending.items;
+        return if (items.len > 0) &items[items.len - 1] else null;
     }
 
     fn node(self: *Parser, operand: Operand) Allocator.Error!*const Expression {
@@ -781,6 +975,11 @@ const Parser = struct {
 
     fn isTag(self: *const Parser, tag: Tag) bool {
         return if (self.current) |token| token.tag == tag else false;
+    }
+
+    /// Whether a subquery starts at the current token, which follows a `(`.
+    fn isSubquery(self: *const Parser) bool {
+        return self.isWord("SELECT") or self.isWord("VALUES") or self.isWord("WITH");
     }
 
     /// Whether the current token is the unquoted word `text`, ignoring case.
@@ -843,7 +1042,7 @@ test "sql_expression: words that work as operators" {
         .{ "NOT 1 NOT NULL", "(NOT (1 NOTNULL))" },
         .{ "1 AND 2 NOT NULL", "(1 AND (2 NOTNULL))" },
         .{ "1 LIKE 2 || 3 = 4", "((1 LIKE (2 || 3)) = 4)" },
-        .{ "NOT 1 NOT GLOB 2 regexp 3 MATCH 4", "(NOT (((NOT (1 GLOB 2)) REGEXP 3) MATCH 4))" },
+        .{ "NOT 1 NOT GLOB 2 like 3 GLOB 4", "(NOT (((NOT (1 GLOB 2)) LIKE 3) GLOB 4))" },
         .{ "1 LIKE 2 < 3 ESCAPE 4 < 5 = 6", "((1 LIKE (2 < 3) ESCAPE (4 < 5)) = 6)" },
         .{ "1 LIKE NOT 2 = 3 ESCAPE 4", "(1 LIKE (NOT (2 = 3)) ESCAPE 4)" },
         .{ "1 LIKE 2 LIKE 3 ESCAPE 4", "((1 LIKE 2) LIKE 3 ESCAPE 4)" },
@@ -914,11 +1113,133 @@ test "sql_expression: what does not follow the grammar is refused" {
 
 test "sql_expression: what is not read yet is refused as such" {
     for ([_][]const u8{
-        "(SELECT 1)",            "1 + (values (1))",         "(WITH a AS (SELECT 1) SELECT 2)", "(1, 2)",        "((1, 2) = (3, 4))",
-        "EXISTS (SELECT 1)",     "NOT EXISTS (SELECT 1)",    "1 IN (2)",                        "1 NOT IN (2)",  "1 BETWEEN 2 AND 3",
-        "1 NOT BETWEEN 2 AND 3", "CASE 1 WHEN 2 THEN 3 END", "RAISE(IGNORE)",                   "current_time",  "?1",
-        ":a",                    "f(1 ORDER BY 2)",          "f(1) FILTER (WHERE 1)",           "f(*) over (x)", "f() OVER w",
+        "(SELECT 1)",        "1 + (values (1))",      "(WITH a AS (SELECT 1) SELECT 2)", "(1, 2)",        "((1, 2) = (3, 4))",
+        "EXISTS (SELECT 1)", "NOT EXISTS (SELECT 1)", "RAISE(IGNORE)",                   "current_time",  "?1",
+        ":a",                "f(1 ORDER BY 2)",       "f(1) FILTER (WHERE 1)",           "f(*) over (x)", "f() OVER w",
     }) |source| try expectRefusal(error.Unsupported, source);
+}
+
+test "sql_expression: BETWEEN takes the first AND" {
+    for ([_][2][]const u8{
+        .{ "1 BETWEEN 0 AND 2 AND 0", "((1 BETWEEN 0 AND 2) AND 0)" },
+        .{ "2 between 1 and 3 between 0 and 1", "((2 BETWEEN 1 AND 3) BETWEEN 0 AND 1)" },
+        .{ "1 NOT BETWEEN 2 AND 3 = 4", "((NOT (1 BETWEEN 2 AND 3)) = 4)" },
+        .{ "NOT 1 = 2 BETWEEN 3 AND 4 OR 5", "((NOT ((1 = 2) BETWEEN 3 AND 4)) OR 5)" },
+        .{ "1 < 2 BETWEEN 3 < 4 AND 5 < 6", "((1 < 2) BETWEEN (3 < 4) AND (5 < 6))" },
+        // Before the `AND`, no operator ends the operand, not even one that binds as strongly.
+        .{ "1 BETWEEN 2 = 3 AND 4", "(1 BETWEEN (2 = 3) AND 4)" },
+        .{ "1 BETWEEN NOT 2 AND NOT 3 = 4 AND 5", "((1 BETWEEN (NOT 2) AND (NOT (3 = 4))) AND 5)" },
+        .{ "1 BETWEEN 2 BETWEEN 3 AND 4 AND 5", "(1 BETWEEN (2 BETWEEN 3 AND 4) AND 5)" },
+        .{ "1 BETWEEN 2 AND NOT 3 BETWEEN 4 AND 5 AND 6", "((1 BETWEEN 2 AND (NOT (3 BETWEEN 4 AND 5))) AND 6)" },
+        .{ "1 BETWEEN (2 AND 3) AND 4", "(1 BETWEEN (2 AND 3) AND 4)" },
+        .{ "1 LIKE NOT 2 BETWEEN 3 AND 4 ESCAPE 5", "(1 LIKE (NOT (2 BETWEEN 3 AND 4)) ESCAPE 5)" },
+        .{ "1 BETWEEN 2 LIKE 3 ESCAPE 4 AND 5", "(1 BETWEEN (2 LIKE 3 ESCAPE 4) AND 5)" },
+    }) |case| try expectTree(case[1], case[0]);
+}
+
+test "sql_expression: IN with a list" {
+    for ([_][2][]const u8{
+        .{ "1 IN ()", "(1 IN ())" },
+        .{ "1 NOT IN ( ) IS 2", "((NOT (1 IN ())) IS 2)" },
+        .{ "1 in (NULL)", "(1 IN (NULL))" },
+        .{ "NOT 2 NOT IN (1, a OR 3, (4))", "(NOT (NOT (2 IN (1, (a OR 3), 4))))" },
+        .{ "1 = 2 IN (3) = 4", "(((1 = 2) IN (3)) = 4)" },
+        .{ "1 < 2 IN (3) IN (4) AND 5", "((((1 < 2) IN (3)) IN (4)) AND 5)" },
+        .{ "- 1 IN (2 IN (3, 4), f(5, 6))", "((-1) IN ((2 IN (3, 4)), f(5, 6)))" },
+        .{ "1 IN (2 BETWEEN 3 AND 4, 5)", "(1 IN ((2 BETWEEN 3 AND 4), 5))" },
+    }) |case| try expectTree(case[1], case[0]);
+}
+
+test "sql_expression: CASE" {
+    for ([_][2][]const u8{
+        .{ "CASE 1 WHEN 2 THEN 3 END", "CASE 1 WHEN 2 THEN 3 END" },
+        .{ "case when 1 then 2 else 3 end", "CASE WHEN 1 THEN 2 ELSE 3 END" },
+        .{ "CASE 1 WHEN 2 THEN 3 WHEN 4 THEN 5 ELSE 6 END", "CASE 1 WHEN 2 THEN 3 WHEN 4 THEN 5 ELSE 6 END" },
+        .{ "- CASE 1 OR 2 WHEN 3 AND 4 THEN NOT 5 ELSE 6 = 7 END + 8", "((-CASE (1 OR 2) WHEN (3 AND 4) THEN (NOT 5) ELSE (6 = 7) END) + 8)" },
+        .{ "CASE CASE WHEN 1 THEN 2 END WHEN 3 THEN CASE 4 WHEN 5 THEN 6 END END", "CASE CASE WHEN 1 THEN 2 END WHEN 3 THEN CASE 4 WHEN 5 THEN 6 END END" },
+        // The `AND` inside belongs to no `BETWEEN` outside.
+        .{ "1 BETWEEN CASE WHEN 2 AND 3 THEN 4 END AND 5", "(1 BETWEEN CASE WHEN (2 AND 3) THEN 4 END AND 5)" },
+        // `END` is a name where an operand must be.
+        .{ "CASE end WHEN end THEN end ELSE end END", "CASE end WHEN end THEN end ELSE end END" },
+        .{ "f(CASE WHEN 1 THEN 2 END, 3)", "f(CASE WHEN 1 THEN 2 END, 3)" },
+    }) |case| try expectTree(case[1], case[0]);
+}
+
+test "sql_expression: BETWEEN, IN and CASE that do not follow the grammar are refused" {
+    for ([_][]const u8{
+        "1 BETWEEN",                     "1 BETWEEN 2",                          "1 BETWEEN 2 AND",                             "(1 BETWEEN 2) AND 3",
+        "f(1 BETWEEN 2, 3)",             "1 BETWEEN 0 OR 1 AND 2",               "1 BETWEEN 0 OR 1 AND 2 AND 3",                "1 NOT NOT BETWEEN 2 AND 3",
+        "1 LIKE 2 BETWEEN 3 ESCAPE 4",   "CAST(1 BETWEEN 2 AS INT)",             "f(1 BETWEEN 2 ORDER BY 3)",                   "BETWEEN 1 AND 2",
+        "1 IN",                          "1 IN 2",                               "1 IN x'00'",                                  "1 IN not",
+        "1 IN (",                        "1 IN (2",                              "1 IN (2,)",                                   "1 IN (,2)",
+        "1 IN (3) + ",                   "1 IN (2 3)",                           "1 IN (DISTINCT 2)",                           "1 IN (2 ORDER BY 3)",
+        "1 IN (2) (3)",                  "1 IN (2 AS INT)",                      "IN (1)",                                      "1 IN (2 ESCAPE 3)",
+        "1 LIKE 2 IN (3 ESCAPE 4)",      "CASE",                                 "CASE END",                                    "CASE 1 END",
+        "CASE WHEN 1 END",               "CASE WHEN THEN 1 END",                 "CASE WHEN 1 THEN 2",                          "CASE WHEN 1 ELSE 2 END",
+        "CASE 1 ELSE 2 END",             "CASE 1 THEN 2 END",                    "CASE WHEN 1 THEN 2 ELSE 3",                   "CASE WHEN 1 THEN 2 THEN 3 END",
+        "CASE WHEN 1 WHEN 2 THEN 3 END", "CASE WHEN 1 THEN 2 ELSE 3 ELSE 4 END", "CASE WHEN 1 THEN 2 ELSE 3 WHEN 4 THEN 5 END", "CASE 1, 2 WHEN 3 THEN 4 END",
+        "(CASE WHEN 1 THEN 2)",          "CASE (WHEN 1 THEN 2 END)",             "CASE WHEN (1 THEN 2) END",                    "CASE WHEN 1 BETWEEN 2 THEN 3 END",
+        "CASE WHEN 1 THEN 2 END END",    "1 WHEN 2",                             "1 THEN 2",                                    "1 ELSE 2",
+        "1 END",                         "(1 END)",
+    }) |source| try expectRefusal(error.Syntax, source);
+}
+
+test "sql_expression: forms of IN and operators that are not read yet are refused as such" {
+    for ([_][]const u8{
+        "1 IN (SELECT 2)", "1 NOT IN (VALUES (2))", "1 IN (WITH a AS (SELECT 1) SELECT 2)", "1 IN (2, (SELECT 3))", "1 IN ((2, 3))",
+        "1 IN t",          "1 NOT IN main.t",       "1 IN \"t\"",                           "1 IN 't'",             "1 IN f(2)",
+        "'a' MATCH 'a'",   "'a' NOT MATCH 'a'",     "'a' regexp 'a'",                       "'a' NOT REGEXP 'a'",
+    }) |source| try expectRefusal(error.Unsupported, source);
+}
+
+test "sql_expression: BETWEEN, IN and CASE count for the depth of the tree" {
+    const gpa = testing.allocator;
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "", " BETWEEN 0 AND 1", 999 },
+        .{ "1 BETWEEN ", " AND 1", 999 },
+        .{ "1 BETWEEN 0 AND (", ")", 999 },
+        .{ "", " IN ()", 999 },
+        .{ "", " IN (1, 2)", 999 },
+        .{ "1 IN (2, ", ")", 999 },
+        .{ "CASE ", " WHEN 1 THEN 2 END", 999 },
+        .{ "CASE WHEN ", " THEN 2 END", 999 },
+        .{ "CASE WHEN 1 THEN ", " END", 999 },
+        .{ "CASE WHEN 1 THEN 2 ELSE ", " END", 999 },
+        // With a `NOT`, each is two operators.
+        .{ "", " NOT BETWEEN 0 AND 1", 499 },
+        .{ "", " NOT IN (1, 2)", 499 },
+    }) |case| {
+        errdefer std.debug.print("{s}1{s}\n", .{ case[0], case[1] });
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const expression = try parse(arena.allocator(), try repeated(arena.allocator(), case[0], case[1], case[2]));
+        const written = try std.fmt.allocPrint(arena.allocator(), "{f}", .{&expression});
+        const again = try parse(arena.allocator(), written);
+        try testing.expectEqualStrings(written, try std.fmt.allocPrint(arena.allocator(), "{f}", .{&again}));
+        try testing.expectError(error.TooDeep, parse(arena.allocator(), try repeated(arena.allocator(), case[0], case[1], case[2] + 1)));
+    }
+    // What is never closed uses up no stack either.
+    for ([_][]const u8{ "1 BETWEEN ", "1 IN (", "CASE ", "CASE WHEN 1 THEN " }) |before| {
+        const source = try repeated(gpa, before, "", 200_000);
+        defer gpa.free(source);
+        try expectRefusal(error.Syntax, source);
+    }
+}
+
+test "sql_expression: running out of memory in BETWEEN, IN and CASE is reported" {
+    var buffer: [64 * 1024]u8 = undefined;
+    var count: usize = 0;
+    while (true) : (count += 1) {
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        var failing: testing.FailingAllocator = .init(fixed.allocator(), .{ .fail_index = count });
+        const result = parse(failing.allocator(), "CASE 1 NOT BETWEEN 2 AND 3 WHEN 4 NOT IN (5, 6) THEN 7 IN () ELSE 8 END");
+        if (!failing.has_induced_failure) {
+            _ = try result;
+            break;
+        }
+        try testing.expectError(error.OutOfMemory, result);
+    }
+    try testing.expect(count > 10);
 }
 
 test "sql_expression: only trees deeper than the limit are refused" {

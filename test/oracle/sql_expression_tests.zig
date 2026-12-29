@@ -166,6 +166,124 @@ test "sql_expression: well-known differences have the answers of sqlite3" {
     }.run);
 }
 
+test "sql_expression: IS, BETWEEN, IN, LIKE and CASE have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const cases = [_]struct { []const u8, statements.Value }{
+                .{ "1 BETWEEN 0 AND 2 AND 0", .{ .integer = 0 } },
+                .{ "2 BETWEEN 1 AND 3 BETWEEN 0 AND 1", .{ .integer = 1 } },
+                .{ "1 IN ()", .{ .integer = 0 } },
+                .{ "NULL IN ()", .{ .integer = 0 } },
+                .{ "1 IN (NULL)", .null },
+                .{ "2 NOT IN (1, NULL)", .null },
+                .{ "1 NOT NULL", .{ .integer = 1 } },
+                .{ "2 IS TRUE", .{ .integer = 1 } },
+                .{ "2 = TRUE", .{ .integer = 0 } },
+                .{ "NULL NOT IN ()", .{ .integer = 1 } },
+                .{ "2 NOT BETWEEN 0 AND 1 = 1", .{ .integer = 1 } },
+                .{ "'a_' LIKE 'a!_' ESCAPE '!' IS NOT 0", .{ .integer = 1 } },
+                .{ "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END", .{ .text = "b" } },
+                .{ "CASE WHEN 0 THEN 1 END", .null },
+            };
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            var list: [2 * cases.len]statements.Statement = undefined;
+            for (cases, 0..) |case, i| {
+                for ([_][]const u8{ case[0], try write(arena, case[0]) }, list[2 * i ..][0..2]) |expression, *statement| {
+                    statement.* = .{ .sql = try std.mem.concat(arena, u8, &.{ "SELECT ", expression }), .columns = 1 };
+                }
+            }
+            const answers = try statements.run(arena, space, sqlite3, ":memory:", &list, &log.writer);
+            for (list, answers, 0..) |statement, answer, i| {
+                errdefer std.debug.print("{s}\n{?s}\n", .{ statement.sql, answer.refusal });
+                try testing.expectEqualDeep(@as([]const []const statements.Value, &.{&.{cases[i / 2][1]}}), answer.rows);
+            }
+        }
+    }.run);
+}
+
+test "sql_expression: sqlite3 refuses MATCH too" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            for ([_][]const u8{ "'a' MATCH 'a'", "'a' NOT MATCH 'a'" }) |source| {
+                try testing.expectError(error.Unsupported, write(arena, source));
+                const sql = try std.mem.concat(arena, u8, &.{ "SELECT ", source });
+                const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{.{ .sql = sql, .columns = 1 }}, &log.writer);
+                const refusal = answers[0].refusal orelse return error.NotRefused;
+                try testing.expectEqualStrings("unable to use function MATCH in the requested context", reasonOf(refusal));
+            }
+        }
+    }.run);
+}
+
+test "sql_expression: BETWEEN, IN and CASE follow the grammar of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &.{}, .closed, &.{
+                "1 BETWEEN NOT 0 AND 1",             "1 BETWEEN 2 AND NOT 3 = 4 AND 5", "1 BETWEEN 2 = 3 AND 4",                        "1 LIKE NOT 2 BETWEEN 3 AND 4 ESCAPE '5'",
+                "1 BETWEEN 0 BETWEEN 0 AND 4 AND 5", "2 IS (NOT 1 IN ())",              "1 BETWEEN CASE WHEN 2 AND 0 THEN 4 END AND 5", "'a' IN ('A' COLLATE nocase)",
+                "'a' COLLATE nocase IN ('A')",       "1 IN ('1')",                      "'a' IN ('A' COLLATE nocase, 'b')",             "CASE 'a' WHEN 'A' COLLATE nocase THEN 1 END",
+            }, &seen);
+            try testing.expectEqualDeep(Seen{ .values = 12 }, seen);
+
+            // Older versions give another answer to these. See `hasTruthTestOfNotInNothing`.
+            if (!is_old) {
+                seen = .{};
+                try compare(arena, space, sqlite3, &.{}, .closed, &.{
+                    "2 IS (1 NOT IN ())", "2 IS NOT (1 NOT IN ())", "2 IS (1 NOT IN ()) COLLATE nocase",
+                }, &seen);
+                try testing.expectEqualDeep(Seen{ .values = 3 }, seen);
+            }
+
+            seen = .{};
+            try compare(arena, space, sqlite3, &.{}, .closed, &.{
+                "1 BETWEEN 0 OR 1 AND 2",        "1 BETWEEN 0 OR 1 AND 2 AND 3",         "1 BETWEEN 2",                                 "(1 BETWEEN 2) AND 3",
+                "1 LIKE 2 BETWEEN 3 ESCAPE 4",   "1 NOT NOT BETWEEN 2 AND 3",            "abs(1 BETWEEN 2, 3)",                         "1 IN 2",
+                "1 IN x'00'",                    "1 IN (2,)",                            "1 IN (,2)",                                   "1 IN (DISTINCT 2)",
+                "1 IN (2 ORDER BY 3)",           "1 IN (2) (3)",                         "CASE END",                                    "CASE 1 END",
+                "CASE WHEN 1 END",               "CASE WHEN 1 ELSE 2 END",               "CASE 1 ELSE 2 END",                           "CASE WHEN 1 THEN 2 THEN 3 END",
+                "CASE WHEN 1 WHEN 2 THEN 3 END", "CASE WHEN 1 THEN 2 ELSE 3 ELSE 4 END", "CASE WHEN 1 THEN 2 ELSE 3 WHEN 4 THEN 5 END", "CASE 1, 2 WHEN 3 THEN 4 END",
+            }, &seen);
+            try testing.expectEqualDeep(Seen{ .unreadable = 24 }, seen);
+
+            // Names in these places, which are also words of a `CASE`.
+            seen = .{};
+            try compare(arena, space, sqlite3, &.{ "CREATE TABLE t(\"end\", a)", "INSERT INTO t VALUES (1, 2)" }, .{ .after = " FROM t" }, &.{
+                "CASE end WHEN end THEN end ELSE end END", "CASE WHEN 0 THEN a ELSE end END", "a IN (end, 2)", "a BETWEEN end AND end + 1", "a IN (no, 2)",
+            }, &seen);
+            try testing.expectEqualDeep(Seen{ .values = 4, .refused = 1 }, seen);
+        }
+    }.run);
+}
+
+test "sql_expression: trees of BETWEEN, IN and CASE are too deep where they are for sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions have another limit on what is open at the same time.
+            if (is_old) return;
+            const limit = sql_expression.max_depth;
+            var sources: std.ArrayList([]const u8) = .empty;
+            for ([_]usize{ limit - 1, limit }) |count| {
+                for ([_][2][]const u8{
+                    .{ "", " BETWEEN 0 AND 1" },
+                    .{ "", " IN (1, 2)" },
+                    .{ "CASE ", " WHEN 1 THEN 2 END" },
+                }) |around| try sources.append(arena, try repeated(arena, around[0], around[1], count));
+            }
+            for ([_]usize{ limit / 2 - 1, limit / 2 }) |count| {
+                try sources.append(arena, try repeated(arena, "", " NOT BETWEEN 0 AND 1", count));
+                try sources.append(arena, try repeated(arena, "", " NOT IN (1, 2)", count));
+            }
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &.{}, .{}, sources.items, &seen);
+            try testing.expectEqualDeep(Seen{ .values = 5, .refused = 5 }, seen);
+        }
+    }.run);
+}
+
 test "sql_expression: trees are too deep where they are for sqlite3" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
@@ -292,6 +410,8 @@ const Generator = struct {
     arena: Allocator,
     random: std.Random,
     tokens: std.ArrayList([]const u8) = .empty,
+    /// Whether to also make `BETWEEN`, `IN` and `CASE`.
+    has_word_forms: bool = false,
 
     const constants = [_][]const u8{
         "0",                   "1",                   "2",                  "3",   "10",      "007",  "0x1F", "1.5",     ".5",    "2.",
@@ -330,6 +450,7 @@ const Generator = struct {
 
     fn expression(self: *Generator, depth: usize) Allocator.Error!void {
         if (depth == 0) return self.add(self.pick(&constants));
+        if (self.has_word_forms and self.random.uintLessThan(u8, 3) == 0) return self.wordForm(depth);
         switch (self.random.uintLessThan(u8, 32)) {
             0...15 => {
                 try self.expression(self.below(depth));
@@ -383,6 +504,45 @@ const Generator = struct {
         }
     }
 
+    fn wordForm(self: *Generator, depth: usize) Allocator.Error!void {
+        switch (self.random.uintLessThan(u8, 3)) {
+            0 => {
+                try self.expression(self.below(depth));
+                if (self.random.boolean()) try self.add("NOT");
+                try self.add("BETWEEN");
+                try self.expression(self.below(depth));
+                try self.add("AND");
+                try self.expression(self.below(depth));
+            },
+            1 => {
+                try self.expression(self.below(depth));
+                if (self.random.boolean()) try self.add("NOT");
+                try self.add("IN");
+                try self.add("(");
+                for (0..self.random.uintLessThan(usize, 4)) |i| {
+                    if (i > 0) try self.add(",");
+                    try self.expression(self.below(depth));
+                }
+                try self.add(")");
+            },
+            else => {
+                try self.add("CASE");
+                if (self.random.boolean()) try self.expression(self.below(depth));
+                for (0..self.random.intRangeAtMost(usize, 1, 3)) |_| {
+                    try self.add("WHEN");
+                    try self.expression(self.below(depth));
+                    try self.add("THEN");
+                    try self.expression(self.below(depth));
+                }
+                if (self.random.boolean()) {
+                    try self.add("ELSE");
+                    try self.expression(self.below(depth));
+                }
+                try self.add("END");
+            },
+        }
+    }
+
     /// Takes out, repeats, or replaces one token.
     fn damage(self: *Generator) !void {
         const tokens = &self.tokens;
@@ -408,28 +568,111 @@ const Generator = struct {
     }
 };
 
-test "sql_expression: random expressions of constants have the same value after they are written" {
-    try oracle.forEach(struct {
-        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            const per_seed = 300;
-            var seen: Seen = .{};
-            for (0..seeds.count) |seed| {
-                errdefer std.debug.print("seed: {d}\n", .{seed});
-                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                var prng: std.Random.DefaultPrng = .init(seed);
-                var generator: Generator = .{ .arena = arena, .random = prng.random() };
-                var sources: [per_seed][]const u8 = undefined;
-                for (&sources) |*source| source.* = try generator.make();
-                try compare(arena, space, sqlite3, &.{}, .closed, &sources, &seen);
+/// Whether `x NOT IN ()` is on the right of an `IS` or `IS NOT` anywhere in `expression`.
+///
+/// Versions before 3.55 take it as the word `TRUE`, also below a `COLLATE`, so the `IS` asks whether its left side is true.
+/// The text that azito writes has `NOT (x IN ())` there, which is an ordinary value for them. The tree is the same for both,
+/// so this is also true if the source already has the second form.
+fn hasTruthTestOfNotInNothing(expression: *const sql_expression.Expression) bool {
+    const has = hasTruthTestOfNotInNothing;
+    switch (expression.*) {
+        .null, .number, .text, .blob, .name => return false,
+        .unary => |unary| return has(unary.operand),
+        .binary => |binary| {
+            if (binary.operator == .is or binary.operator == .is_not) {
+                var right = binary.right;
+                while (right.* == .collate) right = right.collate.operand;
+                if (right.* == .unary and right.unary.operator == .not) {
+                    const operand = right.unary.operand;
+                    if (operand.* == .in and operand.in.items.len == 0) return true;
+                }
             }
-            // The comparison means little if few of them have a value.
-            errdefer std.debug.print("{any}\n", .{seen});
-            try testing.expect(seen.values >= seeds.count * per_seed * 7 / 10);
-            try testing.expect(seen.unreadable >= seeds.count * per_seed / 20);
-            try testing.expect(seen.refused > 0);
-            try testing.expect(seen.unsupported <= seeds.count * per_seed / 100);
+            return has(binary.left) or has(binary.right);
+        },
+        .match => |match| return has(match.value) or has(match.pattern) or (if (match.escape) |escape| has(escape) else false),
+        .between => |between| return has(between.value) or has(between.lower) or has(between.upper),
+        .in => |in| {
+            for (in.items) |*item| if (has(item)) return true;
+            return has(in.value);
+        },
+        .case => |case| {
+            for (case.branches) |*branch| if (has(&branch.when) or has(&branch.then)) return true;
+            if (case.operand) |operand| if (has(operand)) return true;
+            return if (case.otherwise) |otherwise| has(otherwise) else false;
+        },
+        .collate => |collate| return has(collate.operand),
+        .cast => |cast| return has(cast.operand),
+        .call => |call| {
+            for (call.arguments) |*argument| if (has(argument)) return true;
+            return false;
+        },
+    }
+}
+
+test "sql_expression: NOT IN () is found on the right of IS" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{
+        .{ "2 IS (1 NOT IN ())", true },
+        .{ "2 IS NOT (1 NOT IN ())", true },
+        .{ "2 IS (1 NOT IN ()) COLLATE nocase", true },
+        .{ "abs(CASE WHEN 1 IN (3, 2 IS (1 NOT IN ())) THEN 1 END)", true },
+        .{ "2 IS 1 NOT IN ()", false },
+        .{ "(1 NOT IN ()) IS 2", false },
+        .{ "2 IS (1 IN ())", false },
+        .{ "2 IS (1 NOT IN (3))", false },
+        .{ "2 IS +(1 NOT IN ())", false },
+        .{ "2 = (1 NOT IN ())", false },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        const expression = try sql_expression.parse(arena.allocator(), case[0]);
+        try testing.expectEqual(case[1], hasTruthTestOfNotInNothing(&expression));
+    }
+}
+
+/// Compares random expressions of all seeds.
+fn compareRandom(space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool, has_word_forms: bool) !void {
+    const per_seed = 300;
+    var seen: Seen = .{};
+    for (0..seeds.count) |seed| {
+        errdefer std.debug.print("seed: {d}\n", .{seed});
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var generator: Generator = .{ .arena = arena, .random = prng.random(), .has_word_forms = has_word_forms };
+        var sources: [per_seed][]const u8 = undefined;
+        for (&sources) |*source| while (true) {
+            source.* = try generator.make();
+            if (!is_old) break;
+            const expression = sql_expression.parse(arena, source.*) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => break,
+            };
+            if (!hasTruthTestOfNotInNothing(&expression)) break;
+        };
+        try compare(arena, space, sqlite3, &.{}, .closed, &sources, &seen);
+    }
+    // The comparison means little if few of them have a value.
+    errdefer std.debug.print("{any}\n", .{seen});
+    try testing.expect(seen.values >= seeds.count * per_seed * 7 / 10);
+    try testing.expect(seen.unreadable >= seeds.count * per_seed / 20);
+    try testing.expect(seen.refused > 0);
+    try testing.expect(seen.unsupported <= seeds.count * per_seed / 100);
+}
+
+test "sql_expression: random expressions of constants have the same value after they are written" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try compareRandom(space, sqlite3, is_old, false);
+        }
+    }.run);
+}
+
+test "sql_expression: random expressions with BETWEEN, IN and CASE have the same value after they are written" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try compareRandom(space, sqlite3, is_old, true);
         }
     }.run);
 }
