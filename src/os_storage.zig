@@ -62,7 +62,7 @@ pub const OsStorage = struct {
             if (file.handle.mode == .read_write) return file.handle.lockExclusive();
             const owner = file.owner;
             const writable = open_files.reuse(owner.dir.handle, file.main_path, .read_write) orelse
-                try owner.openHandle(file.main_path, .read_write, .existing);
+                owner.openHandle(file.main_path, .read_write, .existing) catch |err| return hideDirectory(err);
             // While there is a lock, releasing the handle does not close it.
             defer writable.release(false);
             // The name was given to a different file after this one was opened. The siblings no
@@ -184,9 +184,16 @@ pub const OsStorage = struct {
             .create_sibling => |main| self.createSibling(path, main),
         } catch |err| {
             reservation.cancel();
-            return self.mapError(err);
+            // Opening a directory for writing fails here, before the table can refuse it.
+            return if (err == error.IsDir) error.IsDir else self.mapError(err);
         };
         return reservation.add(opened, mode);
+    }
+
+    /// `error.IsDir` is only for opening the main file. Anywhere else, a directory in the way is
+    /// `error.InputOutput`.
+    fn hideDirectory(err: Error) Error {
+        return if (err == error.IsDir) error.InputOutput else err;
     }
 
     /// Opens a sibling file. If there is none, creates it with the owner, group, and mode of
@@ -335,9 +342,9 @@ pub const OsStorage = struct {
         const owner = file.owner;
         const path = try file.siblingPath(suffix);
         defer owner.gpa.free(path);
-        if (!options.create) return owner.openFile(path, file.main_path, file.handle.mode, .existing);
+        if (!options.create) return owner.openFile(path, file.main_path, file.handle.mode, .existing) catch |err| hideDirectory(err);
         const main = try readOwnership(owner.dir.handle, file.main_path);
-        return owner.openFile(path, file.main_path, .read_write, .{ .create_sibling = main });
+        return owner.openFile(path, file.main_path, .read_write, .{ .create_sibling = main }) catch |err| hideDirectory(err);
     }
 
     fn deleteSibling(ptr: *anyopaque, suffix: []const u8) Error!void {
@@ -585,7 +592,7 @@ test "storage: OsStorage opens only existing files for reading" {
 
     try dir.createDir(testing.io, "sub", .default_dir);
     fixture.os.path = "sub";
-    try testing.expectError(error.InputOutput, fixture.os.openReadOnly());
+    try testing.expectError(error.IsDir, fixture.os.openReadOnly());
 }
 
 test "storage: OsStorage opened for reading opens its neighbors for reading" {
@@ -809,7 +816,36 @@ test "storage: OsStorage reports open failures" {
     try testing.expectError(error.FileNotFound, fixture.open());
     try fixture.tmp.dir.createDir(testing.io, "sub", .default_dir);
     fixture.os.path = "sub";
-    try testing.expectError(error.InputOutput, fixture.open());
+    try testing.expectError(error.IsDir, fixture.open());
+}
+
+test "storage: OsStorage reports a directory as such only in place of the main file" {
+    var fixture: Fixture = undefined;
+    fixture.init(testing.allocator, 0);
+    defer fixture.deinit();
+    const dir = fixture.tmp.dir;
+    const file = try fixture.open();
+    defer file.close();
+    try dir.createDir(testing.io, "db-wal", .default_dir);
+    try testing.expectError(error.InputOutput, file.openSibling("-wal", .{}));
+    try testing.expectError(error.InputOutput, file.openSibling("-wal", .{ .create = true }));
+
+    const reader = try fixture.os.openReadOnly();
+    defer reader.close();
+    try testing.expectError(error.InputOutput, reader.openSibling("-wal", .{}));
+}
+
+test "storage: OsStorage does not report a directory when it raises a lock" {
+    var fixture: Fixture = undefined;
+    fixture.init(testing.allocator, 0);
+    defer fixture.deinit();
+    const dir = fixture.tmp.dir;
+    try dir.writeFile(testing.io, .{ .sub_path = "db", .data = "main" });
+    const file = try fixture.os.openReadOnly();
+    defer file.close();
+    try dir.deleteFile(testing.io, "db");
+    try dir.createDir(testing.io, "db", .default_dir);
+    try testing.expectError(error.InputOutput, file.lock(.exclusive));
 }
 
 fn useEveryAllocation(gpa: Allocator) !void {

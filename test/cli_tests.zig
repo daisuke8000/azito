@@ -238,7 +238,26 @@ test "cli: a neighbor that cannot be read is named" {
             }
             // When the main file cannot be read, the message does not name the neighbor.
             try space.dir.createDir(space.io, "folder.db", .default_dir);
-            try expectFailure(arena, space.dir, &.{ "tables", "folder.db" }, "azito: folder.db: input/output error\n");
+            try expectFailure(arena, space.dir, &.{ "tables", "folder.db" }, "azito: folder.db: is a directory\n");
+        }
+    }.run, .{});
+}
+
+test "cli: a folder given as the file is told to be a directory" {
+    try workspace.run(testing.allocator, testing.io, struct {
+        fn run(space: Workspace) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            try space.dir.createDir(space.io, "folder", .default_dir);
+            try space.dir.symLink(space.io, "folder", "link", .{});
+            for ([_][]const u8{ "folder", "folder/", "link", "." }) |path| {
+                errdefer std.debug.print("{s}\n", .{path});
+                const message = try std.fmt.allocPrint(arena, "azito: {s}: is a directory\n", .{path});
+                try expectFailure(arena, space.dir, &.{ "tables", path }, message);
+                try expectFailure(arena, space.dir, &.{ "check", path }, message);
+                try expectFailure(arena, space.dir, &.{ "dump", path, "t" }, message);
+            }
         }
     }.run, .{});
 }

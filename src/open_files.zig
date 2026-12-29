@@ -193,7 +193,7 @@ pub const Reservation = struct {
             // empty database. Directories never have our locks, so it can be closed right away.
             self.cancel();
             closeNow(file.handle);
-            return error.InputOutput;
+            return error.IsDir;
         }
         acquireMutex();
         defer mutex.unlock();
@@ -562,7 +562,7 @@ test "open files: failed opens leave nothing in the table" {
     const missing = fixture.files("missing");
     try testing.expectError(error.FileNotFound, missing.openReadOnly());
     const directory = fixture.files("sub");
-    try testing.expectError(error.InputOutput, directory.openReadOnly());
+    try testing.expectError(error.IsDir, directory.openReadOnly());
     try testing.expectEqual(0, rows.len());
 }
 
