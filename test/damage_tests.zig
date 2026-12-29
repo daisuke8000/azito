@@ -519,3 +519,60 @@ fn tableNames(arena: Allocator, bytes: []const u8) ![]const []const u8 {
     for (try db.entries()) |entry| if (entry.object == .table) try names.append(arena, try arena.dupe(u8, entry.name));
     return names.items;
 }
+
+const Split = enum { complete, refused };
+
+/// Splits `source` to its end or to the first unreadable part. Every step must move forward and stay inside `source`.
+fn splitTokens(arena: Allocator, source: []const u8) !Split {
+    errdefer std.debug.print("source: {X}\n", .{source});
+    // Copy to the exact length, so that no readable bytes are left after the end.
+    var tokenizer: azito.sql_token.Tokenizer = .{ .source = try arena.dupe(u8, source) };
+    var end: usize = 0;
+    while (tokenizer.next()) |maybe_token| {
+        const token = maybe_token orelse {
+            try testing.expectEqual(source.len, tokenizer.index);
+            return .complete;
+        };
+        try testing.expect(token.start >= end and token.end > token.start and token.end <= source.len);
+        end = token.end;
+        const text = source[token.start..token.end];
+        for ([_]bool{ false, true }) |negative| {
+            if (token.tag == .number) _ = azito.sql_token.readNumber(arena, text, negative) catch |err| switch (err) {
+                error.Unreadable, error.HexTooBig => {},
+                error.OutOfMemory => |e| return e,
+            };
+        }
+        if (token.tag == .variable) _ = azito.sql_token.variableNumber(text) catch |err| switch (err) {
+            error.VariableOutOfRange => {},
+        };
+    } else |err| switch (err) {
+        error.Unreadable => {
+            const span = tokenizer.unreadable.?;
+            try testing.expect(span.start >= end and span.end > span.start and span.end <= source.len);
+            return .refused;
+        },
+    }
+}
+
+test "damage: any bytes split into tokens or are refused at a place inside them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var counts: std.EnumArray(Split, usize) = .initFill(0);
+    // Every pair of bytes.
+    for (0..0x10000) |pair| {
+        _ = arena.reset(.retain_capacity);
+        counts.getPtr(try splitTokens(arena.allocator(), &.{ @intCast(pair >> 8), @intCast(pair & 0xff) })).* += 1;
+    }
+    // Longer ones, mostly of the characters that start or end something.
+    const common = "\"'`[]()-->>/**/<=!|$@#:::?0011_xXeE.+a \n\x0b;\xef\xbb\xbf";
+    var prng: std.Random.DefaultPrng = .init(4);
+    const random = prng.random();
+    for (0..100_000) |_| {
+        _ = arena.reset(.retain_capacity);
+        var buffer: [40]u8 = undefined;
+        const source = buffer[0..random.uintAtMost(usize, buffer.len)];
+        for (source) |*byte| byte.* = if (random.uintLessThan(u8, 16) == 0) random.int(u8) else common[random.uintLessThan(usize, common.len)];
+        counts.getPtr(try splitTokens(arena.allocator(), source)).* += 1;
+    }
+    for (counts.values) |count| try testing.expect(count > 1000);
+}
