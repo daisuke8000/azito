@@ -1,0 +1,435 @@
+//! Tests that compare how `azito.sql_expression` reads an expression with how the real sqlite3 does.
+//!
+//! sqlite3 cannot be asked for its tree. Instead, it computes both the source and the text that azito writes from its
+//! tree. In that text the parentheses say how everything groups, so a tree that groups in another way gives another value.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const azito = @import("azito");
+const oracle = @import("sqlite3.zig");
+const seeds = @import("seeds.zig");
+const statements = @import("statements.zig");
+const Workspace = @import("workspace.zig").Workspace;
+const sql_expression = azito.sql_expression;
+
+/// How many times each kind of result came up.
+const Seen = struct {
+    /// Both texts gave the same value.
+    values: usize = 0,
+    /// Both texts were refused for the same reason when they ran.
+    refused: usize = 0,
+    /// sqlite3 and azito both found that the source does not follow the grammar.
+    unreadable: usize = 0,
+    /// azito does not read it yet, so nothing was compared.
+    unsupported: usize = 0,
+};
+
+/// The SQL around each expression.
+const Frame = struct {
+    before: []const u8 = "SELECT ",
+    after: []const u8 = "",
+
+    /// Here, a word after the expression cannot be taken as the name of the column, nor a comma as the start of another one.
+    const closed: Frame = .{ .before = "SELECT (CASE WHEN 0 THEN 0 ELSE ", .after = " END)" };
+};
+
+/// Compares every one of `sources`. `setup` runs first.
+fn compare(
+    arena: Allocator,
+    space: Workspace,
+    sqlite3: oracle.Sqlite3,
+    setup: []const []const u8,
+    frame: Frame,
+    sources: []const []const u8,
+    seen: *Seen,
+) !void {
+    var log: Io.Writer.Allocating = .init(arena);
+    errdefer std.debug.print("{s}", .{log.written()});
+
+    var list: std.ArrayList(statements.Statement) = .empty;
+    for (setup) |sql| try list.append(arena, .{ .sql = sql, .columns = 0 });
+    const written = try arena.alloc(sql_expression.Error![]const u8, sources.len);
+    for (sources, written) |source, *text| {
+        // Even without a tree to write, there is a second statement, so that the answers stay in pairs.
+        text.* = write(arena, source);
+        for ([_][]const u8{ source, text.* catch source }) |expression| {
+            try list.append(arena, .{ .sql = try std.mem.concat(arena, u8, &.{ frame.before, expression, frame.after }), .columns = 1 });
+        }
+    }
+    const answers = try statements.run(arena, space, sqlite3, ":memory:", list.items, &log.writer);
+    for (answers[0..setup.len]) |answer| try testing.expectEqual(null, answer.refusal);
+
+    for (sources, written, 0..) |source, result, i| {
+        const answer = answers[setup.len + 2 * i];
+        const answer_to_written = answers[setup.len + 2 * i + 1];
+        errdefer std.debug.print("source: {s}\nazito: {s}\nsqlite3: {any} {?s}\nafter azito: {any} {?s}\n", .{
+            shortened(source),      shortened(result catch |err| @errorName(err)), answer.rows, answer.refusal,
+            answer_to_written.rows, answer_to_written.refusal,
+        });
+        const reason = if (answer.refusal) |message| reasonOf(message) else null;
+        if (result) |_| {
+            if (reason) |text| {
+                try testing.expect(!isAboutGrammar(text));
+                try testing.expectEqualStrings(text, reasonOf(answer_to_written.refusal orelse return error.NotRefused));
+                seen.refused += 1;
+            } else {
+                try testing.expectEqual(null, answer_to_written.refusal);
+                try testing.expectEqual(1, answer.rows.len);
+                seen.values += 1;
+            }
+            try testing.expectEqualDeep(answer.rows, answer_to_written.rows);
+        } else |err| switch (err) {
+            error.Syntax, error.Unreadable => {
+                try testing.expect(isAboutGrammar(reason orelse return error.NotRefused));
+                seen.unreadable += 1;
+            },
+            error.TooDeep => {
+                try testing.expectEqualStrings(too_deep, reason orelse return error.NotRefused);
+                seen.refused += 1;
+            },
+            error.Unsupported => seen.unsupported += 1,
+            error.OutOfMemory => |e| return e,
+        }
+    }
+}
+
+const too_deep = std.fmt.comptimePrint("Expression tree is too large (maximum depth {d})", .{sql_expression.max_depth});
+
+fn write(arena: Allocator, source: []const u8) sql_expression.Error![]const u8 {
+    const expression = try sql_expression.parse(arena, source);
+    return std.fmt.allocPrint(arena, "{f}", .{&expression});
+}
+
+/// The reason in a message of sqlite3, without the line number before it and the SQL after it.
+fn reasonOf(message: []const u8) []const u8 {
+    const line = message[0 .. std.mem.findScalar(u8, message, '\n') orelse message.len];
+    return (std.mem.cut(u8, line, ": ") orelse return line)[1];
+}
+
+fn isAboutGrammar(reason: []const u8) bool {
+    for ([_][]const u8{ "syntax error", "unrecognized token", "incomplete input" }) |part| {
+        if (std.mem.find(u8, reason, part) != null) return true;
+    }
+    return false;
+}
+
+fn shortened(text: []const u8) []const u8 {
+    return text[0..@min(text.len, 1000)];
+}
+
+/// Runs `function` with each sqlite3. The last argument tells whether it is older than 3.55, the version azito follows.
+fn forEach(comptime function: fn (Allocator, Workspace, oracle.Sqlite3, bool) anyerror!void) !void {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const result = try sqlite3.run(space, ":memory:", &.{"SELECT sqlite_version();"}, .{});
+            defer result.deinit(space.gpa);
+            const is_old = !try oracle.atLeastVersion(std.mem.trim(u8, result.stdout, "\r\n"), 3, 55);
+            try function(arena, space, sqlite3, is_old);
+        }
+    }.run);
+}
+
+test "sql_expression: well-known differences have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const cases = [_]struct { []const u8, statements.Value }{
+                .{ "NOT 1 = 2", .{ .integer = 1 } },
+                .{ "1 = 2 < 3", .{ .integer = 1 } },
+                .{ "-1 || 2", .{ .text = "-12" } },
+                .{ "1 + 2 || 3", .{ .integer = 24 } },
+                .{ "2 * 3 || 4", .{ .integer = 68 } },
+                .{ "- 'a' || 'b'", .{ .text = "0b" } },
+                .{ "NOT 0 + 1", .{ .integer = 0 } },
+                .{ "\"length\"('a')", .{ .integer = 1 } },
+                .{ "2 IS NOT 1 = 0", .{ .integer = 0 } },
+                .{ "typeof(-(9223372036854775808))", .{ .text = "integer" } },
+            };
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            var list: [2 * cases.len]statements.Statement = undefined;
+            for (cases, 0..) |case, i| {
+                for ([_][]const u8{ case[0], try write(arena, case[0]) }, list[2 * i ..][0..2]) |expression, *statement| {
+                    statement.* = .{ .sql = try std.mem.concat(arena, u8, &.{ "SELECT ", expression }), .columns = 1 };
+                }
+            }
+            const answers = try statements.run(arena, space, sqlite3, ":memory:", &list, &log.writer);
+            for (list, answers, 0..) |statement, answer, i| {
+                errdefer std.debug.print("{s}\n{?s}\n", .{ statement.sql, answer.refusal });
+                try testing.expectEqualDeep(@as([]const []const statements.Value, &.{&.{cases[i / 2][1]}}), answer.rows);
+            }
+        }
+    }.run);
+}
+
+test "sql_expression: trees are too deep where they are for sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            var seen: Seen = .{};
+            const limit = sql_expression.max_depth;
+            var sources: std.ArrayList([]const u8) = .empty;
+            for ([_]usize{ limit - 1, limit }) |count| {
+                try sources.append(arena, try repeated(arena, "", "+1", count));
+                // Older versions have another limit on what is open at the same time, and count `COLLATE` in another way.
+                if (is_old) continue;
+                for ([_][2][]const u8{
+                    .{ "NOT ", "" },
+                    .{ "- ", "" },
+                    .{ "+ ", "" },
+                    .{ "~", "" },
+                    .{ "", " AND 1" },
+                    .{ "", " LIKE 1" },
+                    .{ "", " COLLATE nocase" },
+                    .{ "CAST(", " AS INT)" },
+                }) |around| try sources.append(arena, try repeated(arena, around[0], around[1], count));
+            }
+            if (is_old) {
+                // The text that azito writes has too many parentheses for them.
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                for (sources.items, [_]bool{ true, false }) |source, is_accepted| {
+                    const sql = try std.mem.concat(arena, u8, &.{ "SELECT ", source });
+                    const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{.{ .sql = sql, .columns = 1 }}, &log.writer);
+                    if (is_accepted) {
+                        try testing.expectEqual(null, answers[0].refusal);
+                        _ = try write(arena, source);
+                    } else {
+                        try testing.expectEqualStrings(too_deep, reasonOf(answers[0].refusal orelse return error.NotRefused));
+                        try testing.expectError(error.TooDeep, write(arena, source));
+                    }
+                }
+                return;
+            }
+            for ([_]usize{ 499, 500 }) |count| try sources.append(arena, try repeated(arena, "", " NOT LIKE 1", count));
+            try sources.append(arena, try repeated(arena, "(", ")", 1001));
+            try compare(arena, space, sqlite3, &.{}, .{}, sources.items, &seen);
+            // Of each pair, only a row of `+` is fine even when it is longer.
+            try testing.expectEqualDeep(Seen{ .values = 12, .refused = 9 }, seen);
+        }
+    }.run);
+}
+
+/// `1` with `before` and `after` around it `count` times.
+fn repeated(arena: Allocator, before: []const u8, after: []const u8, count: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try out.appendSlice(arena, before);
+    try out.append(arena, '1');
+    for (0..count) |_| try out.appendSlice(arena, after);
+    return out.items;
+}
+
+test "sql_expression: names mean the same after they are written" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &.{
+                "CREATE TABLE t(a, \"b c\", \"d\"\"e\", [f`g], \"h]\", left, indexed, \"cast\", \"true\", n TEXT COLLATE nocase, \"NULL\")",
+                "INSERT INTO t VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 'Ab', 11)",
+            }, .{ .after = " FROM t" }, &.{
+                "a",            "A + 1",       "t.a",           "main.t.a",           "\"main\".[t].`a`",        "'main'.'t'.'a'",
+                "\"b c\"",      "[b c]",       "t.'b c'",       "\"d\"\"e\"",         "`d\"e`",                  "`f``g`",
+                "t.[f`g]",      "\"h]\"",      "left",          "t.left",             "indexed",                 "t.cast",
+                "\"cast\"",     "true",        "\"true\"",      "t.true",             "2 IS true",               "2 IS false",
+                "2 IS (true)",  "2 IS [true]", "2 IS NOT true", "\"NULL\"",           "NULL",                    "n = 'aB'",
+                "+n = 'aB'",    "'aB' = n",    "(n) = 'aB'",    "n || '' = 'aB'",     "count(*)",                "count(DISTINCT a)",
+                "max(a, left)", "u.a",         "main.u.a",      "no",                 "a.t",                     "temp.t.a",
+                "`no such`",    "a + + + a",   "CAST(a AS)",    "CAST(n AS \"INT\")", "'aB' = n COLLATE binary",
+            }, &seen);
+            // Only the names that `t` does not have are refused.
+            try testing.expectEqualDeep(Seen{ .values = 41, .refused = 6 }, seen);
+        }
+    }.run);
+}
+
+/// Every keyword of sqlite3, and some words that work as one only in certain places.
+const words =
+    \\ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST
+    \\CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE
+    \\DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN
+    \\FAIL FALSE FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED
+    \\INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT
+    \\NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE
+    \\RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWID ROWS SAVEPOINT SELECT
+    \\SET STORED STRICT TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER TRUE UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES
+    \\VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHIN WITHOUT
+;
+
+test "sql_expression: the same words can be names" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            var sources: std.ArrayList([]const u8) = .empty;
+            var iterator = std.mem.tokenizeAny(u8, words, " \n");
+            while (iterator.next()) |word| {
+                for ([_][2][]const u8{
+                    .{ "+", "" },          .{ "x.", "" },          .{ "", ".x" },            .{ "", "(1)" },
+                    .{ "1 COLLATE ", "" }, .{ "CAST(1 AS ", ")" }, .{ "CAST(1 AS x ", ")" }, .{ "1 ", " 2" },
+                    .{ "1 NOT ", " 2" },   .{ "1 ", "" },          .{ "f(", " 1)" },
+                }, 0..) |around, i| {
+                    // Older versions do not take these words as names of functions.
+                    const is_join_word = azito.create_table.keywords.get(word) == .name_only;
+                    if (is_old and is_join_word and i == 3) continue;
+                    try sources.append(arena, try std.mem.concat(arena, u8, &.{ around[0], word, around[1] }));
+                }
+            }
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &.{}, .closed, sources.items, &seen);
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expect(seen.values > 150);
+            try testing.expect(seen.refused > 300);
+            try testing.expect(seen.unreadable > 700);
+            try testing.expect(seen.unsupported < 40);
+        }
+    }.run);
+}
+
+/// Makes expressions of constants, as a list of tokens. Most operands have no parentheses around them, so what belongs
+/// together is up to the precedence.
+const Generator = struct {
+    arena: Allocator,
+    random: std.Random,
+    tokens: std.ArrayList([]const u8) = .empty,
+
+    const constants = [_][]const u8{
+        "0",                   "1",                   "2",                  "3",   "10",      "007",  "0x1F", "1.5",     ".5",    "2.",
+        "1e2",                 "25E-1",               "''",                 "'a'", "'B'",     "'12'", "'3x'", "'-1.50'", "'%'",   "'a_'",
+        "'it''s'",             "'\"'",                "x'31'",              "X''", "x'0061'", "NULL", "null", "true",    "FALSE",
+        "'é'",
+        "9223372036854775807", "9223372036854775809", "0xFFFFFFFFFFFFFFFF",
+    };
+    const infix = [_][]const u8{
+        "OR",   "AND",      "=",    "==",       "<>",   "!=", "IS", "IS NOT", "<", "<=", ">", ">=", "&", "|", "<<", ">>", "+", "-", "*", "/", "%", "||",
+        "LIKE", "NOT LIKE", "GLOB", "NOT GLOB", "like",
+    };
+    const prefix = [_][]const u8{ "NOT", "-", "+", "~" };
+    const postfix = [_][]const u8{ "ISNULL", "NOTNULL", "NOT NULL" };
+    const types = [_][]const u8{ "INT", "text", "REAL", "BLOB", "NUMERIC", "\"INT\"", "VARCHAR ( 10 )", "DECIMAL ( +3 , -1 )", "" };
+    const collations = [_][]const u8{ "nocase", "BINARY", "\"rtrim\"", "'NOCASE'" };
+    const functions = [_]struct { []const u8, usize }{
+        .{ "abs", 1 },    .{ "\"length\"", 1 }, .{ "[typeof]", 1 }, .{ "`quote`", 1 }, .{ "Hex", 1 },     .{ "coalesce", 3 },
+        .{ "max", 2 },    .{ "min", 3 },        .{ "ifnull", 2 },   .{ "nullif", 2 },  .{ "replace", 3 }, .{ "like", 2 },
+        .{ "substr", 2 },
+    };
+
+    fn make(self: *Generator) ![]const u8 {
+        self.tokens = .empty;
+        try self.expression(self.random.intRangeAtMost(usize, 1, 5));
+        // Some are broken, to compare what is refused.
+        if (self.random.uintLessThan(u8, 6) == 0) try self.damage();
+        var out: std.ArrayList(u8) = .empty;
+        for (self.tokens.items, 0..) |token, i| {
+            // There is always something in between, because two signs without a blank would start a comment.
+            if (i > 0) try out.appendSlice(self.arena, self.pick(&.{ " ", " ", " ", " ", "  ", "\t", "/**/", " /* - ( ' */ " }));
+            try out.appendSlice(self.arena, token);
+        }
+        return out.items;
+    }
+
+    fn expression(self: *Generator, depth: usize) Allocator.Error!void {
+        if (depth == 0) return self.add(self.pick(&constants));
+        switch (self.random.uintLessThan(u8, 32)) {
+            0...15 => {
+                try self.expression(self.below(depth));
+                try self.add(self.pick(&infix));
+                try self.expression(self.below(depth));
+            },
+            16...20 => {
+                try self.add(self.pick(&prefix));
+                try self.expression(depth - 1);
+            },
+            21, 22 => {
+                try self.expression(depth - 1);
+                try self.add(self.pick(&postfix));
+            },
+            23...25 => {
+                try self.add("(");
+                try self.expression(depth - 1);
+                try self.add(")");
+            },
+            26 => {
+                try self.expression(self.below(depth));
+                try self.add("LIKE");
+                try self.expression(self.below(depth));
+                try self.add("ESCAPE");
+                // Mostly a single character, because anything else is refused.
+                if (self.random.uintLessThan(u8, 8) == 0) try self.expression(1) else try self.add(self.pick(&.{ "'a'", "'%'", "1" }));
+            },
+            27, 28 => {
+                try self.expression(depth - 1);
+                try self.add("COLLATE");
+                try self.add(self.pick(&collations));
+            },
+            29 => {
+                try self.add("CAST");
+                try self.add("(");
+                try self.expression(depth - 1);
+                try self.add("AS");
+                try self.add(self.pick(&types));
+                try self.add(")");
+            },
+            else => {
+                const name, const count = functions[self.random.uintLessThan(usize, functions.len)];
+                try self.add(name);
+                try self.add("(");
+                for (0..count) |i| {
+                    if (i > 0) try self.add(",");
+                    try self.expression(self.below(depth));
+                }
+                try self.add(")");
+            },
+        }
+    }
+
+    /// Takes out, repeats, or replaces one token.
+    fn damage(self: *Generator) !void {
+        const tokens = &self.tokens;
+        const index = self.random.uintLessThan(usize, tokens.items.len);
+        const other = tokens.items[self.random.uintLessThan(usize, tokens.items.len)];
+        switch (self.random.uintLessThan(u8, 3)) {
+            0 => _ = tokens.orderedRemove(index),
+            1 => try tokens.insert(self.arena, index, other),
+            else => tokens.items[index] = other,
+        }
+    }
+
+    fn below(self: *Generator, depth: usize) usize {
+        return self.random.uintLessThan(usize, depth);
+    }
+
+    fn add(self: *Generator, token: []const u8) Allocator.Error!void {
+        if (token.len > 0) try self.tokens.append(self.arena, token);
+    }
+
+    fn pick(self: *Generator, from: []const []const u8) []const u8 {
+        return from[self.random.uintLessThan(usize, from.len)];
+    }
+};
+
+test "sql_expression: random expressions of constants have the same value after they are written" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const per_seed = 300;
+            var seen: Seen = .{};
+            for (0..seeds.count) |seed| {
+                errdefer std.debug.print("seed: {d}\n", .{seed});
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var prng: std.Random.DefaultPrng = .init(seed);
+                var generator: Generator = .{ .arena = arena, .random = prng.random() };
+                var sources: [per_seed][]const u8 = undefined;
+                for (&sources) |*source| source.* = try generator.make();
+                try compare(arena, space, sqlite3, &.{}, .closed, &sources, &seen);
+            }
+            // The comparison means little if few of them have a value.
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expect(seen.values >= seeds.count * per_seed * 7 / 10);
+            try testing.expect(seen.unreadable >= seeds.count * per_seed / 20);
+            try testing.expect(seen.refused > 0);
+            try testing.expect(seen.unsupported <= seeds.count * per_seed / 100);
+        }
+    }.run);
+}
