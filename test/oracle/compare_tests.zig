@@ -173,7 +173,7 @@ const Generator = struct {
 };
 
 /// Writes SQL for exactly `value`. Text is in the encoding of the database.
-fn writeValue(out: *Io.Writer, value: Value) !void {
+pub fn writeValue(out: *Io.Writer, value: Value) !void {
     switch (value) {
         .null => try out.writeAll("NULL"),
         // The smallest integer cannot be written as `-9223372036854775808` in every place.
