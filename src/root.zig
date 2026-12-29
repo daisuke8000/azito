@@ -24,6 +24,8 @@ pub const FaultStorage = @import("fault_storage.zig").FaultStorage;
 pub const OsStorage = @import("os_storage.zig").OsStorage;
 /// The file checker.
 pub const check = @import("check.zig");
+/// Compares two values in the order of sqlite3.
+pub const compare = @import("compare.zig");
 /// Reads `CREATE TABLE` statements.
 pub const create_table = @import("create_table.zig");
 /// A cursor that walks the tree of a table and reads the content bytes of its rows.
@@ -59,6 +61,7 @@ test {
     _ = @import("open_files.zig");
     _ = @import("os_storage.zig");
     _ = @import("check.zig");
+    _ = @import("compare.zig");
     _ = @import("create_table.zig");
     _ = @import("cursor.zig");
     _ = @import("database.zig");
