@@ -52,6 +52,8 @@ pub const real_text = @import("real_text.zig");
 pub const record = @import("record.zig");
 /// Reads `sqlite_schema`.
 pub const schema = @import("schema.zig");
+/// Splits SQL statements into tokens.
+pub const sql_token = @import("sql_token.zig");
 /// Converts text encodings.
 pub const text = @import("text.zig");
 /// Reads a single tree page.
