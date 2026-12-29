@@ -58,6 +58,10 @@ pub fn cast(arena: Allocator, value: Value, target: Affinity) Allocator.Error!Va
         } },
         .integer, .numeric, .real => {},
     }
+    if (target != .integer) switch (value) {
+        .null, .integer, .real => {},
+        .text, .blob => |bytes| if (readInfinity(bytes)) |infinity| return .{ .real = infinity },
+    };
     const number: ?Number = switch (value) {
         .null => unreachable,
         .integer => |integer| return if (target == .real) .{ .real = @floatFromInt(integer) } else value,
@@ -166,6 +170,16 @@ const Number = struct {
         return .{ .real = real };
     }
 };
+
+/// The infinity that `CAST` reads from the word `inf` in any case. A sign and white space may come
+/// before it, but only a NUL after it. A column does not know this word.
+fn readInfinity(source: []const u8) ?f64 {
+    const text = std.mem.trimStart(u8, source, whitespace);
+    const word = text[skipSign(text, 0)..];
+    if (!std.ascii.startsWithIgnoreCase(word, "inf")) return null;
+    if (word.len > 3 and word[3] != 0) return null;
+    return if (text[0] == '-') -std.math.inf(f64) else std.math.inf(f64);
+}
 
 /// The index after the sign at `start`, or `start` if there is none.
 fn skipSign(text: []const u8, start: usize) usize {
@@ -279,6 +293,38 @@ test "convert: CAST reads the number at the start of text and blobs" {
             try expectSame(.{ .integer = integer }, try cast(arena.allocator(), value, .integer));
             try expectSame(.{ .real = real }, try cast(arena.allocator(), value, .real));
             try expectSame(numeric, try cast(arena.allocator(), value, .numeric));
+        }
+    }
+}
+
+test "convert: CAST reads the word inf as infinity, but a column does not" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const infinity = std.math.inf(f64);
+    for ([_]struct { []const u8, f64 }{
+        .{ "Inf", infinity },
+        .{ "iNF", infinity },
+        .{ " \x0b+inf", infinity },
+        .{ "-Inf", -infinity },
+        .{ "-Inf\x00x", -infinity },
+        .{ "Inf ", 0 },
+        .{ "Infinity", 0 },
+        .{ "In", 0 },
+        .{ "- Inf", 0 },
+        .{ "+-Inf", 0 },
+        .{ "NaN", 0 },
+        .{ "1Inf", 1 },
+    }) |case| {
+        const text, const real = case;
+        errdefer std.debug.print("text: {s}\n", .{text});
+        for ([_]Value{ .{ .text = text }, .{ .blob = text } }) |value| {
+            try expectSame(.{ .real = real }, try cast(arena.allocator(), value, .real));
+            const numeric: Value = if (std.math.isInf(real)) .{ .real = real } else .{ .integer = @trunc(real) };
+            try expectSame(numeric, try cast(arena.allocator(), value, .numeric));
+            try expectSame(.{ .integer = if (real == 1) 1 else 0 }, try cast(arena.allocator(), value, .integer));
+        }
+        for ([_]Affinity{ .integer, .numeric, .real }) |affinity| {
+            try expectSame(.{ .text = text }, try applyAffinity(arena.allocator(), .{ .text = text }, affinity));
         }
     }
 }
