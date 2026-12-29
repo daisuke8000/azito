@@ -132,6 +132,9 @@ const cases = [_]Case{
     // The message has the name as it was written.
     case("LENGTH()", "LENGTH", &.{}, null),
     case("nope(1)", "nope", &.{.{ .integer = 1 }}, null),
+    case("lengt(1)", "lengt", &.{.{ .integer = 1 }}, null),
+    case("lenght(1)", "lenght", &.{.{ .integer = 1 }}, null),
+    case("length_(1)", "length_", &.{.{ .integer = 1 }}, null),
 };
 
 test "functions: well-known differences have the answers of sqlite3" {
@@ -185,7 +188,11 @@ const Generator = struct {
         return .{ .name = try self.nameLike(function.name), .arguments = arguments };
     }
 
-    /// Changes `name` a little, or not at all. No change leads to a function that only sqlite3 has.
+    /// Pieces that no function of sqlite3 has in its name.
+    const foreign = [_][]const u8{ " ", "\"", "'", "é", "!", "." };
+
+    /// Changes the case of some letters, and sometimes puts one of `foreign` into the name. A changed letter could
+    /// make a name that only sqlite3 knows, such as `power` from `lower`, and which ones it knows depends on its build.
     fn nameLike(self: Generator, name: []const u8) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(self.arena, name);
@@ -194,10 +201,9 @@ const Generator = struct {
         }
         const index = self.random.uintLessThan(usize, name.len);
         switch (self.random.uintLessThan(u8, 40)) {
-            0 => _ = out.orderedRemove(index),
-            1 => out.items[index] = self.random.intRangeAtMost(u8, ' ', '~'),
-            2 => try out.insertSlice(self.arena, index, self.pick(&.{ " ", "\"", "'", "é", "_" })),
-            3 => try out.append(self.arena, ' '),
+            0, 1 => try out.replaceRange(self.arena, index, 1, self.pick(&foreign)),
+            2 => try out.insertSlice(self.arena, index, self.pick(&foreign)),
+            3 => try out.appendSlice(self.arena, self.pick(&foreign)),
             else => {},
         }
         return out.items;
@@ -301,6 +307,31 @@ const Seen = struct {
         }
     }
 };
+
+test "functions: a seeded name is in the table or has a piece that no function has" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0);
+    const generator: Generator = .{ .arena = arena_state.allocator(), .random = prng.random() };
+    var known: usize = 0;
+    var changed: usize = 0;
+    for (0..2_000) |_| {
+        for (functions.table) |function| {
+            const name = try generator.nameLike(function.name);
+            errdefer std.debug.print("{s} from {s}\n", .{ name, function.name });
+            if (std.ascii.eqlIgnoreCase(name, function.name)) {
+                known += 1;
+                continue;
+            }
+            changed += 1;
+            // Letters, digits and `_` make up every name except those of the operators `->` and `->>`.
+            for (name) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "_->", byte) == null) break;
+            } else return error.TestNameCouldExist;
+        }
+    }
+    try testing.expect(known > 0 and changed > 0);
+}
 
 test "functions: seeded calls are answered or refused as by sqlite3" {
     try oracle.forEach(struct {
