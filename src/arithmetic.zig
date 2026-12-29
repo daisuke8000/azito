@@ -1,7 +1,8 @@
 //! Computes the arithmetic, bit, and `||` operators on values as sqlite3 3.55 does.
 //!
-//! Text and blobs count as the number at their start, or as 0 if there is none. Integers that
-//! overflow give a real number, and what has no answer, such as a division by zero, gives NULL.
+//! Text and blobs count as the number at their start, or as 0 if there is none. The word `inf`
+//! counts as infinity. Integers that overflow give a real number, and what has no answer, such as a
+//! division by zero, gives NULL.
 //!
 //! All text is UTF-8, and so are the bytes of blobs that are read as text.
 
@@ -47,7 +48,7 @@ pub const Binary = enum {
 };
 
 /// The most bytes that sqlite3 lets a text or blob have, unless it is told another limit.
-pub const default_max_len = 1_000_000_000;
+pub const default_max_len = @import("functions.zig").max_length;
 
 /// The errors of `binary`. Only `||` has any.
 pub const Error = Allocator.Error || error{
@@ -258,6 +259,21 @@ test "arithmetic: text and blobs count as the number at their start" {
     // The sign of a 0 in text counts only if the calculation is one of real numbers.
     try expectBinary(.{ .integer = 0 }, .multiply, .{ .text = "-0" }, .{ .integer = 1 });
     try expectBinary(.{ .real = -0.0 }, .multiply, .{ .text = "-0" }, .{ .real = 1 });
+}
+
+test "arithmetic: the word inf counts as infinity, but as 0 where an integer is needed" {
+    const infinity: Value = .{ .real = std.math.inf(f64) };
+    const inf: Value = .{ .text = "Inf" };
+    const seven: Value = .{ .integer = 7 };
+    try expectBinary(infinity, .add, inf, .{ .integer = 0 });
+    try expectBinary(infinity, .subtract, seven, .{ .blob = "-inf" });
+    try expectBinary(.null, .subtract, inf, inf);
+    try expectBinary(.{ .real = 0 }, .divide, seven, inf);
+    try expectBinary(.{ .real = 0 }, .remainder, inf, seven);
+    try expectBinary(.null, .remainder, seven, inf);
+    try expectBinary(.{ .integer = 7 }, .bit_or, seven, inf);
+    try expectSame(.{ .real = -std.math.inf(f64) }, unary(.minus, inf));
+    try expectSame(.{ .integer = -1 }, unary(.bit_not, inf));
 }
 
 test "arithmetic: shifts take any count" {

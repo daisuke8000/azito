@@ -50,6 +50,11 @@ const cases = [_]Case{
     .{ .sql = "CAST('1.0' AS NUMERIC)", .value = .{ .text = "1.0" }, .conversion = .{ .cast = "NUMERIC" }, .expected = .{ .integer = 1 } },
     .{ .sql = "CAST('1e3' AS NUMERIC)", .value = .{ .text = "1e3" }, .conversion = .{ .cast = "NUMERIC" }, .expected = .{ .integer = 1000 } },
     .{ .sql = "CAST('abc' AS REAL)", .value = .{ .text = "abc" }, .conversion = .{ .cast = "REAL" }, .expected = .{ .real = 0 } },
+    // 0 before 3.55.
+    .{ .sql = "CAST('-Inf' AS REAL)", .value = .{ .text = "-Inf" }, .conversion = .{ .cast = "REAL" }, .expected = .{ .real = -std.math.inf(f64) } },
+    .{ .sql = "CAST(' inf' AS NUMERIC)", .value = .{ .text = " inf" }, .conversion = .{ .cast = "NUMERIC" }, .expected = .{ .real = std.math.inf(f64) } },
+    .{ .sql = "CAST('Inf' AS INTEGER)", .value = .{ .text = "Inf" }, .conversion = .{ .cast = "INTEGER" }, .expected = .{ .integer = 0 } },
+    .{ .sql = "CAST('Infinity' AS REAL)", .value = .{ .text = "Infinity" }, .conversion = .{ .cast = "REAL" }, .expected = .{ .real = 0 } },
     // The name of the type has INT in it.
     .{ .sql = "CAST(1 AS FLOATING POINT)", .value = .{ .integer = 1 }, .conversion = .{ .cast = "FLOATING POINT" }, .expected = .{ .integer = 1 } },
     .{ .sql = "CAST('1' AS)", .value = .{ .text = "1" }, .conversion = .{ .cast = "" }, .expected = .{ .integer = 1 } },
@@ -109,9 +114,10 @@ fn dependsOnVersion(value: Value, conversion: Conversion, actual: Value) bool {
                 .integer, .numeric, .real => {},
             }
             // They do not end a number at a NUL, treat the sign of 0 in another way, and can round many digits in another way.
+            // They do not know the word `inf`.
             if (std.mem.findScalar(u8, text, 0) != null) return true;
             return switch (actual) {
-                .real => |real| real == 0 or text.len > 15,
+                .real => |real| real == 0 or std.math.isInf(real) or text.len > 15,
                 .integer => (conversion == .column or conversion.affinity() == .numeric) and text.len > 15,
                 .null, .text, .blob => false,
             };

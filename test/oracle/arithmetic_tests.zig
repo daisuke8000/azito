@@ -65,6 +65,8 @@ fn dependsOnVersion(op: Operator, operands: []const Value, actual: Value) bool {
             // They do not end a number at a NUL, treat the sign of 0 in another way, and can round many digits in another way.
             if (std.mem.findScalar(u8, text, 0) != null or text.len > 15) return true;
             if (actual == .real and actual.real == 0) return true;
+            // They do not know the word `inf`.
+            if (std.math.isInf(azito.convert.toReal(operand))) return true;
         },
     };
     return false;
@@ -99,6 +101,10 @@ const cases = [_]Case{
     .{ .sql = "'abc'+0", .a = .{ .text = "abc" }, .op = .add, .b = .{ .integer = 0 }, .expected = .{ .integer = 0 } },
     .{ .sql = "'9223372036854775808'+0", .a = .{ .text = "9223372036854775808" }, .op = .add, .b = .{ .integer = 0 }, .expected = .{ .real = 9.2233720368547758e+18 } },
     .{ .sql = "1e999 - 1e999", .a = infinity, .op = .subtract, .b = infinity, .expected = .null },
+    // `Inf` is infinity only from 3.55 on.
+    .{ .sql = "'Inf'+0", .a = .{ .text = "Inf" }, .op = .add, .b = .{ .integer = 0 }, .expected = infinity },
+    .{ .sql = "'-inf'%7", .a = .{ .text = "-inf" }, .op = .remainder, .b = .{ .integer = 7 }, .expected = .{ .real = 0 } },
+    .{ .sql = "'Infinity'+0", .a = .{ .text = "Infinity" }, .op = .add, .b = .{ .integer = 0 }, .expected = .{ .integer = 0 } },
     .{ .sql = "1 << 64", .a = .{ .integer = 1 }, .op = .shift_left, .b = .{ .integer = 64 }, .expected = .{ .integer = 0 } },
     .{ .sql = "1 << -1", .a = .{ .integer = 1 }, .op = .shift_left, .b = .{ .integer = -1 }, .expected = .{ .integer = 0 } },
     .{ .sql = "1 >> -1", .a = .{ .integer = 1 }, .op = .shift_right, .b = .{ .integer = -1 }, .expected = .{ .integer = 2 } },
@@ -294,6 +300,10 @@ test "arithmetic: numbers near the limits have the answers of sqlite3 in every t
             for ([_]f64{ -0.0, std.math.inf(f64), -std.math.inf(f64) }) |real| {
                 try values.append(arena_state.allocator(), .{ .real = real });
             }
+            for ([_][]const u8{ "Inf", " -iNF", "+inf\x00x", "Inf ", "Infinity", "NaN" }) |word| {
+                try values.append(arena_state.allocator(), .{ .text = word });
+                try values.append(arena_state.allocator(), .{ .blob = word });
+            }
             var seen: Seen = .{};
             try checkValues(space, sqlite3, values.items, &seen);
             try seen.expectOverflows();
@@ -310,13 +320,14 @@ const value_count = 24;
 
 fn seededValue(generator: convert_tests.Generator) !Value {
     const random = generator.random;
-    const integer = switch (random.uintLessThan(u8, 7)) {
+    const integer = switch (random.uintLessThan(u8, 14)) {
         // Counts for a shift, and divisors.
-        0, 1 => random.intRangeAtMost(i64, -70, 70),
+        0...3 => random.intRangeAtMost(i64, -70, 70),
         // The product of two of these is near a limit.
-        2 => random.intRangeAtMost(i64, 3037000490, 3037000510) * @as(i64, if (random.boolean()) 1 else -1),
+        4, 5 => random.intRangeAtMost(i64, 3037000490, 3037000510) * @as(i64, if (random.boolean()) 1 else -1),
         // Pairs of these overflow with every operator that can, also with `/`.
-        3 => ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64), -1, 1 })[random.uintLessThan(usize, 4)],
+        6, 7 => ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64), -1, 1 })[random.uintLessThan(usize, 4)],
+        8 => return .{ .text = ([_][]const u8{ "Inf", "-inf", "\t+INF", "Inf\x00", "inf ", "Infinity" })[random.uintLessThan(usize, 6)] },
         else => return generator.value(),
     };
     return switch (random.uintLessThan(u8, 4)) {
