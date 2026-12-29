@@ -200,6 +200,58 @@ test "statements: a statement that cannot be compared is an error, not a refusal
     }.run);
 }
 
+test "statements: a line that can end a statement is an error, not a refusal" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            for ([_]Statement{
+                .{ .sql = "SELECT 4\n/\n2", .columns = 1 },
+                .{ .sql = "SELECT 4 -- comment\n \t/ \n2", .columns = 1 },
+                .{ .sql = "SELECT 1 AS\ngo", .columns = 1 },
+                .{ .sql = "SELECT 1 AS\n Go \n", .columns = 1 },
+                .{ .sql = "INSERT INTO t VALUES (4\n/\n2)", .columns = 0 },
+                .{ .sql = "go\n", .columns = 0 },
+                // This one would be in a file of its own.
+                .{ .sql = "SELECT 4\n/\n'open", .columns = 1 },
+            }) |statement| try expectFailure(space, sqlite3, error.TerminatorLineInSql, &.{statement});
+            // Inside a quote or a comment, or with anything else on it, the line is only a part of the statement.
+            try expectAnswers(space, sqlite3, &.{
+                .{ .sql = "SELECT 'a\n/\ngo\n'", .rows = &.{&.{.{ .text = "a\n/\ngo\n" }}} },
+                .{ .sql = "SELECT 1 /*\n/\ngo\n*/", .rows = integers(&.{1}) },
+                .{ .sql = "SELECT 4\n/ 2 AS\ngone", .rows = integers(&.{2}) },
+            });
+        }
+    }.run);
+}
+
+test "statements: a write after WITH is not refused because of the SQL around a query" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const with = "WITH u(a) AS (SELECT 1), v AS MATERIALIZED (SELECT 2) ";
+            for ([_][]const u8{
+                "WITH u AS (SELECT 1) INSERT INTO t SELECT 1 RETURNING id",
+                with ++ "INSERT INTO t SELECT 1 RETURNING id",
+                with ++ "REPLACE INTO t SELECT 1 RETURNING id",
+                with ++ "UPDATE t SET id = 1 RETURNING id",
+                with ++ "/* comment */ delete FROM t RETURNING id",
+                // This row looks like a value in the form of `dump.writeValueSql`.
+                "INSERT INTO t VALUES (1) RETURNING 'null'",
+            }) |sql| {
+                try expectFailure(space, sqlite3, error.UnexpectedOutput, &.{ .{ .sql = create_t, .columns = 0 }, .{ .sql = sql, .columns = 1 } });
+            }
+            // Without rows, the write is run and has an answer.
+            try expectAnswers(space, sqlite3, &.{
+                .{ .sql = create_t, .columns = 0 },
+                .{ .sql = with ++ "INSERT INTO t SELECT a FROM u", .columns = 0 },
+                .{ .sql = with ++ "SELECT count(*) FROM t", .rows = integers(&.{6}) },
+                .{ .sql = with ++ "VALUES (3)", .rows = integers(&.{3}) },
+                .{ .sql = "WITH RECURSIVE replace(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM replace WHERE x < 3) SELECT x FROM replace", .rows = integers(&.{ 1, 2, 3 }) },
+                .{ .sql = "WITH u AS (SELECT 1)", .refusal = "" },
+                .{ .sql = "WITH u AS (SELECT 1) SELEC 1", .refusal = "syntax error" },
+            });
+        }
+    }.run);
+}
+
 test "statements: a sqlite3 that fails gives no answers" {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {

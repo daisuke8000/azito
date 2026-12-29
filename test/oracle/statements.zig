@@ -51,12 +51,13 @@ pub fn run(arena: Allocator, workspace: Workspace, sqlite3: Sqlite3, database: [
     var script: Io.Writer.Allocating = .init(arena);
     // `Sqlite3.run` asks sqlite3 to stop at the first refusal.
     try script.writer.writeAll(".bail off\n");
-    for (statements, 0..) |statement, i| {
-        const form = chooseForm(statement) catch |err| {
+    const forms = try arena.alloc(Form, statements.len);
+    for (statements, forms, 0..) |statement, *form, i| {
+        form.* = chooseForm(statement) catch |err| {
             try log.print("statement {d} cannot be passed to sqlite3 ({t}): {s}\n", .{ i, err, statement.sql });
             return err;
         };
-        switch (form) {
+        switch (form.*) {
             .query => try writeQuery(arena, &script.writer, statement),
             .as_is => try script.writer.print("{s}\n;\n", .{statement.sql}),
             .file => {
@@ -79,7 +80,7 @@ pub fn run(arena: Allocator, workspace: Workspace, sqlite3: Sqlite3, database: [
     var stderr: []const u8 = try arena.dupe(u8, result.stderr);
     const answers = try arena.alloc(Answer, statements.len);
     var refused = false;
-    for (answers, statements, 0..) |*answer, statement, i| {
+    for (answers, statements, forms, 0..) |*answer, statement, form, i| {
         const rows = takeUntilMark(&stdout, i);
         const message = takeUntilMark(&stderr, i);
         if (rows == null or message == null) {
@@ -91,8 +92,10 @@ pub fn run(arena: Allocator, workspace: Workspace, sqlite3: Sqlite3, database: [
             try log.print("statement {d} does not have {d} columns: {s}\n{s}", .{ i, statement.columns, statement.sql, message.? });
             return error.WrongColumnCount;
         }
+        // Without the SQL of `writeQuery`, a row is not in the form that `parseRows` reads, even if it looks like it.
+        const columns = if (form == .query) statement.columns else 0;
         answer.* = .{
-            .rows = parseRows(arena, rows.?, statement.columns) catch |err| {
+            .rows = parseRows(arena, rows.?, columns) catch |err| {
                 try log.print("cannot read the rows of statement {d}: {s}\n{s}", .{ i, statement.sql, rows.? });
                 return err;
             },
@@ -119,20 +122,27 @@ const Form = enum {
     file,
 };
 
-/// Finds where quotes and comments end. Everything else about the SQL is left to sqlite3.
+/// Finds where quotes and comments end, and whether the statement is a query. Everything else about the SQL is left to sqlite3.
 fn chooseForm(statement: Statement) !Form {
     const sql = statement.sql;
     // When sqlite3 reads a line, it stops at a NUL, and drops the CR of a CRLF.
     if (std.mem.findScalar(u8, sql, 0) != null) return error.NulInSql;
     if (std.mem.find(u8, sql, "\r\n") != null) return error.CrlfInSql;
 
-    var first: ?usize = null;
+    // The word that says what the statement does. It is empty if the SQL does not start with a word.
+    var verb: ?[]const u8 = null;
+    var after_parentheses = false;
     var depth: usize = 0;
     var balanced = true;
     var open_quote = false;
     var i: usize = 0;
     while (i < sql.len) {
         const rest = sql[i..];
+        // Depending on its version, sqlite3 can take such a line as a `;`, unless it is inside a quote or a comment.
+        if (i == 0 or sql[i - 1] == '\n') {
+            const line = std.mem.trim(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], &std.ascii.whitespace);
+            if (std.mem.eql(u8, line, "/") or std.ascii.eqlIgnoreCase(line, "go")) return error.TerminatorLineInSql;
+        }
         if (std.mem.startsWith(u8, rest, "--")) {
             i += std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             continue;
@@ -143,9 +153,21 @@ fn chooseForm(statement: Statement) !Form {
             i += 2 + len + 2;
             continue;
         }
+        if (std.mem.findScalar(u8, " \t\n\r\x0c", rest[0]) != null) {
+            i += 1;
+            continue;
+        }
+        const word = rest[0..wordLen(rest)];
+        // After `WITH`, the verb is the word that follows the parentheses of the last common table expression.
+        const follows_with = after_parentheses and std.ascii.eqlIgnoreCase(verb.?, "WITH") and !std.ascii.eqlIgnoreCase(word, "AS");
+        if (verb == null or (follows_with and word.len > 0)) verb = word;
+        after_parentheses = false;
+        if (word.len > 0) {
+            i += word.len;
+            continue;
+        }
         i += 1;
         switch (rest[0]) {
-            ' ', '\t', '\n', '\r', std.ascii.control_code.ff => continue,
             '\'', '"', '`', '[' => |quote| {
                 const len = std.mem.findScalar(u8, rest[1..], if (quote == '[') ']' else quote) orelse {
                     open_quote = true;
@@ -158,19 +180,19 @@ fn chooseForm(statement: Statement) !Form {
                 balanced = false;
             } else {
                 depth -= 1;
+                after_parentheses = depth == 0;
             },
             // Inside other SQL this would be a syntax error, which would look like a refusal.
             ';' => if (statement.columns > 0) return error.SemicolonInQuery,
             else => {},
         }
-        if (first == null) first = i - 1;
     }
 
     // With unbalanced parentheses, a statement could reach out of the SQL around it. sqlite3 refuses it as it is.
     if (!open_quote and balanced and depth == 0 and statement.columns > 0) {
-        const start = sql[first orelse sql.len ..];
-        for ([_][]const u8{ "SELECT", "VALUES", "WITH" }) |keyword| {
-            if (std.ascii.startsWithIgnoreCase(start, keyword)) return .query;
+        // Around anything else, such as a `WITH` that leads to `INSERT`, the SQL of `writeQuery` would be a syntax error.
+        for ([_][]const u8{ "SELECT", "VALUES" }) |keyword| {
+            if (std.ascii.eqlIgnoreCase(verb orelse "", keyword)) return .query;
         }
     }
     // sqlite3 runs such a line as a dot-command, or skips it, if no SQL comes before it.
@@ -179,6 +201,15 @@ fn chooseForm(statement: Statement) !Form {
         if (line.len > 0 and (line[0] == '.' or line[0] == '#')) return error.DotCommandInSql;
     }
     return if (open_quote) .file else .as_is;
+}
+
+/// The length of the name, keyword or number at the start of `text`. Zero if there is none.
+fn wordLen(text: []const u8) usize {
+    for (text, 0..) |byte, i| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '$', 0x80...0xff => {},
+        else => return i,
+    };
+    return text.len;
 }
 
 /// Writes SQL that runs a query and turns each value into the form of `dump.writeValueSql`.
