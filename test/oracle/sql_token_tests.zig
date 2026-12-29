@@ -59,14 +59,19 @@ const Context = struct {
         while (true) {
             // Start right after the previous token, so that the blank before the next one is compared too.
             // The comment ends the word `x` without being whitespace, which would change the meaning of a vertical tab.
-            const sql = try std.mem.concat(self.arena, u8, &.{ "ROLLBACK TO x/**/", source[tokenizer.index..] });
+            const prefix = "ROLLBACK TO x/**/";
+            const start = tokenizer.index;
             const token = tokenizer.next() catch |err| switch (err) {
                 error.Unreadable => {
                     const span = tokenizer.unreadable.?;
+                    const sql = try std.mem.concat(self.arena, u8, &.{ prefix, source[start..] });
                     return self.expectRefused(sql, try std.fmt.allocPrint(self.arena, ": unrecognized token: \"{s}\"\n", .{source[span.start..span.end]}));
                 },
             };
-            const is_end = token == null or token.?.tag == .semicolon;
+            const is_semicolon = token != null and token.?.tag == .semicolon;
+            const is_end = token == null or is_semicolon;
+            // Some versions parse every statement before running the first one, and would report an error after the `;` instead.
+            const sql = try std.mem.concat(self.arena, u8, &.{ prefix, source[start..if (is_semicolon) token.?.end else source.len] });
             try self.expectRefused(sql, if (is_end)
                 ": no such savepoint: x\n"
             else
