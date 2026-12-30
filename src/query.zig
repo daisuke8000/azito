@@ -1,0 +1,564 @@
+//! Runs `SELECT` statements on one table, or on no table, and gives the rows one by one with the
+//! answers of sqlite3 3.55. `Database.query` starts here.
+//!
+//! The table is read from its first row to its last, with the same cursor as in `database.zig`. Of
+//! each row, only the values that the expressions need are read. If those are all at the start of
+//! the row, the overflow pages of a long value after them are not read either.
+//!
+//! These are refused with `error.Unsupported`: `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`,
+//! aggregate functions, `INDEXED BY`, tables that `Database.table` refuses so, files whose text is
+//! UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
+//! texts in another order.
+//!
+//! No index is used, and this can be seen in two ways:
+//!
+//! * Without an `ORDER BY`, sqlite3 promises no order. If it uses an index, its order can differ.
+//! * With an index or the rowid, sqlite3 can skip rows without computing anything from them. Here a
+//!   condition before the one that uses the index is computed for those rows too, and can be refused.
+//!
+//! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
+//! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
+//! condition, it computes that one before the first row. Here it is computed in its place, so it can be
+//! refused in a statement that sqlite3 answers, or the other way round. The rows are the same.
+//!
+//! Of several mistakes in one statement, sqlite3 can name another one.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Column = @import("create_table.zig").Column;
+const Cursor = @import("database.zig").Cursor;
+const Database = @import("database.zig").Database;
+const Definition = @import("create_table.zig").Definition;
+const Entry = @import("schema.zig").Entry;
+const evaluate = @import("evaluate.zig");
+const Expression = @import("evaluate.zig").Expression;
+const FaultStorage = @import("fault_storage.zig").FaultStorage;
+const Fixture = @import("database_fixture.zig").Fixture;
+const header_reader = @import("header.zig");
+const missingValue = @import("default_value.zig").missingValue;
+const record = @import("record.zig");
+const resolve = @import("resolve.zig");
+const sql_select = @import("sql_select.zig");
+const Storage = @import("storage.zig").Storage;
+const tree_fixture = @import("tree_fixture.zig");
+const Value = @import("database.zig").Value;
+const testing = std.testing;
+
+/// The reasons to refuse a statement before any row is read. sqlite3 refuses it even if there are no
+/// rows.
+pub const PrepareError = sql_select.Error || resolve.Error || evaluate.PrepareError || error{
+    /// There is no statement in the text, or there is more than one.
+    NotOneStatement,
+};
+
+/// A statement whose expressions can be computed. It knows nothing about the pages of the file.
+pub const Statement = struct {
+    /// Owns everything here.
+    arena: std.heap.ArenaAllocator,
+    /// null if there is no `FROM`.
+    table: ?*const Entry,
+    /// The conditions to which no column matters. They are computed only once, before the first row.
+    constant_conditions: []const Expression,
+    /// The other conditions between the outer `AND`s of the `WHERE`.
+    row_conditions: []const Expression,
+    /// One for each column of the result.
+    columns: []const Expression,
+    /// How many values the expressions need from a row.
+    value_count: usize,
+    /// What `row_conditions` need.
+    condition_needs: Needs,
+    /// What `columns` need besides that.
+    column_needs: Needs,
+
+    /// Reads the only statement of `sql`, and finds its table and columns in `entries`, which are all
+    /// rows of `sqlite_schema`. The result points into `entries`, but not into `sql`. Call `deinit`
+    /// when done with it.
+    pub fn prepare(gpa: Allocator, sql: []const u8, entries: []const Entry) PrepareError!Statement {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
+        const select = try reader.next() orelse return error.NotOneStatement;
+        if (try reader.next() != null) return error.NotOneStatement;
+        const is_supported = !select.is_distinct and select.group_by.len == 0 and select.having == null and
+            select.order_by.len == 0 and select.limit == null;
+        if (!is_supported) return error.Unsupported;
+
+        const query = try resolve.resolve(arena, &select, entries);
+        const definition = if (query.table) |table| table.definition else null;
+        if (query.table) |table| {
+            if (table.definition.hasGenerated()) return error.Unsupported;
+            // sqlite3 refuses the statement if it cannot use the index, and that is not known here.
+            if (table.index == .only) return error.Unsupported;
+        }
+
+        var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition };
+        var conditions: std.ArrayList(*const resolve.Expression) = .empty;
+        if (query.where) |*where| try splitCondition(arena, &conditions, where);
+        var constant_conditions: std.ArrayList(Expression) = .empty;
+        var row_conditions: std.ArrayList(Expression) = .empty;
+        for (conditions.items) |condition| {
+            const prepared = try preparer.prepareCondition(condition);
+            try (if (prepared.is_constant) &constant_conditions else &row_conditions).append(arena, prepared.expression);
+        }
+        const condition_value_count = preparer.columns.items.len;
+        const columns = try arena.alloc(Expression, query.columns.len);
+        for (columns, query.columns) |*prepared, *column| prepared.* = try preparer.prepare(&column.expression);
+
+        const sources = preparer.columns.items;
+        const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
+        const column_needs: Needs = try .init(arena, definition, sources, condition_value_count, sources.len);
+        return .{
+            .arena = arena_state,
+            .table = if (query.table) |table| table.entry else null,
+            .constant_conditions = constant_conditions.items,
+            .row_conditions = row_conditions.items,
+            .columns = columns,
+            .value_count = sources.len,
+            .condition_needs = condition_needs,
+            .column_needs = column_needs,
+        };
+    }
+
+    /// Frees all memory.
+    pub fn deinit(self: *Statement) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
+    /// for them too.
+    fn splitCondition(arena: Allocator, conditions: *std.ArrayList(*const resolve.Expression), condition: *const resolve.Expression) Allocator.Error!void {
+        var inner = condition;
+        while (inner.* == .collate) inner = inner.collate.operand;
+        if (inner.* != .binary or inner.binary.operator != .@"and") return conditions.append(arena, condition);
+        try splitCondition(arena, conditions, inner.binary.left);
+        try splitCondition(arena, conditions, inner.binary.right);
+    }
+};
+
+/// Values that have to be read from a row before something can be computed. The place of a value is
+/// the one that `evaluate.Expression` knows it by.
+const Needs = struct {
+    /// In the order in which they are in the content of the row.
+    stored: []const Stored,
+    /// The place of the rowid, if it is needed.
+    rowid_place: ?usize,
+
+    const Stored = struct {
+        /// Which value of the content it is, counting from 0.
+        position: usize,
+        place: usize,
+        column: *const Column,
+    };
+
+    /// For the places from `start` to `end`. `sources` are those of all places.
+    fn init(arena: Allocator, definition: ?*const Definition, sources: []const evaluate.Source, start: usize, end: usize) Allocator.Error!Needs {
+        var stored: std.ArrayList(Stored) = .empty;
+        var rowid_place: ?usize = null;
+        for (sources[start..end], start..) |source, place| switch (source) {
+            .rowid => rowid_place = place,
+            .column => |index| try stored.append(arena, .{
+                // When the primary key of a `WITHOUT ROWID` table stores the same column twice, this is
+                // the first one. Only a generated column can be missing, and such a table was refused.
+                .position = std.mem.findScalar(usize, definition.?.record_columns, index).?,
+                .place = place,
+                .column = &definition.?.columns[index],
+            }),
+        };
+        std.mem.sortUnstable(Stored, stored.items, {}, struct {
+            fn isBefore(_: void, a: Stored, b: Stored) bool {
+                return a.position < b.position;
+            }
+        }.isBefore);
+        return .{ .stored = stored.items, .rowid_place = rowid_place };
+    }
+
+    /// Reads the values from the current row of `cursor` to their places in `values`. They are valid
+    /// until the cursor moves or `arena` is freed. Damage in a part of the row that is not needed is
+    /// not noticed.
+    fn read(self: *const Needs, arena: Allocator, cursor: *const Cursor, values: []record.Value) Cursor.Error!void {
+        if (self.rowid_place) |place| values[place] = .{ .integer = cursor.rowid().? }; // Only tables with rowids have the name.
+        if (self.stored.len == 0) return;
+        const content = switch (cursor.tree) {
+            inline else => |*tree| try tree.path.contentReader(),
+        };
+        const local = content.payload.local;
+        var ranges = content.forward();
+        const header_len = try record.Fields.headerLen(local, content.payload.len);
+        const header = if (header_len <= local.len) local[0..header_len] else header: {
+            const bytes = try arena.alloc(u8, header_len);
+            try ranges.read(bytes, 0);
+            break :header bytes;
+        };
+        var fields: record.Fields = try .init(header, content.payload.len);
+        var position: usize = 0;
+        for (self.stored) |stored| {
+            // A row that is older than the column has no value for it.
+            const found: ?record.Field = while (try fields.next()) |field| {
+                defer position += 1;
+                if (position == stored.position) break field;
+            } else null;
+            const value = if (found) |field| value: {
+                if (field.offset + field.len <= local.len) break :value try field.decode(local[field.offset..][0..field.len]);
+                const bytes = try arena.alloc(u8, field.len);
+                try ranges.read(bytes, @intCast(field.offset));
+                break :value try field.decode(bytes);
+            } else try missingValue(arena, stored.column.*);
+            values[stored.place] = Cursor.convertStored(value, stored.column.*);
+        }
+    }
+};
+
+/// The rows that a statement gives. `Database.query` makes it.
+///
+/// Like a `Cursor`, this holds the lock on the file until `deinit`, even after the last row. A
+/// statement without a table reads nothing from the file and holds no lock.
+pub const Rows = struct {
+    statement: Statement,
+    /// null if there is no `FROM`.
+    cursor: ?Cursor,
+    /// Owns the values of the current row, and what was needed to compute them.
+    arena: std.heap.ArenaAllocator,
+    state: State = .start,
+
+    const State = union(enum) {
+        start,
+        /// At a row, or right after it.
+        row,
+        /// There are no more rows.
+        end,
+        failed: Error,
+    };
+
+    /// The maximum amount of memory kept for the next row, so that the memory of a large row is not
+    /// held after it has been read.
+    const retained_size = 64 * 1024;
+
+    /// The errors of reading and computing a row.
+    pub const Error = Cursor.Error || evaluate.Error;
+
+    /// Frees the memory and returns the borrowed pages. If no cursor and no other `Rows` is left, this
+    /// also releases the lock. Call it before `Database.close`.
+    pub fn deinit(self: *Rows) void {
+        if (self.cursor) |*cursor| cursor.deinit();
+        self.arena.deinit();
+        self.statement.deinit();
+        self.* = undefined;
+    }
+
+    /// The number of values in each row.
+    pub fn columnCount(self: *const Rows) usize {
+        return self.statement.columns.len;
+    }
+
+    /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns.
+    /// Returns null when there are no more. The values can be used until `next` or `deinit` is called.
+    ///
+    /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
+    /// again gives the same error.
+    pub fn next(self: *Rows) Error!?[]const Value {
+        const found = self.findRow() catch |err| {
+            self.state = .{ .failed = err };
+            return err;
+        };
+        if (found == null) self.state = .end;
+        return found;
+    }
+
+    fn findRow(self: *Rows) Error!?[]const Value {
+        switch (self.state) {
+            .start => if (!try areTrue(self.arena.allocator(), self.statement.constant_conditions, &.{})) return null,
+            .row => {},
+            .end => return null,
+            .failed => |err| return err,
+        }
+        while (try self.advance()) if (try self.readRow()) |row| return row;
+        return null;
+    }
+
+    /// Moves to the next row of the table. Without a table, there is one row that has no values.
+    fn advance(self: *Rows) Cursor.Error!bool {
+        const is_first = self.state == .start;
+        self.state = .row;
+        const cursor = if (self.cursor) |*cursor| cursor else return is_first;
+        return if (is_first) cursor.first() else cursor.next();
+    }
+
+    /// Computes the columns for the current row of the table. Returns null if a condition is not true.
+    fn readRow(self: *Rows) Error!?[]const Value {
+        _ = self.arena.reset(.{ .retain_with_limit = retained_size }); // It can still be used even if nothing could be retained.
+        const arena = self.arena.allocator();
+        const statement = &self.statement;
+        const values = try arena.alloc(record.Value, statement.value_count);
+        if (self.cursor) |*cursor| try statement.condition_needs.read(arena, cursor, values);
+        if (!try areTrue(arena, statement.row_conditions, values)) return null;
+        // Only now, so that a long value is not read for a row that is left out.
+        if (self.cursor) |*cursor| try statement.column_needs.read(arena, cursor, values);
+        const row = try arena.alloc(Value, statement.columns.len);
+        for (row, statement.columns) |*value, *column| value.* = .fromRecord(try evaluate.evaluate(arena, column, values), .utf8);
+        return row;
+    }
+
+    /// Stops at the first condition that is not true.
+    fn areTrue(arena: Allocator, conditions: []const Expression, values: []const record.Value) evaluate.Error!bool {
+        for (conditions) |*condition| if (!try evaluate.isTrue(arena, condition, values)) return false;
+        return true;
+    }
+};
+
+/// Records the lock on a file that no other process uses. Only one can be used at a time.
+const WatchedLock = struct {
+    var vtable: Storage.VTable = undefined;
+    var level: Storage.LockLevel = undefined;
+
+    /// Returns a handle to the same thing as `file`. Only `file` needs to be closed.
+    fn wrap(file: Storage) Storage {
+        vtable = file.vtable.*;
+        vtable.lock = set;
+        vtable.unlock = set;
+        level = .none;
+        return .{ .ptr = file.ptr, .vtable = &vtable };
+    }
+
+    fn set(_: *anyopaque, wanted: Storage.LockLevel) Storage.Error!void {
+        level = wanted;
+    }
+};
+
+/// Checks all rows of `sql`.
+fn expectRows(expected: []const []const Value, db: *Database, sql: []const u8) !void {
+    errdefer std.debug.print("sql: {s}\n", .{sql});
+    var rows = try db.query(sql);
+    defer rows.deinit();
+    for (expected) |row| {
+        try testing.expectEqual(row.len, rows.columnCount());
+        try testing.expectEqualDeep(@as(?[]const Value, row), try rows.next());
+    }
+    for (0..2) |_| try testing.expectEqual(null, try rows.next());
+}
+
+/// Checks that `sql` starts, but gives `expected` in the place of its first row, however often it is asked.
+fn expectFailure(expected: Rows.Error, db: *Database, sql: []const u8) !void {
+    errdefer std.debug.print("sql: {s}\n", .{sql});
+    var rows = try db.query(sql);
+    defer rows.deinit();
+    for (0..2) |_| try testing.expectError(expected, rows.next());
+}
+
+fn textValue(bytes: []const u8) Value {
+    return .{ .text = .{ .bytes = bytes, .encoding = .utf8 } };
+}
+
+/// `abs` of the smallest integer, which is refused when it is computed.
+const failing = "abs(-9223372036854775808)";
+
+test "query: a table is filtered and computed" {
+    var fixture: Fixture = undefined;
+    // NULL, 7, 1, and `x`. The second row has only the first two values.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, n, r REAL, s DEFAULT 'd')",
+        .node = .{ .rows = &.{ "\x05\x00\x01\x09\x0f\x07x", "\x03\x00\x01\x08" } },
+    }, .{ .sql = "CREATE TABLE u(a, k PRIMARY KEY) WITHOUT ROWID", .node = .{ .index_items = &.{ "\x03\x01\x09\x05", "\x03\x01\x08\x06" } } } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const first = [_]Value{ .{ .integer = 1 }, .{ .integer = 7 }, .{ .real = 1 }, textValue("x") };
+    const second = [_]Value{ .{ .integer = 2 }, .{ .integer = 8 }, .null, textValue("d") };
+    try expectRows(&.{ &first, &second }, db, "SELECT * FROM t");
+    try expectRows(&.{&(first ++ first)}, db, "SELECT t.*, * FROM t WHERE n = 7;");
+    try expectRows(&.{&.{ .{ .real = 1 }, textValue("real") }}, db, "SELECT r, typeof(r) FROM t WHERE r");
+    try expectRows(&.{&.{ textValue("d8"), .{ .integer = 2 } }}, db, "SELECT s || n AS z, rowid FROM t WHERE z = 'd8' AND r IS NULL");
+    try expectRows(&.{ &.{.{ .integer = 5 }}, &.{.{ .integer = 5 }} }, db, "SELECT 5 FROM T AS x");
+    try expectRows(&.{&.{ .{ .integer = 0 }, .{ .integer = 6 } }}, db, "SELECT a, k FROM u WHERE a < 1");
+    try expectRows(&.{}, db, "SELECT * FROM t WHERE n > 8");
+}
+
+test "query: without a table there is at most one row, and no lock" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, WatchedLock.wrap(fixture.file), .{});
+    defer db.close();
+    try expectRows(&.{&.{ .{ .integer = 3 }, .null }}, db, "SELECT 1 + 2, NULL");
+    try expectRows(&.{&.{.{ .integer = 1 }}}, db, "SELECT 1 AS n WHERE n AND 'a' < 'b'");
+    try expectRows(&.{}, db, "SELECT " ++ failing ++ " WHERE NULL");
+    var rows = try db.query("SELECT 1");
+    defer rows.deinit();
+    try testing.expectEqual(.none, WatchedLock.level);
+}
+
+test "query: conditions without a column are computed once, before the table is read" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{"\x02\x09"} } }, .{ .sql = "CREATE TABLE u(a)" }, .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // `u` has no rows, and `v` cannot be read.
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM u WHERE a = 1 AND " ++ failing);
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t WHERE (a = 2 AND " ++ failing ++ ") COLLATE nocase");
+    try expectRows(&.{}, db, "SELECT 1 FROM v WHERE a AND 0.0 AND " ++ failing);
+    try expectFailure(error.Corrupt, db, "SELECT 1 FROM v WHERE 1");
+    // These have a column, even if its value does not matter.
+    try expectRows(&.{}, db, "SELECT 1 FROM u WHERE (a OR 1) = " ++ failing);
+    try expectRows(&.{}, db, "SELECT " ++ failing ++ " FROM u");
+    // Here it is known that the condition is false.
+    try expectRows(&.{}, db, "SELECT 1 FROM t WHERE abs(-9223372036854775808 + 0 * a) AND abs(a) IN ()");
+    try expectRows(&.{}, db, "SELECT 1 FROM v WHERE (abs(a) AND false) OR 0");
+    try expectRows(&.{}, db, "SELECT 1 FROM t WHERE a = 2 AND (" ++ failing ++ " OR a)");
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t WHERE a = 1 AND (" ++ failing ++ " OR a)");
+}
+
+test "query: rows before an error are good, and none come after it" {
+    var fixture: Fixture = undefined;
+    // 1, the smallest integer, and 0.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x06\x80\x00\x00\x00\x00\x00\x00\x00", "\x02\x08" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    var rows = try db.query("SELECT abs(a) FROM t");
+    defer rows.deinit();
+    try testing.expectEqualDeep(@as(?[]const Value, &.{.{ .integer = 1 }}), try rows.next());
+    for (0..2) |_| try testing.expectError(error.IntegerOverflow, rows.next());
+}
+
+test "query: what is not supported and what is wrong is refused, and no lock is left" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a, b COLLATE nope)" }, .{ .sql = "CREATE TABLE u(a, b AS (a))" } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, WatchedLock.wrap(fixture.file), .{});
+    defer db.close();
+    for ([_]struct { Database.QueryError, []const []const u8 }{
+        .{ error.Unsupported, &.{
+            "SELECT DISTINCT a FROM t", "SELECT a FROM t GROUP BY a", "SELECT 1 FROM t HAVING 1",    "SELECT a FROM t ORDER BY a", "SELECT a FROM t LIMIT 1",
+            "SELECT count(*) FROM t",   "SELECT 1 + max(a) FROM t",   "SELECT 1 FROM t, t AS u",     "SELECT 1 FROM t JOIN u",     "SELECT (SELECT 1)",
+            "SELECT 1 UNION SELECT 2",  "SELECT a FROM u",            "SELECT 1 FROM sqlite_schema", "INSERT INTO t VALUES (1)",   "SELECT a -> 1 FROM t",
+            "SELECT a FROM t WHERE ?1",
+        } },
+        .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
+        .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },
+        .{ error.Unreadable, &.{"SELECT 'a"} },
+        .{ error.UnknownTable, &.{ "SELECT 1 FROM nope", "SELECT u.* FROM t" } },
+        .{ error.MissingTable, &.{"SELECT *"} },
+        .{ error.UnknownIndex, &.{"SELECT 1 FROM t INDEXED BY nope"} },
+        .{ error.UnknownColumn, &.{ "SELECT nope FROM t", "SELECT a", "SELECT 1 FROM t WHERE nope" } },
+        .{ error.UnknownFunction, &.{ "SELECT nope(a) FROM t", "SELECT 1 FROM t WHERE 0 AND nope(1)" } },
+        .{ error.WrongArgumentCount, &.{"SELECT abs() FROM t"} },
+        .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()" } },
+        .{ error.HexTooBig, &.{"SELECT 0x10000000000000000 WHERE 0"} },
+    }) |case| for (case[1]) |sql| {
+        errdefer std.debug.print("sql: {s}\n", .{sql});
+        try testing.expectError(case[0], db.query(sql));
+        try testing.expectEqual(.none, WatchedLock.level);
+    };
+}
+
+test "query: only what the expressions need is read from a row" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a, b, c, d DEFAULT CURRENT_TIME)" }, .{ .sql = "CREATE TABLE u(a)" }, .{ .sql = "CREATE TABLE v(a)" } });
+    defer fixture.deinit();
+    // One row with 5, a blob of 1023 bytes, and 6. 38 bytes stay on the page, and pages 3 and 4 hold the rest.
+    const page_size = tree_fixture.test_page_size;
+    const usable_size = tree_fixture.test_usable_size;
+    const cell = "\x88\x06\x01" ++ "\x05\x01\x90\x0a\x01" ++ "\x05" ++ @as([32]u8, @splat('x')) ++ "\x00\x00\x00\x03";
+    const offset = usable_size - cell.len;
+    try fixture.file.writeAt("\x0d\x00\x00\x00\x01" ++ [_]u8{ offset >> 8, offset & 0xff, 0, offset >> 8, offset & 0xff }, page_size);
+    try fixture.file.writeAt(cell, page_size + offset);
+    var chunk: [usable_size]u8 = @splat('x');
+    chunk[0..4].* = .{ 0, 0, 0, 4 };
+    try fixture.file.writeAt(&chunk, 2 * page_size);
+    chunk[0..4].* = @splat(0);
+    chunk[usable_size - 1] = 6;
+    try fixture.file.writeAt(&chunk, 3 * page_size);
+
+    const blob: Value = .{ .blob = &@as([1023]u8, @splat('x')) };
+    for ([_]struct { []const u8, []const []const Value, u64 }{
+        .{ "SELECT 1, rowid FROM t", &.{&.{ .{ .integer = 1 }, .{ .integer = 1 } }}, 1 },
+        .{ "SELECT a FROM t WHERE a = 5", &.{&.{.{ .integer = 5 }}}, 1 },
+        // The condition is false, so the blob is not read.
+        .{ "SELECT b FROM t WHERE a = 6", &.{}, 1 },
+        // To get to a value after the blob, the chain has to be followed.
+        .{ "SELECT c, a FROM t WHERE c", &.{&.{ .{ .integer = 6 }, .{ .integer = 5 } }}, 3 },
+        .{ "SELECT c, b, a FROM t", &.{&.{ .{ .integer = 6 }, blob, .{ .integer = 5 } }}, 3 },
+    }) |case| {
+        errdefer std.debug.print("sql: {s}\n", .{case[0]});
+        var counted: FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+        const file = try counted.wrap(try fixture.mem.open());
+        defer file.close();
+        const db: *Database = try .open(testing.allocator, file, .{});
+        defer db.close();
+        const before = counted.count;
+        try expectRows(case[1], db, case[0]);
+        // One more for the header of the file.
+        try testing.expectEqual(1 + case[2], counted.count - before);
+    }
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // There is no value for `d`, and its default is not known. This matters only if it is needed.
+    try expectFailure(error.Unsupported, db, "SELECT d FROM t");
+    // Damage is noticed only in what is read.
+    try fixture.file.writeAt(&.{ 0, 0, 0, 9 }, 2 * page_size);
+    try expectRows(&.{&.{.{ .integer = 5 }}}, db, "SELECT a FROM t");
+    for ([_][]const u8{ "SELECT b FROM t", "SELECT c FROM t" }) |sql| try expectFailure(error.Corrupt, db, sql);
+}
+
+const failure_sql = "SELECT s || r AS z, *, upper(s) FROM t WHERE 1 < '2' AND a AND z LIKE '%1.0' || ''";
+
+fn readFailing(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    // However it ends, nobody holds the lock after this.
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    var rows = try db.query(failure_sql);
+    defer rows.deinit();
+    try testing.expectEqual(.shared, WatchedLock.level);
+    var count: usize = 0;
+    while (try rows.next()) |row| : (count += 1) try testing.expectEqualStrings("X", row[4].text.bytes);
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(.shared, WatchedLock.level);
+}
+
+test "query: failed reads and running out of memory are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{
+        .sql = "CREATE TABLE t(a, r REAL, s TEXT DEFAULT 'x')",
+        .node = .{ .rows = &.{ "\x04\x09\x09\x0fx", "\x03\x08\x09", "\x03\x09\x09" } },
+    }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readFailing, .{WatchedLock.wrap(fixture.file)});
+    // The header, page 1, the header when the statement starts, and page 2.
+    for (1..6) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        const result = readFailing(testing.allocator, WatchedLock.wrap(file));
+        if (n < 5) try testing.expectError(error.InputOutput, result) else try result;
+    }
+}
+
+test "query: a statement sees the tables and rows of its start, and text in UTF-16 is refused" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{"\x02\x08"} } }});
+    defer fixture.deinit();
+    var changed: Fixture = undefined;
+    try changed.init(&.{.{ .sql = "CREATE TABLE t(b, c)", .node = .{ .rows = &.{"\x03\x09\x08"} } }});
+    defer changed.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    try expectRows(&.{&.{.{ .integer = 0 }}}, db, "SELECT * FROM t");
+    // Another table with a higher schema cookie, and then no tables in the two forms of UTF-16.
+    for ([_]u8{ 1, 2, 3 }) |encoding| {
+        var bytes: [2 * tree_fixture.test_page_size]u8 = undefined;
+        try testing.expectEqual(bytes.len, try changed.file.readAt(&bytes, 0));
+        bytes[43] = encoding;
+        bytes[59] = encoding;
+        if (encoding != 1) bytes[header_reader.len + 4] = 0; // The number of tables.
+        try fixture.file.writeAt(&bytes, 0);
+        if (encoding == 1) {
+            try expectRows(&.{&.{ .{ .integer = 1 }, .{ .integer = 0 } }}, db, "SELECT * FROM t");
+        } else {
+            for ([_][]const u8{ "SELECT * FROM t", "SELECT 1", "SELECT" }) |sql| try testing.expectError(error.Unsupported, db.query(sql));
+        }
+    }
+}

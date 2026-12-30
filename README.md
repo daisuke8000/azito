@@ -51,6 +51,16 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
+`SELECT` on one table works too, with `WHERE` and expressions. Joins, aggregate functions, `GROUP BY`, `ORDER BY`, `LIMIT`, and `DISTINCT` are not supported yet.
+
+```zig
+var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");
+defer rows.deinit();
+while (try rows.next()) |row| {
+    try out.print("{s}: {d}\n", .{ row[0].text.bytes, row[1].integer });
+}
+```
+
 ## License
 
 [MIT](LICENSE)

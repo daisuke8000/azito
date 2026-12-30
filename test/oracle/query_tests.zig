@@ -1,0 +1,524 @@
+//! Tests that compare the rows and refusals of `azito.Database.query` with those of the real sqlite3.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const azito = @import("azito");
+const evaluate_tests = @import("evaluate_tests.zig");
+const fixtures_tests = @import("fixtures_tests.zig");
+const forEach = evaluate_tests.forEach;
+const Generator = evaluate_tests.Generator;
+const Opened = @import("database_tests.zig").Opened;
+const oracle = @import("sqlite3.zig");
+const schema_tests = @import("schema_tests.zig");
+const seeds = @import("seeds.zig");
+const statements = @import("statements.zig");
+const Value = azito.database.Value;
+const writeValue = @import("compare_tests.zig").writeValue;
+const Workspace = @import("workspace.zig").Workspace;
+
+const Error = azito.Database.QueryError || azito.query.Rows.Error;
+
+/// What azito finds for one statement.
+const Outcome = struct {
+    /// null if the statement did not start.
+    column_count: ?usize = null,
+    rows: []const []const statements.Value = &.{},
+    /// Why there are no more rows, if that is not the end.
+    refusal: ?Error = null,
+};
+
+fn answer(arena: Allocator, db: *azito.Database, sql: []const u8) !Outcome {
+    var rows = db.query(sql) catch |err| return .{ .refusal = err };
+    defer rows.deinit();
+    var found: std.ArrayList([]const statements.Value) = .empty;
+    const refusal: ?Error = while (rows.next()) |maybe_row| {
+        const row = maybe_row orelse break null;
+        const copy = try arena.alloc(statements.Value, row.len);
+        for (copy, row) |*to, from| to.* = switch (from) {
+            .null => .null,
+            .integer => |integer| .{ .integer = integer },
+            .real => |real| .{ .real = @bitCast(real) },
+            .text => |text| .{ .text = try text.toUtf8(arena) },
+            .blob => |bytes| .{ .blob = try arena.dupe(u8, bytes) },
+        };
+        try found.append(arena, copy);
+    } else |err| err;
+    return .{ .column_count = rows.columnCount(), .rows = found.items, .refusal = refusal };
+}
+
+/// What sqlite3 says where azito gives `err`. Empty if sqlite3 does not refuse it.
+fn reasonOf(err: Error) ![]const u8 {
+    return switch (err) {
+        error.UnknownTable => "no such table: ",
+        error.MissingTable => "no tables specified",
+        error.UnknownIndex => "no such index: ",
+        error.UnknownColumn => "no such column: ",
+        error.Syntax => "syntax error",
+        error.Unreadable => "unrecognized token",
+        error.Unsupported => "",
+        else => evaluate_tests.reasonOf(switch (err) {
+            inline error.UnknownFunction,
+            error.WrongArgumentCount,
+            error.HexTooBig,
+            error.UnknownCollation,
+            error.IntegerOverflow,
+            error.InvalidEscape,
+            error.PatternTooLong,
+            error.TooBig,
+            => |known| known,
+            else => return err,
+        }),
+    };
+}
+
+fn expectReason(err: Error, refusal: ?[]const u8) !void {
+    const reason = try reasonOf(err);
+    if (reason.len == 0) return testing.expectEqual(null, refusal);
+    errdefer std.debug.print("azito: {t}\n", .{err});
+    if (std.mem.find(u8, refusal orelse return error.NotRefused, reason) == null) return error.RefusedForAnotherReason;
+}
+
+const Order = enum {
+    /// The rows come in the same order.
+    same,
+    /// sqlite3 can use an index, so only the set of rows is the same.
+    any,
+};
+
+/// Compares each of `sources` on `database`, which `db` has open. Returns how many rows there were.
+///
+/// sqlite3 puts the rows into a table, because in the SQL that `statements.zig` puts around a `SELECT`, it would compute
+/// some constants earlier than in the statement alone.
+fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, db: *azito.Database, sources: []const []const u8, order: Order) !usize {
+    var log: Io.Writer.Allocating = .init(arena);
+    errdefer std.debug.print("{s}", .{log.written()});
+    const outcomes = try arena.alloc(Outcome, sources.len);
+    var list: std.ArrayList(statements.Statement) = .empty;
+    for (sources, outcomes, 0..) |sql, *outcome, n| {
+        outcome.* = try answer(arena, db, sql);
+        const count = outcome.column_count orelse {
+            // The number of columns is not known.
+            try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer{d} AS {s}", .{ n, sql }), .columns = 0 });
+            continue;
+        };
+        var table: Io.Writer.Allocating = .init(arena);
+        // Without a type, a column keeps every value as it is.
+        for (0..count) |i| try table.writer.print("{s}c{d}", .{ if (i == 0) "" else ", ", i });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer{d}({s})", .{ n, table.written() }), .columns = 0 });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer{d} {s}", .{ n, sql }), .columns = 0 });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT * FROM answer{d} ORDER BY rowid", .{n}), .columns = count });
+    }
+    var answers = try statements.run(arena, space, sqlite3, database, list.items, &log.writer);
+    var count: usize = 0;
+    for (sources, outcomes) |sql, outcome| {
+        const has_started = outcome.column_count != null;
+        const refusal = answers[@intFromBool(has_started)].refusal;
+        const rows = if (has_started) answers[2].rows else &.{};
+        answers = answers[if (has_started) 3 else 1..];
+        errdefer std.debug.print("sql: {s}\nsqlite3: {any} {?s}\nazito: {any}\n", .{ sql, rows, refusal, outcome });
+        if (outcome.refusal) |err| {
+            try expectReason(err, refusal);
+            continue;
+        }
+        try testing.expectEqual(null, refusal);
+        if (order == .any) {
+            try testing.expectEqualDeep(try sorted(arena, rows), try sorted(arena, outcome.rows));
+        } else {
+            try testing.expectEqualDeep(rows, outcome.rows);
+        }
+        count += rows.len;
+    }
+    return count;
+}
+
+/// The rows as text, in the order of the text.
+fn sorted(arena: Allocator, rows: []const []const statements.Value) ![]const []const u8 {
+    const lines = try arena.alloc([]const u8, rows.len);
+    for (lines, rows) |*line, row| line.* = try std.fmt.allocPrint(arena, "{any}", .{row});
+    std.mem.sortUnstable([]const u8, lines, {}, struct {
+        fn isBefore(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.isBefore);
+    return lines;
+}
+
+fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, sql: []const u8) !void {
+    var log: Io.Writer.Allocating = .init(arena);
+    errdefer std.debug.print("{s}\n", .{log.written()});
+    try schema_tests.create(arena, space, sqlite3, database, sql, &log.writer);
+}
+
+const known_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, s TEXT COLLATE nocase, i INT, x);
+    \\INSERT INTO t VALUES (1, 1, 'one', '1', '1'), (2, 2.5, 'TWO', 2.0, 2), (5, NULL, 'One', NULL, x'31'), (9, '3', 4, 'four', 1e300);
+    \\ALTER TABLE t ADD COLUMN later REAL DEFAULT 7;
+    \\CREATE TABLE k(v, a TEXT, b INT, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    \\INSERT INTO k VALUES (1, 'x', 2), ('two', 'y', 1), (NULL, 'z', 1);
+    \\CREATE TABLE empty(a);
+    \\CREATE TABLE smallest(id INTEGER PRIMARY KEY, a);
+    \\INSERT INTO smallest VALUES (1, 1), (2, -9223372036854775808), (3, 3);
+;
+
+test "query: well-known differences have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "known.db", known_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            const answered = [_][]const u8{
+                "SELECT r, typeof(r) FROM t",
+                "SELECT r || '', r + 1, r = 1, -r FROM t",
+                "SELECT t.*, * FROM t",
+                "SELECT *, x.*, 1 AS id FROM t AS x WHERE id > 1",
+                "SELECT later, typeof(later) FROM t",
+                "SELECT rowid, OID, id, main.t._rowid_ FROM t WHERE rowid <> 2",
+                "SELECT s FROM t WHERE s = 'ONE'",
+                "SELECT i, typeof(i), x, typeof(x) FROM t WHERE x = 1 OR i = '2'",
+                "SELECT upper(s) AS z, length(z || 1) FROM t WHERE z LIKE 'o%' AND id BETWEEN 2 AND 9",
+                "SELECT CASE s WHEN 'two' THEN r ELSE id END FROM t NOT INDEXED WHERE NOT (r IS NULL)",
+                "SELECT * FROM k",
+                "SELECT a, v FROM k WHERE b = 1 AND v IS NULL",
+                "SELECT * FROM empty",
+                "SELECT 1 FROM t",
+                "SELECT 1, 'a' || 2, x'00ff', NULL, 1.0, 9e999 - 9e999",
+                "SELECT 1 AS n WHERE n",
+                "SELECT 1 WHERE NULL",
+                "SELECT true, 2 IS true WHERE 'a' < 'b'",
+            };
+            try testing.expect(try compare(arena, space, sqlite3, "known.db", opened.db, &answered, .same) > 30);
+            const first = try answer(arena, opened.db, "SELECT r, typeof(r) FROM t WHERE id = 1");
+            try testing.expectEqualDeep(&[_][]const statements.Value{&.{ .{ .real = @bitCast(@as(f64, 1)) }, .{ .text = "real" } }}, first.rows);
+        }
+    }.run);
+}
+
+test "query: what sqlite3 refuses is refused for the same reason" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "known.db", known_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            const failing = "abs(-9223372036854775808)";
+            const sources = [_][]const u8{
+                "SELECT nope FROM t",                               "SELECT 1 FROM nope",                                       "SELECT *",                                                           "SELECT u.* FROM t",
+                "SELECT rowid FROM k",                              "SELECT 1 FROM t WHERE nope = 1",                           "SELECT nope(1) FROM empty",                                          "SELECT abs() FROM empty",
+                "SELECT 1 FROM t INDEXED BY nope",                  "SELECT 1 FROM empty WHERE a = 0 AND nope()",               "SELECT 0x10000000000000000 FROM empty",                              "SELECT 0x10000000000000000 WHERE 0",
+                "SELECT 1 FROM empty WHERE a = 'a' COLLATE nope",   "SELECT 1 FROM t WHERE",                                    "SELECT 1 1",                                                         "SELECT 'a",
+                "SELECT abs(a) FROM smallest",                      "SELECT id FROM smallest WHERE abs(a) > 0",                 "SELECT id, a LIKE 'a' ESCAPE 'ab' FROM smallest",                    "SELECT id FROM smallest WHERE a > 1 OR abs(a)",
+                // Whether the rest is computed depends on where a column is.
+                "SELECT 1 FROM empty WHERE " ++ failing,            "SELECT 1 FROM empty WHERE a = 1 AND " ++ failing,          "SELECT 1 FROM empty WHERE 0.0 AND " ++ failing,                      "SELECT 1 FROM empty WHERE " ++ failing ++ " AND 0.0",
+                "SELECT 1 FROM empty WHERE (a OR 1) = " ++ failing, "SELECT 1 FROM t WHERE x = 9 AND (" ++ failing ++ " OR x)", "SELECT 1 FROM t WHERE (x = 9 AND " ++ failing ++ ") COLLATE nocase", "SELECT " ++ failing ++ " FROM empty",
+                "SELECT " ++ failing ++ " FROM t WHERE x = 9",      "SELECT " ++ failing ++ " FROM t",                          "SELECT " ++ failing,                                                 "SELECT " ++ failing ++ " WHERE 0",
+                "SELECT 1 WHERE 0 AND " ++ failing,                 "SELECT 1 WHERE NULL AND " ++ failing,                      "SELECT 1 WHERE " ++ failing ++ " AND NULL",
+            };
+            _ = try compare(arena, space, sqlite3, "known.db", opened.db, &sources, .same);
+        }
+    }.run);
+}
+
+test "query: the rows before an error are those of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "known.db", known_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, usize }{
+                .{ "SELECT id, abs(a) FROM smallest", 1 },
+                .{ "SELECT id FROM smallest WHERE a < 0 OR abs(a)", 3 },
+                .{ "SELECT id FROM smallest WHERE abs(a)", 1 },
+                .{ "SELECT id FROM smallest WHERE id <> 1 AND abs(a)", 0 },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                const outcome = try answer(arena, opened.db, case[0]);
+                const expected = try statements.run(arena, space, sqlite3, "known.db", &.{.{ .sql = case[0], .columns = outcome.column_count.? }}, &log.writer);
+                try testing.expectEqual(case[1], outcome.rows.len);
+                try testing.expectEqualDeep(expected[0].rows, outcome.rows);
+                try testing.expectEqual(expected[0].refusal == null, outcome.refusal == null);
+            }
+        }
+    }.run);
+}
+
+test "query: statements that sqlite3 answers but azito does not are unsupported" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "known.db", known_tables ++
+                \\CREATE INDEX t_s ON t(s);
+                \\CREATE VIEW seen AS SELECT * FROM t;
+                \\CREATE TABLE computed(a, b AS (a + 1));
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            const sources = [_][]const u8{
+                "SELECT DISTINCT s FROM t",       "SELECT s FROM t GROUP BY s", "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
+                "SELECT s FROM t ORDER BY s",     "SELECT s FROM t LIMIT 1",    "SELECT 1 LIMIT 1 OFFSET 1",        "SELECT 1 ORDER BY 1",
+                "SELECT 1 FROM t, k",             "SELECT 1 FROM t JOIN k",     "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",              "SELECT 1 FROM (SELECT 2)",   "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",             "SELECT a FROM computed",     "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT count(*) OVER () FROM t",
+            };
+            for (sources) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectError(error.Unsupported, opened.db.query(sql));
+            }
+            _ = try compare(arena, space, sqlite3, "known.db", opened.db, &sources, .same);
+        }
+    }.run);
+}
+
+test "query: every table of the fixtures gives the rows of sqlite3 to filters and expressions" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            var row_count: usize = 0;
+            var refused_count: usize = 0;
+            for (try fixtures_tests.listFixtures(arena)) |fixture| {
+                errdefer std.debug.print("{s}.db\n", .{fixture.name});
+                const bytes = try fixture.read(arena, "db");
+                try space.dir.writeFile(space.io, .{ .sub_path = "copy.db", .data = bytes });
+                var opened: Opened = undefined;
+                try opened.init(space, "copy.db");
+                defer opened.deinit();
+                var sources: std.ArrayList([]const u8) = .empty;
+                for (try opened.db.entries()) |entry| if (entry.object == .table) {
+                    try writeSources(arena, &sources, entry.name, entry.object.table.definition.columns);
+                };
+                if (bytes[59] != 1) {
+                    // The text is in UTF-16.
+                    try sources.append(arena, "SELECT 1");
+                    for (sources.items) |sql| try testing.expectError(error.Unsupported, opened.db.query(sql));
+                    refused_count += 1;
+                    continue;
+                }
+                row_count += try compare(arena, space, sqlite3, "copy.db", opened.db, sources.items, .any);
+            }
+            try testing.expect(row_count > 5000);
+            try testing.expectEqual(2, refused_count);
+        }
+    }.run);
+}
+
+/// Adds statements that use every column of `table` in a condition and in an expression.
+fn writeSources(arena: Allocator, sources: *std.ArrayList([]const u8), table: []const u8, columns: []const azito.create_table.Column) !void {
+    try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT * FROM \"{s}\"", .{table}));
+    const last = columns[columns.len - 1].name;
+    for (columns) |column| for ([_][]const u8{
+        "SELECT typeof(\"{0s}\"), length(\"{0s}\"), \"{1s}\" FROM \"{2s}\" WHERE \"{0s}\" IS NOT NULL",
+        "SELECT \"{0s}\" || '/' || \"{1s}\" AS z, * FROM \"{2s}\" WHERE length(z) % 3 = 1 AND \"{1s}\" > 5",
+        "SELECT 1, \"{1s}\" FROM \"{2s}\" WHERE \"{0s}\" LIKE '%a%' OR \"{0s}\" BETWEEN -5 AND 20000",
+        "SELECT CASE WHEN \"{0s}\" < 10 THEN -\"{0s}\" ELSE substr(\"{0s}\", 2, 9) END FROM \"{2s}\" WHERE \"{0s}\" IN (1, 'bob', 25, 9, 'after', 1.5) OR \"{1s}\" IS NULL",
+    }) |form| {
+        var sql: []const u8 = form;
+        for ([_][]const u8{ "{0s}", "{1s}", "{2s}" }, [_][]const u8{ column.name, last, table }) |mark, name| {
+            sql = try std.mem.replaceOwned(u8, arena, sql, mark, name);
+        }
+        try sources.append(arena, sql);
+    };
+}
+
+test "query: the overflow pages of a long blob are read only if the blob is needed" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // Each blob takes more than 1000 pages.
+            try create(arena, space, sqlite3, "long.db",
+                \\PRAGMA page_size = 1024;
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, body BLOB);
+                \\INSERT INTO t VALUES (1, 'a', zeroblob(1100000)), (2, 'b', x'01'), (3, 'c', zeroblob(1200000));
+                \\CREATE TABLE k(body BLOB, name TEXT PRIMARY KEY) WITHOUT ROWID;
+                \\INSERT INTO k SELECT body, name FROM t;
+            );
+            for ([_]struct { []const u8, bool }{
+                .{ "SELECT * FROM t", true },
+                .{ "SELECT length(body) FROM t WHERE id = 1", true },
+                .{ "SELECT id, name || '!' FROM t WHERE name <> 'b'", false },
+                .{ "SELECT 1 FROM t", false },
+                .{ "SELECT body FROM t WHERE name = 'b'", false },
+                .{ "SELECT name FROM k WHERE name > 'a'", false },
+                .{ "SELECT body FROM k WHERE name > 'b'", true },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                var opened: Opened = undefined;
+                try opened.init(space, "long.db");
+                defer opened.deinit();
+                var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+                const file = try counted.wrap(try opened.files.openReadOnly());
+                defer file.close();
+                const db: *azito.Database = try .open(testing.allocator, file, .{});
+                defer db.close();
+                const before = counted.count;
+                _ = try answer(arena, db, case[0]);
+                const reads = counted.count - before;
+                errdefer std.debug.print("reads: {d}\n", .{reads});
+                try testing.expect(if (case[1]) reads > 1000 else reads < 10);
+                _ = try compare(arena, space, sqlite3, "long.db", opened.db, &.{case[0]}, .same);
+            }
+        }
+    }.run);
+}
+
+test "query: a row whose header does not fit in its page is read" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            var sql: Io.Writer.Allocating = .init(arena);
+            const count = 1200;
+            try sql.writer.writeAll("PRAGMA page_size = 512;\nCREATE TABLE t(c0");
+            for (1..count) |i| try sql.writer.print(", c{d}", .{i});
+            try sql.writer.writeAll(");\nINSERT INTO t VALUES ('x'");
+            for (1..count) |i| if (i % 100 == 0) try sql.writer.print(", zeroblob({d})", .{i * 2}) else try sql.writer.print(", {d}", .{i});
+            try sql.writer.writeAll(");\n");
+            try create(arena, space, sqlite3, "wide.db", sql.written());
+            var opened: Opened = undefined;
+            try opened.init(space, "wide.db");
+            defer opened.deinit();
+            _ = try compare(arena, space, sqlite3, "wide.db", opened.db, &.{
+                "SELECT c0 FROM t",
+                "SELECT c1199, c700, c3, length(c900), c899, c901 FROM t WHERE c600 = zeroblob AND c1 = 1",
+                "SELECT c1199, c700, c3, length(c900), c899, c901, c1 FROM t WHERE c300 > c299 AND c1 = 1",
+            }, .same);
+        }
+    }.run);
+}
+
+test "query: a database that stays open sees what sqlite3 changed before each statement" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "live.db", "CREATE TABLE t(a);\nINSERT INTO t VALUES (1);\n");
+            var opened: Opened = undefined;
+            try opened.init(space, "live.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, usize }{
+                .{ "INSERT INTO t VALUES (2), (3)", 3 },
+                .{ "ALTER TABLE t RENAME TO old; CREATE TABLE t(b, a); INSERT INTO t VALUES (4, 5)", 1 },
+                .{ "PRAGMA page_size = 512; VACUUM", 1 },
+                .{ "DELETE FROM t", 0 },
+            }) |case| {
+                errdefer std.debug.print("{s}\n", .{case[0]});
+                const result = try sqlite3.run(space, "live.db", &.{case[0]}, .{});
+                defer result.deinit(space.gpa);
+                try testing.expect(result.term.success());
+                try testing.expectEqual(case[1], try compare(arena, space, sqlite3, "live.db", opened.db, &.{"SELECT *, a + 1 FROM t"}, .same));
+            }
+        }
+    }.run);
+}
+
+test "query: random statements have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: Seen = .{};
+            for (0..seeds.count) |seed| {
+                errdefer std.debug.print("seed: {d}\n", .{seed});
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                var prng: std.Random.DefaultPrng = .init(seed);
+                try compareRandom(arena_state.allocator(), space, sqlite3, prng.random(), &seen);
+            }
+            // The comparison means little if some kinds of results never come up.
+            errdefer std.debug.print("{any}\n", .{seen});
+            for ([_]usize{ seen.rows, seen.dropped, seen.refused_at_start, seen.refused_later }) |count| try testing.expect(count > 5 * seeds.count);
+            // About 1 in 30,000 statements.
+            try testing.expect(seen.excluded <= seeds.count / 25);
+        }
+    }.run);
+}
+
+/// How many times each kind of result came up.
+const Seen = struct {
+    rows: usize = 0,
+    /// Rows that the `WHERE` left out.
+    dropped: usize = 0,
+    refused_at_start: usize = 0,
+    refused_later: usize = 0,
+    /// Statements that only one of the two refused, or for another reason, because sqlite3 changed a condition.
+    excluded: usize = 0,
+};
+
+fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, random: std.Random, seen: *Seen) !void {
+    var generator: Generator = .{ .arena = arena, .random = random };
+    var table = try generator.table();
+    const rows = try arena.alloc([]const azito.record.Value, random.uintAtMost(usize, 4));
+    for (rows) |*row| {
+        const values = try arena.alloc(azito.record.Value, table.columns.len);
+        for (values) |*value| value.* = generator.cell();
+        row.* = values;
+    }
+    table.rows = rows;
+    var setup: Io.Writer.Allocating = .init(arena);
+    try setup.writer.print("DROP TABLE IF EXISTS t;\n{s};\n", .{try table.definitionSql(arena)});
+    for (rows, 1..) |row, k| {
+        try setup.writer.print("INSERT INTO t VALUES ({d}", .{k});
+        for (row) |value| {
+            try setup.writer.writeAll(", ");
+            try writeValue(&setup.writer, value);
+        }
+        try setup.writer.writeAll(");\n");
+    }
+    try create(arena, space, sqlite3, "random.db", setup.written());
+    var opened: Opened = undefined;
+    try opened.init(space, "random.db");
+    defer opened.deinit();
+
+    const per_seed = 200;
+    var log: Io.Writer.Allocating = .init(arena);
+    errdefer std.debug.print("{s}", .{log.written()});
+    var list: std.ArrayList(statements.Statement) = .empty;
+    try list.append(arena, .{ .sql = "CREATE TEMP TABLE answer(n, a, b)", .columns = 0 });
+    var outcomes: [per_seed]Outcome = undefined;
+    var sources: [per_seed][]const u8 = undefined;
+    var troubles: [per_seed]@FieldType(Generator, "trouble") = undefined;
+    for (&sources, &outcomes, 0..) |*source, *outcome, n| {
+        generator.chooseTrouble();
+        troubles[n] = generator.trouble;
+        const columns = try std.fmt.allocPrint(arena, "({s}), ({s})", .{ try generator.source(), try generator.source() });
+        var rest: Io.Writer.Allocating = .init(arena);
+        try rest.writer.writeAll("FROM t");
+        for (0..random.uintAtMost(usize, 3)) |i| {
+            // With a `+`, sqlite3 does not use the rowid to skip rows. It would not compute the other conditions for those.
+            var condition: []const u8 = try std.fmt.allocPrint(arena, "({s})", .{try generator.source()});
+            for ([_][2][]const u8{ .{ "(k)", "(+k)" }, .{ "(rowid)", "(+rowid)" } }) |change| condition = try std.mem.replaceOwned(u8, arena, condition, change[0], change[1]);
+            try rest.writer.print(" {s} {s}", .{ if (i == 0) "WHERE" else "AND", condition });
+        }
+        source.* = try std.fmt.allocPrint(arena, "SELECT {s} {s}", .{ columns, rest.written() });
+        outcome.* = try answer(arena, opened.db, source.*);
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer SELECT {d}, {s} {s}", .{ n, columns, rest.written() }), .columns = 0 });
+    }
+    try list.append(arena, .{ .sql = "SELECT n, a, b FROM answer ORDER BY rowid", .columns = 3 });
+    const answers = try statements.run(arena, space, sqlite3, "random.db", list.items, &log.writer);
+    var stored = answers[answers.len - 1].rows;
+    for (sources, outcomes, answers[1..][0..per_seed], 0..) |source, outcome, expected, n| {
+        var end: usize = 0;
+        while (end < stored.len and stored[end][0].integer == n) end += 1;
+        const found = stored[0..end];
+        stored = stored[end..];
+        errdefer std.debug.print("{s}\nsql: {s}\nsqlite3: {any} {?s}\nazito: {any}\n", .{ setup.written(), source, found, expected.refusal, outcome });
+        const is_same_refusal = if (outcome.refusal) |err| if (expectReason(err, expected.refusal)) |_| true else |_| false else expected.refusal == null;
+        if (!is_same_refusal) {
+            // sqlite3 can change a condition after what it learned from another one, or from a column that is never NULL. Then it
+            // computes less, or in another order. This can only matter to what is refused while a row is computed.
+            const is_from_row = troubles[n] == .computed and outcome.column_count != null;
+            if (!is_from_row) return error.AnotherRefusal;
+            seen.excluded += 1;
+            continue;
+        }
+        if (outcome.refusal != null) {
+            (if (outcome.column_count == null) &seen.refused_at_start else &seen.refused_later).* += 1;
+            continue;
+        }
+        try testing.expectEqual(found.len, outcome.rows.len);
+        for (found, outcome.rows) |want, row| try testing.expectEqualDeep(want[1..], row);
+        seen.rows += found.len;
+        seen.dropped += rows.len - found.len;
+    }
+}

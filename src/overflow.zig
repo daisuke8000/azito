@@ -69,8 +69,32 @@ pub const PayloadReader = struct {
     /// gives `error.Corrupt`. Overflow pages are followed only to the end of the range, so damage
     /// beyond it is not noticed. On error, the content of `buffer` is undefined.
     pub fn readRange(self: PayloadReader, buffer: []u8, offset: u32) Error!void {
-        if (offset > self.payload.len or buffer.len > self.payload.len - offset) return error.Corrupt;
-        const local = self.payload.local;
+        var ranges = self.forward();
+        return ranges.read(buffer, offset);
+    }
+
+    /// For reading several ranges in the order of the content.
+    pub fn forward(self: PayloadReader) RangeReader {
+        return .{ .source = self, .number = self.payload.overflow_page orelse 0 };
+    }
+};
+
+/// Reads ranges of the content in their order, and follows the overflow pages only once for all of
+/// them.
+pub const RangeReader = struct {
+    source: PayloadReader,
+    /// The overflow page that was read last. Before that, the first one.
+    number: u32,
+    /// Which one in the chain it is, counting from 1.
+    nth: u32 = 1,
+
+    /// The same as `PayloadReader.readRange`, but `offset` must not be before the end of the range
+    /// that was read last.
+    pub fn read(self: *RangeReader, buffer: []u8, offset: u32) Error!void {
+        const payload = self.source.payload;
+        const chunk_len = self.source.chunk_len;
+        if (offset > payload.len or buffer.len > payload.len - offset) return error.Corrupt;
+        const local = payload.local;
         var rest = buffer;
         if (offset < local.len) {
             const len = @min(rest.len, local.len - offset);
@@ -79,27 +103,31 @@ pub const PayloadReader = struct {
         }
         if (rest.len == 0) return;
 
-        // The length of the overflowing part that comes before the first content needed.
-        var skip = offset -| local.len;
-        var number = self.payload.overflow_page.?;
+        // The length of the overflowing part, from the current page on, that comes before the first
+        // content needed.
+        var skip = offset -| @as(u32, @intCast(local.len));
+        skip -= (self.nth - 1) * chunk_len;
         // Even if the chain is a loop, this ends after a fixed number of pages.
-        for (1..self.page_count + 1) |nth| {
-            if (number == 1) return error.Corrupt;
-            const page = try self.pager.borrow(number);
-            defer self.pager.release(page);
-            number = std.mem.readInt(u32, page.bytes[0..link_len], .big);
-            if ((number == 0) != (nth == self.page_count)) return error.Corrupt;
+        while (self.nth <= self.source.page_count) {
+            if (self.number == 1) return error.Corrupt;
+            const page = try self.source.pager.borrow(self.number);
+            defer self.source.pager.release(page);
+            const following = std.mem.readInt(u32, page.bytes[0..link_len], .big);
+            if ((following == 0) != (self.nth == self.source.page_count)) return error.Corrupt;
 
-            if (skip >= self.chunk_len) {
-                skip -= self.chunk_len;
-                continue;
+            if (skip < chunk_len) {
+                const chunk = page.bytes[link_len..][0..chunk_len][skip..];
+                const len = @min(rest.len, chunk.len);
+                @memcpy(rest[0..len], chunk[0..len]);
+                rest = rest[len..];
+                // The next range can start on this page too, so stay here.
+                if (rest.len == 0) return;
+                skip = 0;
+            } else {
+                skip -= chunk_len;
             }
-            const chunk = page.bytes[link_len..][0..self.chunk_len][skip..];
-            skip = 0;
-            const len = @min(rest.len, chunk.len);
-            @memcpy(rest[0..len], chunk[0..len]);
-            rest = rest[len..];
-            if (rest.len == 0) return;
+            self.number = following;
+            self.nth += 1;
         }
         unreachable; // The range is inside the content, so reading finishes by the last page.
     }
@@ -242,6 +270,33 @@ test "overflow: a range is read with only the pages up to its end" {
             try testing.expectEqualSlices(u8, expected[start..end], buffer[0 .. end - start]);
             const needed = if (start == end) 0 else std.math.divCeil(usize, end -| first, test_chunk_len) catch unreachable;
             try testing.expect(fixture.fault.count - before <= needed);
+        }
+    }
+}
+
+test "overflow: ranges in the order of the content follow the chain only once" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&chain_links, no_failure);
+    defer fixture.deinit();
+    const len = chain_capacity - 100;
+    var expected_buffer: [chain_capacity]u8 = undefined;
+    const expected = expectedContent(&expected_buffer, &chain, len);
+    // Every step from one that stays on a page to one that skips the page in the middle.
+    for ([_]u32{ 1, 7, test_local.len, 200, test_chunk_len, 700, len }) |step| {
+        for ([_]u32{ 0, 1, 90, test_chunk_len + 1 }) |gap| {
+            errdefer std.debug.print("ranges of {d} with {d} between them\n", .{ step, gap });
+            const before = fixture.fault.count;
+            var ranges = (try fixture.reader(len, 2)).forward();
+            var offset: u32 = 0;
+            while (offset < len) : (offset += step + gap) {
+                var buffer: [chain_capacity]u8 = undefined;
+                const part = expected[offset..][0..@min(step, len - offset)];
+                try ranges.read(buffer[0..part.len], offset);
+                try testing.expectEqualSlices(u8, part, buffer[0..part.len]);
+            }
+            // An empty range at the end needs no page.
+            try ranges.read(&.{}, len);
+            try testing.expect(fixture.fault.count - before <= chain.len);
         }
     }
 }

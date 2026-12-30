@@ -160,11 +160,17 @@ pub const Path = struct {
     /// Call `Content.deinit` when done with it. Content that fits in one page is not copied but
     /// points into the tree page, so it is valid only until the next move.
     pub fn readContent(self: *const Path, gpa: Allocator) Error!overflow.Content {
+        return (try self.contentReader()).readAll(gpa);
+    }
+
+    /// A reader for parts of the content of the current item. Can be called only while the path
+    /// points to an item. The reader is valid only until the next move.
+    pub fn contentReader(self: *const Path) Error!overflow.PayloadReader {
         const reader = try self.payloadReader();
         // In a tree where many items point to the same long content, this keeps the amount read
         // from growing to the number of items times the file size.
         if (self.content_len > @as(u64, self.pager.page_count) * self.pager.page_size) return error.Corrupt;
-        return reader.readAll(gpa);
+        return reader;
     }
 
     /// A reader for the content of the current item. Gives `error.Corrupt` if the length cannot fit

@@ -25,23 +25,77 @@ pub const Value = union(enum) {
     blob: []const u8,
 };
 
+/// Where one value is in the content. It is always inside the content.
+pub const Field = struct {
+    serial_type: u64,
+    /// Counts from the start of the content.
+    offset: usize,
+    len: usize,
+
+    /// Turns `bytes`, which are the `len` bytes at `offset`, into the value. It points into `bytes`.
+    pub fn decode(self: Field, bytes: []const u8) Error!Value {
+        return decodeValue(self.serial_type, bytes);
+    }
+};
+
+/// Finds the values one by one from the header alone. So the values themselves can be left out, or
+/// read later.
+pub const Fields = struct {
+    /// The serial types not read yet.
+    types: []const u8,
+    /// Where the next value starts.
+    offset: usize,
+    /// The length of the whole content.
+    content_len: usize,
+
+    /// The length of the header of a content that is `content_len` bytes long and starts with
+    /// `start`. A few bytes are enough.
+    pub fn headerLen(start: []const u8, content_len: usize) Error!usize {
+        const header_len = try readVarint(start);
+        if (header_len.value < header_len.len or header_len.value > content_len) return error.Corrupt;
+        return @intCast(header_len.value);
+    }
+
+    /// `header` is as long as `headerLen` says. Keep it while this is in use.
+    pub fn init(header: []const u8, content_len: usize) Error!Fields {
+        return .{ .types = header[(try readVarint(header)).len..], .offset = header.len, .content_len = content_len };
+    }
+
+    /// Returns where the next value is, or null when there are no more. Bytes left after the last
+    /// value are an error of that value. After an error this does not advance, and calling it again
+    /// gives the same error.
+    pub fn next(self: *Fields) Error!?Field {
+        const left = self.content_len - self.offset;
+        // Bytes can be left here only when the header has no serial types.
+        if (self.types.len == 0) return if (left == 0) null else error.Corrupt;
+        const serial_type = try readVarint(self.types);
+        // Compare the length in 64 bits. On a 32-bit machine it may not fit in usize.
+        const wide_len = try valueLen(serial_type.value);
+        if (wide_len > left) return error.Corrupt;
+        const len: usize = @intCast(wide_len);
+        const types = self.types[serial_type.len..];
+        if (types.len == 0 and left > len) return error.Corrupt;
+        defer {
+            self.types = types;
+            self.offset += len;
+        }
+        return .{ .serial_type = serial_type.value, .offset = self.offset, .len = len };
+    }
+};
+
 /// Reads values one by one from the start. The content is not copied, so keep it while the values
 /// are in use.
 pub const Reader = struct {
-    /// The serial types not read yet.
-    types: []const u8,
-    /// The values not read yet.
-    body: []const u8,
+    payload: []const u8,
+    fields: Fields,
     /// The number of values read. Once `next` has returned null, this is the number of values in
     /// the row.
     count: usize = 0,
 
     /// `payload` is the whole content in one contiguous piece.
     pub fn init(payload: []const u8) Error!Reader {
-        const header_len = try readVarint(payload);
-        if (header_len.value < header_len.len or header_len.value > payload.len) return error.Corrupt;
-        const end: usize = @intCast(header_len.value);
-        return .{ .types = payload[header_len.len..end], .body = payload[end..] };
+        const header = payload[0..try Fields.headerLen(payload, payload.len)];
+        return .{ .payload = payload, .fields = try .init(header, payload.len) };
     }
 
     /// Returns the next value. Returns null when there are no more values, and `.null` when the
@@ -50,19 +104,8 @@ pub const Reader = struct {
     /// stops there sees it too. After an error this does not advance, and calling it again gives the
     /// same error.
     pub fn next(self: *Reader) Error!?Value {
-        // Bytes can be left here only when the header has no serial types.
-        if (self.types.len == 0) return if (self.body.len == 0) null else error.Corrupt;
-        const serial_type = try readVarint(self.types);
-        // Compare the length in 64 bits. On a 32-bit machine it may not fit in usize.
-        const wide_len = try valueLen(serial_type.value);
-        if (wide_len > self.body.len) return error.Corrupt;
-        const len: usize = @intCast(wide_len);
-        const types = self.types[serial_type.len..];
-        const body = self.body[len..];
-        if (types.len == 0 and body.len > 0) return error.Corrupt;
-        const value = try decode(serial_type.value, self.body[0..len]);
-        self.types = types;
-        self.body = body;
+        const field = try self.fields.next() orelse return null;
+        const value = try field.decode(self.payload[field.offset..][0..field.len]);
         self.count += 1;
         return value;
     }
@@ -87,7 +130,7 @@ fn valueLen(serial_type: u64) Error!u64 {
 }
 
 /// The length of `bytes` is what `valueLen` returned.
-fn decode(serial_type: u64, bytes: []const u8) Error!Value {
+fn decodeValue(serial_type: u64, bytes: []const u8) Error!Value {
     return switch (serial_type) {
         0 => .null,
         1 => readInt(i8, bytes),
@@ -177,6 +220,25 @@ test "record: text and blobs point into the payload" {
     var reader: Reader = try .init(payload);
     try testing.expectEqual(payload[3..].ptr, (try reader.next()).?.text.ptr);
     try testing.expectEqual(payload[4..].ptr, (try reader.next()).?.blob.ptr);
+}
+
+test "record: the header alone tells where the values are" {
+    const header_len = try Fields.headerLen(every_type[0..1], every_type.len);
+    var reader: Reader = try .init(every_type);
+    // Copy to the exact length, so that no value can be looked at.
+    const header = try testing.allocator.dupe(u8, every_type[0..header_len]);
+    defer testing.allocator.free(header);
+    var fields: Fields = try .init(header, every_type.len);
+    while (try fields.next()) |field| {
+        try testing.expectEqualDeep(try reader.next(), try field.decode(every_type[field.offset..][0..field.len]));
+    }
+    try testing.expectEqual(null, try reader.next());
+    // A content of another length is noticed at the last value.
+    for ([_]usize{ every_type.len - 1, every_type.len + 1 }) |content_len| {
+        fields = try .init(header, content_len);
+        for (0..13) |_| _ = (try fields.next()).?;
+        for (0..2) |_| try testing.expectError(error.Corrupt, fields.next());
+    }
 }
 
 test "record: NaN is read as NULL and other reals are kept" {

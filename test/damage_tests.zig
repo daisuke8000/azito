@@ -25,6 +25,8 @@ const Work = enum {
     /// Open the file, and read every row of each readable table from the front and from the back.
     read,
     check,
+    /// Open the file, and run statements on each readable table.
+    query,
 };
 
 /// The most steps that one action may take. It depends on the file size, not on how the file is damaged.
@@ -47,6 +49,9 @@ const Limits = struct {
                 // Every page is read at most twice, and the pointer map once for each page number found.
                 // A 2-byte cell pointer gives at most two page numbers, so all of this together is no more than the number of bytes in the file.
                 .check => rounded_size + 1,
+                // A statement reads the header, and maybe the list of tables again. Then it walks to the end once, and reads the
+                // overflow pages of a row once for the conditions and once more for the columns.
+                .query => 40 * pages + 2,
             },
             // Each row uses 2 bytes for its cell pointer, and a walk visits no more leaves than there are pages.
             .rows = rounded_size,
@@ -79,6 +84,7 @@ fn perform(work: Work, gpa: Allocator, file: Storage, steps: *Steps) WorkError!v
     return switch (work) {
         .read => readTables(gpa, file, steps),
         .check => checkFile(gpa, file, steps),
+        .query => queryTables(gpa, file, steps),
     };
 }
 
@@ -141,6 +147,54 @@ fn walk(gpa: Allocator, cursor: *azito.database.Cursor, direction: enum { forwar
             .real => |real| _ = try azito.real_text.format(arena.allocator(), real),
             .null, .integer, .blob => {},
         };
+    }
+}
+
+fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
+    steps.begin();
+    const db = azito.Database.open(gpa, file, .{ .cache_pages = cache_pages }) catch |err| return refuse(steps, err);
+    defer db.close();
+    for (db.entries() catch |err| return refuse(steps, err)) |entry| {
+        if (entry.object != .table) continue;
+        const table = db.table(entry.name) catch |err| {
+            try refuse(steps, err);
+            continue;
+        };
+        // To reach the last column, the content before it has to be passed.
+        const columns = table.columns();
+        for ([_][]const u8{
+            "SELECT * FROM \"{t}\"",
+            "SELECT 1 FROM \"{t}\"",
+            "SELECT \"{a}\" || 'x', length(\"{z}\") FROM \"{t}\" WHERE \"{z}\" IS NOT NULL AND \"{a}\" <> 7",
+        }) |form| {
+            var sql: []const u8 = try gpa.dupe(u8, form);
+            defer gpa.free(sql);
+            for ([_][]const u8{ "{t}", "{a}", "{z}" }, [_][]const u8{ entry.name, columns[0].name, columns[columns.len - 1].name }) |mark, name| {
+                const replaced = try std.mem.replaceOwned(u8, gpa, sql, mark, name);
+                gpa.free(sql);
+                sql = replaced;
+            }
+            steps.begin();
+            // Damaged names can be anything, so any refusal of the text is fine.
+            var rows = db.query(sql) catch |err| switch (err) {
+                error.OutOfMemory, error.InputOutput => |e| return e,
+                else => {
+                    // Text in UTF-16 is refused in a sound file too.
+                    const encoding = if (db.contents) |contents| contents.header.text_encoding orelse .utf8 else .utf8;
+                    if (encoding == .utf8) steps.refusals += 1;
+                    continue;
+                },
+            };
+            defer rows.deinit();
+            var count: u64 = 0;
+            while (rows.next() catch |err| last: {
+                try refuse(steps, err);
+                break :last null;
+            }) |_| : (count += 1) {
+                if (count == steps.limits.rows) return error.TooManyRows;
+                steps.rows += 1;
+            }
+        }
     }
 }
 

@@ -19,7 +19,7 @@ const Workspace = @import("workspace.zig").Workspace;
 const encodings = [_][]const u8{ "UTF-8", "UTF-16le", "UTF-16be" };
 
 /// A database opened for reading only.
-const Opened = struct {
+pub const Opened = struct {
     clock: azito.ManualClock,
     prng: std.Random.DefaultPrng,
     /// The open file points to this, so keep it until the file is closed.
@@ -27,7 +27,7 @@ const Opened = struct {
     file: azito.Storage,
     db: *Database,
 
-    fn init(self: *Opened, space: Workspace, name: []const u8) !void {
+    pub fn init(self: *Opened, space: Workspace, name: []const u8) !void {
         self.clock = .{};
         self.prng = .init(0);
         self.files = .init(space.gpa, space.io, space.dir, name, self.clock.clock(), self.prng.random());
@@ -36,7 +36,7 @@ const Opened = struct {
         self.db = try .open(space.gpa, self.file, .{});
     }
 
-    fn deinit(self: *Opened) void {
+    pub fn deinit(self: *Opened) void {
         self.db.close();
         self.file.close();
     }
