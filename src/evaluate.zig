@@ -1,0 +1,1064 @@
+//! Computes an expression from the values of one row, with the answers of sqlite3 3.55.
+//!
+//! This has two steps. `Preparer` turns the tree of `resolve` into an `Expression` once, and `evaluate`
+//! computes that for each row. An `Expression` knows a column only by its place in the row, so nothing
+//! here knows where a row comes from.
+//!
+//! All text is UTF-8, and so are the bytes of blobs that are read as text.
+//!
+//! What is not needed is not computed, and then it cannot be refused either. sqlite3 is not lazy
+//! everywhere, and this follows it:
+//!
+//! * `CASE` computes only the branch that it takes, and no `WHEN` after that one.
+//! * Where only the truth matters, as in `WHERE` and in a `CASE` without an operand, `AND`, `OR`, and
+//!   `BETWEEN` stop as soon as they are decided. Where their value is used, they compute both sides.
+//! * `AND` with a side that is written as 0 or `false`, and `OR` with one that is written as another
+//!   number or `true`, compute nothing.
+//! * `IN` stops at the first match, but a list of more than two constants is always computed.
+//!
+//! Three rare cases still differ from sqlite3:
+//!
+//! * sqlite3 computes a constant with a function below a `COLLATE`, as in `1 + (abs(-1) COLLATE nocase)`,
+//!   before the first row, even if it is in a branch that is not taken. Here it is computed, and can be
+//!   refused, only when it is needed.
+//! * `x NOT IN ()` has the same tree as `NOT (x IN ())`. sqlite3 takes only the first as a written 1 in an
+//!   `OR`. Here neither is, so the other side of the `OR` is computed and can be refused.
+//! * An alias is already replaced by its expression in the tree. sqlite3 does not see a `COLLATE` in there
+//!   from outside an operator such as `||`: after `SELECT c COLLATE nocase AS z`, it does not use that
+//!   collation for `(z || '') = 'A'`. Here it is used, as if the expression had been written there.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Order = std.math.Order;
+const Affinity = @import("create_table.zig").Affinity;
+const arithmetic = @import("arithmetic.zig");
+const compare = @import("compare.zig");
+const Collation = compare.Collation;
+const convert = @import("convert.zig");
+const Definition = @import("create_table.zig").Definition;
+const functions = @import("functions.zig");
+const like = @import("like.zig");
+const MatchOperator = @import("sql_expression.zig").MatchOperator;
+const UnaryOperator = @import("sql_expression.zig").UnaryOperator;
+const readNumber = @import("sql_token.zig").readNumber;
+const resolve = @import("resolve.zig");
+const Resolved = resolve.Expression;
+const Value = @import("record.zig").Value;
+const testing = std.testing;
+
+/// The reasons to refuse an expression before any row is known. sqlite3 refuses it even if there are no
+/// rows. Of several mistakes in one expression, sqlite3 can name another one.
+pub const PrepareError = Allocator.Error || functions.FindError || error{
+    /// A hexadecimal number does not fit in 64 bits.
+    HexTooBig,
+    /// A comparison needs a collation that does not exist.
+    UnknownCollation,
+    /// There is an aggregate function, `->`, or `->>`.
+    Unsupported,
+};
+
+/// The reasons to refuse an expression for the values of a row.
+pub const Error = functions.CallError || like.Error;
+
+/// What a value of a row is.
+pub const Source = union(enum) {
+    /// The index of the column in `Definition.columns`.
+    column: usize,
+    rowid,
+};
+
+/// An expression that can be computed. `Preparer` makes it.
+pub const Expression = union(enum) {
+    constant: Value,
+    /// The place of the value in the row.
+    column: usize,
+    arithmetic_unary: ArithmeticUnary,
+    arithmetic_binary: ArithmeticBinary,
+    cast: Cast,
+    not: *const Expression,
+    logic: Logic,
+    null_test: NullTest,
+    truth_test: TruthTest,
+    comparison: Compared,
+    between: Between,
+    in: In,
+    case: Case,
+    match: Match,
+    call: Call,
+
+    /// `operator operand`
+    pub const ArithmeticUnary = struct { operator: arithmetic.Unary, operand: *const Expression };
+
+    /// `left operator right`
+    pub const ArithmeticBinary = struct { operator: arithmetic.Binary, left: *const Expression, right: *const Expression };
+
+    /// `CAST(operand AS type)`, where `target` is the affinity of the type.
+    pub const Cast = struct { operand: *const Expression, target: Affinity };
+
+    /// `operand ISNULL`, or with `is_negated`, `operand NOTNULL`.
+    pub const NullTest = struct { operand: *const Expression, is_negated: bool };
+
+    /// `left operator right`
+    pub const Compared = struct { operator: Comparison, rule: Rule, left: *const Expression, right: *const Expression };
+
+    /// A function call with as many arguments as the function takes.
+    pub const Call = struct { function: *const functions.Function, arguments: []const Expression };
+
+    /// `left AND right` or `left OR right`
+    pub const Logic = struct {
+        operator: enum { @"and", @"or" },
+        left: *const Expression,
+        right: *const Expression,
+    };
+
+    /// `operand IS wanted`, or with `is_negated`, `operand IS NOT wanted`. It is never NULL.
+    pub const TruthTest = struct { operand: *const Expression, wanted: bool, is_negated: bool };
+
+    /// `value BETWEEN lower AND upper`. The two comparisons can have different rules.
+    pub const Between = struct {
+        value: *const Expression,
+        lower: *const Expression,
+        lower_rule: Rule,
+        upper: *const Expression,
+        upper_rule: Rule,
+    };
+
+    /// `value IN (items)`. There is at least one item.
+    pub const In = struct {
+        value: *const Expression,
+        items: []const Expression,
+        rule: Rule,
+        /// Whether all items are computed first, even if an earlier one matches.
+        computes_all: bool,
+    };
+
+    /// A `CASE` with or without an operand.
+    pub const Case = struct {
+        /// Without an operand, each `when` is a condition.
+        operand: ?*const Expression,
+        branches: []const Branch,
+        otherwise: ?*const Expression,
+
+        /// `WHEN when THEN then`. `rule` is used only if there is an operand.
+        pub const Branch = struct { when: Expression, rule: Rule, then: Expression };
+    };
+
+    /// `value LIKE pattern ESCAPE escape` or `value GLOB pattern`. Only `LIKE` has an escape.
+    pub const Match = struct {
+        operator: MatchOperator,
+        value: *const Expression,
+        pattern: *const Expression,
+        escape: ?*const Expression,
+    };
+};
+
+/// The operators that compare two values.
+pub const Comparison = enum {
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    /// `IS`, for which NULL is equal to NULL.
+    is,
+    is_not,
+};
+
+/// How to compare two values.
+pub const Rule = struct {
+    conversion: Conversion = .none,
+    collation: Collation = .binary,
+
+    /// What is done with both values before they are compared.
+    pub const Conversion = enum {
+        none,
+        /// Text that is all number becomes that number.
+        numeric,
+        /// If one is text, a number on the other side becomes text.
+        text,
+
+        /// For an expression that is compared with others by its own rule only, as in `IN`.
+        fn ofOne(affinity: ?Affinity) Conversion {
+            return switch (affinity orelse return .none) {
+                .integer, .real, .numeric => .numeric,
+                .text => .text,
+                .blob => .none,
+            };
+        }
+
+        /// null means that the side is neither a column nor a `CAST`. That is not the same as `.blob`,
+        /// the affinity of a column without a type.
+        fn ofTwo(left: ?Affinity, right: ?Affinity) Conversion {
+            const a: Conversion = .ofOne(left);
+            const b: Conversion = .ofOne(right);
+            if (a == .numeric or b == .numeric) return .numeric;
+            if (left != null and right != null) return .none;
+            return if (left == null) b else a;
+        }
+    };
+};
+
+/// Whether a value counts as true. null means NULL. Text and blobs count as the number at their start.
+pub fn truth(value: Value) ?bool {
+    return switch (value) {
+        .null => null,
+        .integer => |integer| integer != 0,
+        .real => |real| if (std.math.isNan(real)) null else real != 0,
+        .text, .blob => convert.toReal(value) != 0,
+    };
+}
+
+/// The answer of `a operator b`. null means NULL. `arena` holds text that is made from numbers.
+pub fn compareValues(arena: Allocator, operator: Comparison, a: Value, b: Value, rule: Rule) Allocator.Error!?bool {
+    if (operator != .is and operator != .is_not and (isNull(a) or isNull(b))) return null;
+    const order = try orderBy(arena, a, b, rule);
+    return switch (operator) {
+        .equal, .is => order == .eq,
+        .not_equal, .is_not => order != .eq,
+        .less => order == .lt,
+        .less_equal => order != .gt,
+        .greater => order == .gt,
+        .greater_equal => order != .lt,
+    };
+}
+
+fn orderBy(arena: Allocator, a: Value, b: Value, rule: Rule) Allocator.Error!Order {
+    const target: Affinity = switch (rule.conversion) {
+        .none => return compare.order(a, b, rule.collation),
+        .numeric => .numeric,
+        .text => if (a == .text or b == .text) .text else return compare.order(a, b, rule.collation),
+    };
+    return compare.order(try convert.applyAffinity(arena, a, target), try convert.applyAffinity(arena, b, target), rule.collation);
+}
+
+/// NaN counts as NULL, because sqlite3 stores it so.
+fn isNull(value: Value) bool {
+    return value == .null or (value == .real and std.math.isNan(value.real));
+}
+
+fn ofTruth(value: ?bool) Value {
+    return .{ .integer = @intFromBool(value orelse return .null) };
+}
+
+/// Computes `expression`. `row` has the value of each of `Preparer.columns`, as a reader of the table gets
+/// it: an integer that is stored in a REAL column has to be a real number already. The result points into
+/// `expression`, `row`, `arena`, or static memory.
+pub fn evaluate(arena: Allocator, expression: *const Expression, row: []const Value) Error!Value {
+    const evaluator: Evaluator = .{ .arena = arena, .row = row };
+    return evaluator.value(expression);
+}
+
+/// Whether a `WHERE` with this condition keeps the row. NULL counts as false.
+///
+/// sqlite3 takes the conditions between the outer `AND`s apart. It computes those without a column once,
+/// before the first row, so they can be refused even if another condition is false.
+pub fn isTrue(arena: Allocator, condition: *const Expression, row: []const Value) Error!bool {
+    const evaluator: Evaluator = .{ .arena = arena, .row = row };
+    return evaluator.holds(condition, false);
+}
+
+const Evaluator = struct {
+    arena: Allocator,
+    row: []const Value,
+
+    /// Each kind has a function of its own, and those are given pointers. A tree can be deep and this calls
+    /// itself, so it must not need much of the stack.
+    fn value(self: *const Evaluator, expression: *const Expression) Error!Value {
+        switch (expression.*) {
+            .constant => |*constant| return constant.*,
+            .column => |place| return self.row[place],
+            .arithmetic_unary => |*unary| return self.unaryValue(unary),
+            .arithmetic_binary => |*binary| return self.binaryValue(binary),
+            .cast => |*cast| return self.castValue(cast),
+            .not => |operand| return self.notValue(operand),
+            .logic => |*logic| return self.logicValue(logic),
+            .null_test => |*null_test| return self.nullTestValue(null_test),
+            .truth_test => |*truth_test| return self.truthTestValue(truth_test),
+            .comparison => |*comparison| return self.comparisonValue(comparison),
+            .between => |*between| return self.betweenValue(between),
+            .in => |*in| return self.inValue(in),
+            .case => |*case| return self.caseValue(case),
+            .match => |*match| return self.matchValue(match),
+            .call => |*call| return self.callValue(call),
+        }
+    }
+
+    fn unaryValue(self: *const Evaluator, unary: *const Expression.ArithmeticUnary) Error!Value {
+        return arithmetic.unary(unary.operator, try self.value(unary.operand));
+    }
+
+    fn binaryValue(self: *const Evaluator, binary: *const Expression.ArithmeticBinary) Error!Value {
+        const left = try self.value(binary.left);
+        const right = try self.value(binary.right);
+        return arithmetic.binary(self.arena, binary.operator, left, right, arithmetic.default_max_len);
+    }
+
+    fn castValue(self: *const Evaluator, cast: *const Expression.Cast) Error!Value {
+        return convert.cast(self.arena, try self.value(cast.operand), cast.target);
+    }
+
+    fn notValue(self: *const Evaluator, operand: *const Expression) Error!Value {
+        return ofTruth(!(truth(try self.value(operand)) orelse return .null));
+    }
+
+    fn nullTestValue(self: *const Evaluator, null_test: *const Expression.NullTest) Error!Value {
+        return ofTruth(isNull(try self.value(null_test.operand)) != null_test.is_negated);
+    }
+
+    fn truthTestValue(self: *const Evaluator, truth_test: *const Expression.TruthTest) Error!Value {
+        const is_wanted = truth(try self.value(truth_test.operand)) == truth_test.wanted;
+        return ofTruth(is_wanted != truth_test.is_negated);
+    }
+
+    fn comparisonValue(self: *const Evaluator, comparison: *const Expression.Compared) Error!Value {
+        const left = try self.value(comparison.left);
+        const right = try self.value(comparison.right);
+        return ofTruth(try compareValues(self.arena, comparison.operator, left, right, comparison.rule));
+    }
+
+    fn callValue(self: *const Evaluator, call: *const Expression.Call) Error!Value {
+        return call.function.call(self.arena, try self.values(call.arguments));
+    }
+
+    fn values(self: *const Evaluator, expressions: []const Expression) Error![]const Value {
+        const results = try self.arena.alloc(Value, expressions.len);
+        for (results, expressions) |*result, *expression| result.* = try self.value(expression);
+        return results;
+    }
+
+    /// Computes both sides, even if the first decides.
+    fn logicValue(self: *const Evaluator, logic: *const Expression.Logic) Error!Value {
+        const left = truth(try self.value(logic.left));
+        const right = truth(try self.value(logic.right));
+        return ofTruth(switch (logic.operator) {
+            .@"and" => both(left, right),
+            .@"or" => either(left, right),
+        });
+    }
+
+    fn betweenValue(self: *const Evaluator, between: *const Expression.Between) Error!Value {
+        const operand = try self.value(between.value);
+        const lower = try self.value(between.lower);
+        const is_above = try compareValues(self.arena, .greater_equal, operand, lower, between.lower_rule);
+        const upper = try self.value(between.upper);
+        const is_below = try compareValues(self.arena, .less_equal, operand, upper, between.upper_rule);
+        return ofTruth(both(is_above, is_below));
+    }
+
+    fn inValue(self: *const Evaluator, in: *const Expression.In) Error!Value {
+        const computed = if (in.computes_all) try self.values(in.items) else null;
+        const operand = try self.value(in.value);
+        var result: ?bool = false;
+        for (in.items, 0..) |*item, i| {
+            const other = if (computed) |all| all[i] else try self.value(item);
+            const is_equal = try compareValues(self.arena, .equal, operand, other, in.rule);
+            if (is_equal == true) return ofTruth(true);
+            result = either(result, is_equal);
+        }
+        return ofTruth(result);
+    }
+
+    fn caseValue(self: *const Evaluator, case: *const Expression.Case) Error!Value {
+        const operand = if (case.operand) |operand| try self.value(operand) else null;
+        for (case.branches) |*branch| {
+            const is_taken = if (operand) |wanted|
+                try compareValues(self.arena, .equal, wanted, try self.value(&branch.when), branch.rule) == true
+            else
+                try self.holds(&branch.when, false);
+            if (is_taken) return self.value(&branch.then);
+        }
+        return if (case.otherwise) |otherwise| self.value(otherwise) else .null;
+    }
+
+    fn matchValue(self: *const Evaluator, match: *const Expression.Match) Error!Value {
+        // For sqlite3, this is a function whose first argument is the pattern.
+        const pattern = try self.value(match.pattern);
+        const operand = try self.value(match.value);
+        return ofTruth(switch (match.operator) {
+            .like => try like.like(self.arena, operand, pattern, if (match.escape) |escape| try self.value(escape) else null),
+            .glob => try like.glob(self.arena, operand, pattern),
+        });
+    }
+
+    /// Whether the condition is true, or if it is NULL, `null_holds`. Gives the same as the truth of
+    /// `value`, but stops as soon as the answer is known.
+    fn holds(self: *const Evaluator, condition: *const Expression, null_holds: bool) Error!bool {
+        switch (condition.*) {
+            .not => |operand| return !try self.holds(operand, !null_holds),
+            .logic => |*logic| {
+                const left = try self.holds(logic.left, null_holds);
+                // The left side decides if it is false for `AND`, or true for `OR`.
+                if (left != (logic.operator == .@"and")) return left;
+                return self.holds(logic.right, null_holds);
+            },
+            .truth_test => |*truth_test| {
+                // NULL is neither true nor false, so it holds only for `IS NOT`.
+                const is_true = try self.holds(truth_test.operand, !truth_test.wanted);
+                return (is_true == truth_test.wanted) != truth_test.is_negated;
+            },
+            .between => |*between| return self.betweenHolds(between, null_holds),
+            else => return self.valueHolds(condition, null_holds),
+        }
+    }
+
+    fn betweenHolds(self: *const Evaluator, between: *const Expression.Between, null_holds: bool) Error!bool {
+        const operand = try self.value(between.value);
+        const lower = try self.value(between.lower);
+        if (!(try compareValues(self.arena, .greater_equal, operand, lower, between.lower_rule) orelse null_holds)) return false;
+        const upper = try self.value(between.upper);
+        return try compareValues(self.arena, .less_equal, operand, upper, between.upper_rule) orelse null_holds;
+    }
+
+    fn valueHolds(self: *const Evaluator, condition: *const Expression, null_holds: bool) Error!bool {
+        return truth(try self.value(condition)) orelse null_holds;
+    }
+};
+
+/// `a AND b`, where null means NULL.
+fn both(a: ?bool, b: ?bool) ?bool {
+    if (a == false or b == false) return false;
+    return if (a == null or b == null) null else true;
+}
+
+/// `a OR b`, where null means NULL.
+fn either(a: ?bool, b: ?bool) ?bool {
+    if (a == true or b == true) return true;
+    return if (a == null or b == null) null else false;
+}
+
+/// Turns the expressions of a statement into ones that can be computed from the same row.
+pub const Preparer = struct {
+    /// Owns the expressions. They also point into the trees that they were made from.
+    arena: Allocator,
+    /// The table that the names were found in. null if there is no `FROM`.
+    definition: ?*const Definition = null,
+    /// What a row has to hold for `evaluate`, in order. Each `prepare` adds what it needs.
+    columns: std.ArrayList(Source) = .empty,
+    /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
+    function_error: ?functions.FindError = null,
+
+    /// Prepares one expression.
+    pub fn prepare(self: *Preparer, resolved: *const Resolved) PrepareError!Expression {
+        self.function_error = null;
+        const prepared = try self.part(resolved);
+        if (self.function_error) |err| return err;
+        if (prepared.refusal) |err| return err;
+        return prepared.expression;
+    }
+
+    /// What an operator needs to know about its operand.
+    const Part = struct {
+        expression: Expression,
+        /// null if it is not that of a column or a `CAST`.
+        affinity: ?Affinity = null,
+        collations: Collations = .{},
+        /// Whether there is no column in it.
+        is_constant: bool,
+        /// Whether sqlite3 knows without computing anything that this is not NULL.
+        is_literal: bool = false,
+        /// The truth if `AND` and `OR` know it without computing anything.
+        known_truth: ?bool = null,
+        /// Why sqlite3 refuses this when it gets to the code for it. It never does if the value turns out not to matter.
+        refusal: ?error{ HexTooBig, UnknownCollation } = null,
+
+        /// Adds what an operator takes over from one of its operands. What sqlite3 is told last is what it reports.
+        fn include(self: *Part, operand: *const Part) void {
+            self.collations.written = self.collations.written orelse operand.collations.written;
+            self.is_constant = self.is_constant and operand.is_constant;
+            self.refusal = operand.refusal orelse self.refusal;
+        }
+
+        /// The collation for a comparison of `self`, the left side, with `right`, if there is one. If there is
+        /// no such collation, `result` is refused.
+        fn collationWith(self: *const Part, right: ?*const Part, result: *Part) Collation {
+            const others: Collations = if (right) |other| other.collations else .{};
+            const name = self.collations.written orelse others.written orelse self.collations.column orelse others.column orelse return .binary;
+            return Collation.parse(name) catch |err| {
+                result.refusal = err;
+                return .binary;
+            };
+        }
+
+        fn ruleWith(self: *const Part, right: *const Part, result: *Part) Rule {
+            return .{ .conversion = .ofTwo(self.affinity, right.affinity), .collation = self.collationWith(right, result) };
+        }
+    };
+
+    /// The names of collations that an expression has.
+    const Collations = struct {
+        /// The first one after a `COLLATE` anywhere inside the expression. It counts more than that of a column on
+        /// either side of a comparison.
+        written: ?[]const u8 = null,
+        /// That of the column, if the expression is one with at most a `+` or a `CAST` around it. The rowid has none.
+        column: ?[]const u8 = null,
+    };
+
+    /// The result is in the arena and not on the stack, because a tree can be deep and this calls itself.
+    /// For the same reason, the functions that this calls leave all the work after the operands to others.
+    fn part(self: *Preparer, resolved: *const Resolved) PrepareError!*Part {
+        switch (resolved.*) {
+            .null => return self.combine(.{ .constant = .null }, &.{}),
+            .number => |digits| return self.number(digits, false),
+            .text => |text| return self.literal(.{ .text = text }),
+            .blob => |bytes| return self.literal(.{ .blob = bytes }),
+            .name => |reference| return self.referencePart(reference),
+            .unary => |*unary| return self.unaryPart(unary),
+            .binary => |*binary| return self.binaryPart(binary),
+            .match => |*match| return self.matchPart(match),
+            .between => |*between| return self.betweenPart(between),
+            .in => |*in| return self.inPart(in),
+            .case => |*case| return self.casePart(case),
+            .collate => |*collate| return self.collated(try self.part(collate.operand), collate.collation),
+            .cast => |*cast| return self.casted(try self.part(cast.operand), .ofType(cast.type_name)),
+            .call => |*call| return self.callPart(call),
+        }
+    }
+
+    /// An operator with these operands.
+    fn combine(self: *Preparer, expression: Expression, operands: []const *const Part) Allocator.Error!*Part {
+        const result = try self.arena.create(Part);
+        result.* = .{ .expression = expression, .is_constant = true };
+        for (operands) |operand| result.include(operand);
+        return result;
+    }
+
+    fn literal(self: *Preparer, value: Value) Allocator.Error!*Part {
+        const result = try self.combine(.{ .constant = value }, &.{});
+        result.is_literal = true;
+        return result;
+    }
+
+    /// Something whose truth needs no operand, so sqlite3 makes no code for them.
+    fn known(self: *Preparer, answer: bool, operands: []const *const Part) Allocator.Error!*Part {
+        const result = try self.combine(.{ .constant = ofTruth(answer) }, operands);
+        result.known_truth = answer;
+        result.refusal = null;
+        return result;
+    }
+
+    fn number(self: *Preparer, digits: []const u8, is_negative: bool) PrepareError!*Part {
+        const value = if (readNumber(self.arena, digits, is_negative)) |read| read.value else |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            // The parser refused a number with a `_` in a wrong place.
+            error.Unreadable => unreachable,
+            error.HexTooBig => |e| {
+                const refused = try self.literal(.null);
+                refused.refusal = e;
+                return refused;
+            },
+        };
+        const result = try self.literal(value);
+        // sqlite3 marks only these numbers when it reads them.
+        const is_marked = !is_negative and value == .integer and value.integer >= 0 and value.integer <= std.math.maxInt(i32);
+        if (is_marked and std.mem.findScalar(u8, digits, '_') == null) result.known_truth = value.integer != 0;
+        return result;
+    }
+
+    fn referencePart(self: *Preparer, reference: resolve.Reference) PrepareError!*Part {
+        const source: Source = switch (reference) {
+            .boolean => |value| return self.known(value, &.{}),
+            .column => |index| .{ .column = index },
+            .rowid => .rowid,
+        };
+        const place = for (self.columns.items, 0..) |other, i| {
+            if (std.meta.eql(source, other)) break i;
+        } else self.columns.items.len;
+        if (place == self.columns.items.len) try self.columns.append(self.arena, source);
+        const result = try self.combine(.{ .column = place }, &.{});
+        result.is_constant = false;
+        result.affinity = .integer;
+        if (source == .column) {
+            const column = &self.definition.?.columns[source.column];
+            result.affinity = column.affinity;
+            result.collations.column = column.collation;
+        }
+        return result;
+    }
+
+    fn collated(self: *Preparer, operand: *const Part, collation: []const u8) PrepareError!*Part {
+        const result = try self.combine(operand.expression, &.{operand});
+        result.affinity = operand.affinity;
+        result.collations.written = collation;
+        return result;
+    }
+
+    fn casted(self: *Preparer, operand: *const Part, target: Affinity) PrepareError!*Part {
+        const result = try self.combine(.{ .cast = .{ .operand = &operand.expression, .target = target } }, &.{operand});
+        result.affinity = target;
+        result.collations.column = operand.collations.column;
+        return result;
+    }
+
+    fn unaryPart(self: *Preparer, unary: *const Resolved.Unary) PrepareError!*Part {
+        if (unary.operator == .negate and unary.operand.* == .number) return self.number(unary.operand.number, true);
+        return self.applyUnary(unary.operator, try self.part(unary.operand));
+    }
+
+    fn applyUnary(self: *Preparer, operator: UnaryOperator, operand: *const Part) PrepareError!*Part {
+        switch (operator) {
+            .plus => {
+                const result = try self.combine(operand.expression, &.{operand});
+                result.collations.column = operand.collations.column;
+                result.is_literal = operand.is_literal;
+                return result;
+            },
+            .negate => {
+                const result = try self.combine(.{ .arithmetic_unary = .{ .operator = .minus, .operand = &operand.expression } }, &.{operand});
+                result.is_literal = operand.is_literal;
+                return result;
+            },
+            .bit_not => return self.combine(.{ .arithmetic_unary = .{ .operator = .bit_not, .operand = &operand.expression } }, &.{operand}),
+            .not => return self.combine(.{ .not = &operand.expression }, &.{operand}),
+            .is_null, .not_null => return self.nullTest(operand, operator == .not_null),
+        }
+    }
+
+    fn nullTest(self: *Preparer, operand: *const Part, is_negated: bool) PrepareError!*Part {
+        if (operand.is_literal) {
+            const result = try self.known(is_negated, &.{operand});
+            result.is_literal = true;
+            return result;
+        }
+        return self.combine(.{ .null_test = .{ .operand = &operand.expression, .is_negated = is_negated } }, &.{operand});
+    }
+
+    fn binaryPart(self: *Preparer, binary: *const Resolved.Binary) PrepareError!*Part {
+        const left = try self.part(binary.left);
+        const right = try self.part(binary.right);
+        return self.applyBinary(binary, left, right);
+    }
+
+    fn applyBinary(self: *Preparer, binary: *const Resolved.Binary, left: *const Part, right: *const Part) PrepareError!*Part {
+        const operator: arithmetic.Binary = switch (binary.operator) {
+            .@"and" => return self.logic(.@"and", left, right),
+            .@"or" => return self.logic(.@"or", left, right),
+            .equal => return self.comparison(.equal, left, right),
+            .not_equal => return self.comparison(.not_equal, left, right),
+            .is, .is_not => {
+                const is_negated = binary.operator == .is_not;
+                if (binary.right.* == .null) return self.nullTest(left, is_negated);
+                const wanted = writtenTruth(binary.right) orelse return self.comparison(if (is_negated) .is_not else .is, left, right);
+                return self.combine(.{ .truth_test = .{ .operand = &left.expression, .wanted = wanted, .is_negated = is_negated } }, &.{ left, right });
+            },
+            .less => return self.comparison(.less, left, right),
+            .less_equal => return self.comparison(.less_equal, left, right),
+            .greater => return self.comparison(.greater, left, right),
+            .greater_equal => return self.comparison(.greater_equal, left, right),
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .shift_left => .shift_left,
+            .shift_right => .shift_right,
+            .add => .add,
+            .subtract => .subtract,
+            .multiply => .multiply,
+            .divide => .divide,
+            .remainder => .remainder,
+            .concat => .concat,
+            .arrow, .long_arrow => return error.Unsupported,
+        };
+        return self.combine(.{ .arithmetic_binary = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
+    }
+
+    /// The value of the word `true` or `false`, if the expression is one with at most a `COLLATE` around it.
+    fn writtenTruth(resolved: *const Resolved) ?bool {
+        var inner = resolved;
+        while (inner.* == .collate) inner = inner.collate.operand;
+        return if (inner.* == .name and inner.name == .boolean) inner.name.boolean else null;
+    }
+
+    fn logic(self: *Preparer, operator: @FieldType(Expression.Logic, "operator"), left: *const Part, right: *const Part) PrepareError!*Part {
+        const known_truth = switch (operator) {
+            .@"and" => both(left.known_truth, right.known_truth),
+            .@"or" => either(left.known_truth, right.known_truth),
+        };
+        if (known_truth) |answer| return self.known(answer, &.{ left, right });
+        return self.combine(.{ .logic = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
+    }
+
+    fn comparison(self: *Preparer, operator: Comparison, left: *const Part, right: *const Part) PrepareError!*Part {
+        const result = try self.combine(.{ .comparison = .{
+            .operator = operator,
+            .rule = .{},
+            .left = &left.expression,
+            .right = &right.expression,
+        } }, &.{ left, right });
+        result.expression.comparison.rule = left.ruleWith(right, result);
+        return result;
+    }
+
+    fn matchPart(self: *Preparer, match: *const Resolved.Match) PrepareError!*Part {
+        if (match.operator == .glob and match.escape != null) self.function_error = error.WrongArgumentCount;
+        const pattern = try self.part(match.pattern);
+        const value = try self.part(match.value);
+        const escape = if (match.escape) |escape| try self.part(escape) else null;
+        return self.applyMatch(match.operator, value, pattern, escape);
+    }
+
+    fn applyMatch(self: *Preparer, operator: MatchOperator, value: *const Part, pattern: *const Part, escape: ?*const Part) PrepareError!*Part {
+        const result = try self.combine(.{ .match = .{
+            .operator = operator,
+            .value = &value.expression,
+            .pattern = &pattern.expression,
+            .escape = if (escape) |given| &given.expression else null,
+        } }, &.{ pattern, value });
+        if (escape) |given| result.include(given);
+        return result;
+    }
+
+    fn betweenPart(self: *Preparer, between: *const Resolved.Between) PrepareError!*Part {
+        const value = try self.part(between.value);
+        const lower = try self.part(between.lower);
+        const upper = try self.part(between.upper);
+        return self.applyBetween(value, lower, upper);
+    }
+
+    fn applyBetween(self: *Preparer, value: *const Part, lower: *const Part, upper: *const Part) PrepareError!*Part {
+        const result = try self.combine(.{ .between = .{
+            .value = &value.expression,
+            .lower = &lower.expression,
+            .lower_rule = .{},
+            .upper = &upper.expression,
+            .upper_rule = .{},
+        } }, &.{ value, lower, upper });
+        result.expression.between.lower_rule = value.ruleWith(lower, result);
+        result.expression.between.upper_rule = value.ruleWith(upper, result);
+        return result;
+    }
+
+    fn inPart(self: *Preparer, in: *const Resolved.In) PrepareError!*Part {
+        const value = try self.part(in.value);
+        return self.applyIn(value, try self.parts(in.items));
+    }
+
+    fn applyIn(self: *Preparer, value: *const Part, items: []const *const Part) PrepareError!*Part {
+        if (items.len == 0) return self.known(false, &.{value});
+        const all = try self.combine(.{ .constant = .null }, items);
+        const result = try self.combine(.{
+            .in = .{
+                .value = &value.expression,
+                .items = try self.expressionsOf(items),
+                // Only the left side counts, even for a `COLLATE`.
+                .rule = .{ .conversion = .ofOne(value.affinity) },
+                .computes_all = items.len > 2 and all.is_constant,
+            },
+        }, &.{ value, all });
+        result.expression.in.rule.collation = value.collationWith(null, result);
+        return result;
+    }
+
+    fn casePart(self: *Preparer, case: *const Resolved.Case) PrepareError!*Part {
+        const operand = if (case.operand) |operand| try self.part(operand) else null;
+        const pairs = try self.arena.alloc([2]*const Part, case.branches.len);
+        for (pairs, case.branches) |*pair, *branch| {
+            pair[0] = try self.part(&branch.when);
+            pair[1] = try self.part(&branch.then);
+        }
+        const otherwise = if (case.otherwise) |otherwise| try self.part(otherwise) else null;
+        return self.applyCase(operand, pairs, otherwise);
+    }
+
+    fn applyCase(self: *Preparer, operand: ?*const Part, pairs: []const [2]*const Part, otherwise: ?*const Part) PrepareError!*Part {
+        const branches = try self.arena.alloc(Expression.Case.Branch, pairs.len);
+        const result = try self.combine(.{ .case = .{
+            .operand = if (operand) |value| &value.expression else null,
+            .branches = branches,
+            .otherwise = if (otherwise) |value| &value.expression else null,
+        } }, &.{});
+        if (operand) |value| result.include(value);
+        for (branches, pairs) |*branch, pair| {
+            const when, const then = pair;
+            result.include(when);
+            const rule: Rule = if (operand) |value| value.ruleWith(when, result) else .{};
+            result.include(then);
+            branch.* = .{ .when = when.expression, .rule = rule, .then = then.expression };
+        }
+        if (otherwise) |value| result.include(value);
+        return result;
+    }
+
+    fn callPart(self: *Preparer, call: *const Resolved.Call) PrepareError!*Part {
+        // `DISTINCT` changes nothing for a function that is not an aggregate one.
+        if (resolve.isAggregate(call.name.text, call.arguments.len)) return error.Unsupported;
+        const function = functions.find(call.name.text, call.arguments.len) catch |err| {
+            self.function_error = err;
+            return self.combine(.{ .constant = .null }, try self.parts(call.arguments));
+        };
+        return self.applyCall(function, try self.parts(call.arguments));
+    }
+
+    fn applyCall(self: *Preparer, function: *const functions.Function, arguments: []const *const Part) PrepareError!*Part {
+        return self.combine(.{ .call = .{ .function = function, .arguments = try self.expressionsOf(arguments) } }, arguments);
+    }
+
+    fn parts(self: *Preparer, resolved: []const Resolved) PrepareError![]const *const Part {
+        const results = try self.arena.alloc(*const Part, resolved.len);
+        for (results, resolved) |*result, *one| result.* = try self.part(one);
+        return results;
+    }
+
+    fn expressionsOf(self: *Preparer, operands: []const *const Part) Allocator.Error![]const Expression {
+        const results = try self.arena.alloc(Expression, operands.len);
+        for (results, operands) |*result, operand| result.* = operand.expression;
+        return results;
+    }
+};
+
+const test_table = "CREATE TABLE t(k INTEGER PRIMARY KEY, i INT, s TEXT, x, c TEXT COLLATE NOCASE, r REAL, e COLLATE nope)";
+
+/// The values of the row in `test_table`.
+fn testValue(source: Source) Value {
+    return switch (source) {
+        .rowid => .{ .integer = 7 },
+        .column => |index| ([_]Value{ .null, .{ .integer = 1 }, .{ .text = "1" }, .{ .integer = 1 }, .{ .text = "abc" }, .{ .real = 1 }, .null })[index],
+    };
+}
+
+const Purpose = enum { value, condition };
+
+fn evaluateSource(arena: Allocator, source: []const u8, purpose: Purpose) !Value {
+    const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
+    const entry: @import("schema.zig").Entry = .{
+        .object = .{ .table = .{ .definition = definition } },
+        .name = "t",
+        .table_name = "t",
+        .root_page = 2,
+        .sql = test_table,
+    };
+    var reader: @import("sql_select.zig").Reader = .init(arena, try std.mem.concat(arena, u8, &.{ "SELECT ", source, " FROM t" }));
+    const select = (try reader.next()).?;
+    const query = try resolve.resolve(arena, &select, &.{entry});
+    var preparer: Preparer = .{ .arena = arena, .definition = query.table.?.definition };
+    const expression = try preparer.prepare(&query.columns[0].expression);
+    const row = try arena.alloc(Value, preparer.columns.items.len);
+    for (row, preparer.columns.items) |*value, column| value.* = testValue(column);
+    return switch (purpose) {
+        .value => evaluate(arena, &expression, row),
+        .condition => ofTruth(try isTrue(arena, &expression, row)),
+    };
+}
+
+fn expectValue(expected: Value, source: []const u8) !void {
+    errdefer std.debug.print("source: {s}\n", .{source});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualDeep(expected, try evaluateSource(arena.allocator(), source, .value));
+}
+
+fn expectTruths(expected: ?bool, sources: []const []const u8) !void {
+    for (sources) |source| try expectValue(ofTruth(expected), source);
+}
+
+fn expectRefused(expected: (PrepareError || Error), purpose: Purpose, sources: []const []const u8) !void {
+    for (sources) |source| {
+        errdefer std.debug.print("source: {s}\n", .{source});
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectError(expected, evaluateSource(arena.allocator(), source, purpose));
+    }
+}
+
+/// `abs` of the smallest integer, which is refused when it is computed.
+const failing = "abs(-9223372036854775808)";
+
+test "evaluate: a side with a type converts the other side" {
+    try expectTruths(true, &.{ "i = '1'", "CAST(i AS INT) = '1'", "s = 1", "k = '7'", "r = '1.0'", "i = s", "1 = s", "+s = i", "'1' = CAST(1 AS TEXT)" });
+    // A column without a type is not the same as an expression that has none.
+    try expectTruths(false, &.{ "i + 0 = '1'", "x = '1'", "x = s", "1 = '1'", "+i = '1'", "s = x + 0.0" });
+    try expectTruths(true, &.{ "i IN ('1')", "s IN (1)", "i BETWEEN '0' AND '2'", "CASE i WHEN '1' THEN 1 END" });
+    // Only the left side of an `IN` counts.
+    try expectTruths(false, &.{ "1 IN (s)", "'1' IN (i, 2)", "x IN ('1')" });
+}
+
+test "evaluate: the first COLLATE counts, and then the left column" {
+    try expectTruths(true, &.{
+        "c = 'ABC'",                               "'ABC' = c",                       "+c = 'ABC'",                                                   "CAST(c AS TEXT) = 'ABC'",
+        "c IN ('ABC')",                            "CASE c WHEN 'ABC' THEN 1 END",    "'ABC' BETWEEN c AND c",                                        "('a' COLLATE nocase || '') = 'A'",
+        "'a' COLLATE nocase = 'A' COLLATE binary", "upper('a' COLLATE nocase) = 'a'", "s || CASE WHEN 1 THEN 'a' ELSE 'b' COLLATE nocase END = '1A'",
+    });
+    try expectTruths(false, &.{ "c || '' = 'ABC'", "c = 'ABC' COLLATE BINARY", "s = 'x' OR 'ABC' IN (c)", "'a' IN ('A' COLLATE nocase, 'b')", "c COLLATE binary = 'ABC'" });
+    // The rowid has no collation, so that of the right side counts.
+    try expectTruths(true, &.{ "CAST(k AS TEXT) = '7 ' COLLATE rtrim", "CAST(rowid AS TEXT) <> c" });
+}
+
+test "evaluate: NULL is neither true nor false" {
+    try expectTruths(false, &.{ "NULL AND 0", "0 AND NULL", "NULL IN ()", "NULL IS TRUE", "NULL IS 0", "NULL IS FALSE", "NULL BETWEEN 1 AND 2 AND 0", "2 BETWEEN NULL AND 1" });
+    try expectTruths(true, &.{ "NULL OR 1", "1 OR NULL", "NULL IS NULL", "NULL IS NOT TRUE", "NULL IS NOT 1", "NULL NOT IN ()", "1 IN (NULL, 1)", "NOT (2 BETWEEN NULL AND 1)" });
+    try expectTruths(null, &.{ "NULL AND 1", "NULL OR 0", "NOT NULL", "NULL = NULL", "NULL <> 1", "1 IN (NULL, 2)", "NULL IN (1, 2)", "1 IN (2, 3, NULL)", "2 BETWEEN NULL AND 3", "NULL LIKE 'a'" });
+    try expectTruths(null, &.{ "CASE WHEN 0 THEN 1 END", "CASE NULL WHEN NULL THEN 1 END" });
+}
+
+test "evaluate: text and blobs are as true as the number at their start" {
+    try expectTruths(true, &.{ "'1x' AND 1", "'0.1' OR 0", "x'31' AND 1", "NOT 'abc'", "'inf' AND 1", "'2' IS TRUE", "0.0 IS FALSE", "2 IS (TRUE COLLATE nocase)", "'abc' IS NOT TRUE" });
+    try expectTruths(false, &.{ "'abc' AND 1", "'' OR 0", "NOT '1x'", "2 IS (1 = 1)", "'a' IS (0 = 1)" });
+    const nan: Value = .{ .real = std.math.nan(f64) };
+    try testing.expectEqual(null, truth(nan));
+    try testing.expectEqual(null, try compareValues(testing.failing_allocator, .equal, nan, nan, .{}));
+    try testing.expectEqual(true, try compareValues(testing.failing_allocator, .is, nan, .null, .{}));
+}
+
+test "evaluate: constants, operators, and functions have the values of sqlite3" {
+    for ([_]struct { []const u8, Value }{
+        .{ "typeof(-'1')", .{ .text = "integer" } },
+        .{ "typeof(+'1')", .{ .text = "text" } },
+        .{ "-9223372036854775808", .{ .integer = std.math.minInt(i64) } },
+        .{ "9223372036854775808", .{ .real = 0x1p63 } },
+        .{ "- -9223372036854775808", .{ .real = 0x1p63 } },
+        .{ "-0.0", .{ .real = -0.0 } },
+        .{ "-(0.0 COLLATE nocase)", .{ .real = 0.0 } },
+        .{ "0xffffffffffffffff", .{ .integer = -1 } },
+        .{ "true + 1", .{ .integer = 2 } },
+        .{ "k || s || c", .{ .text = "71abc" } },
+        .{ "~i << 2", .{ .integer = -8 } },
+        .{ "CAST(c || 1 AS BLOB)", .{ .blob = "abc1" } },
+        .{ "substr(c, 2, 1)", .{ .text = "b" } },
+        .{ "abs(DISTINCT -2)", .{ .integer = 2 } },
+        .{ "CASE '1' WHEN 1 THEN 'a' WHEN '1' THEN 'b' END", .{ .text = "b" } },
+        .{ "CASE WHEN 0 THEN 'a' WHEN '1x' THEN 'b' ELSE 'c' END", .{ .text = "b" } },
+        .{ "'a_' LIKE 'A!_' ESCAPE '!'", .{ .integer = 1 } },
+        .{ "'a' GLOB 'A'", .{ .integer = 0 } },
+    }) |case| try expectValue(case[1], case[0]);
+}
+
+test "evaluate: what is not needed is not computed" {
+    for ([_]struct { []const u8, i64 }{
+        .{ "CASE WHEN 1 THEN 5 ELSE " ++ failing ++ " END", 5 },
+        .{ "CASE WHEN 0 THEN " ++ failing ++ " WHEN 1 THEN 5 WHEN " ++ failing ++ " THEN 6 END", 5 },
+        .{ "CASE 1 WHEN 1 THEN 5 WHEN " ++ failing ++ " THEN 6 END", 5 },
+        .{ "1 IN (1, " ++ failing ++ ")", 1 },
+        .{ "1 IN (2, i, " ++ failing ++ ")", 1 },
+        .{ failing ++ " IN ()", 0 },
+        .{ failing ++ " AND 0", 0 },
+        .{ failing ++ " AND false AND x", 0 },
+        .{ failing ++ " OR (1 AND true)", 1 },
+        .{ failing ++ " OR 'a' NOTNULL", 1 },
+        .{ "0x10000000000000000 OR 1", 1 },
+        .{ "0x10000000000000000 ISNULL", 0 },
+        .{ "CASE WHEN i = 2 AND " ++ failing ++ " THEN 5 ELSE 6 END", 6 },
+        .{ "CASE WHEN NULL AND " ++ failing ++ " THEN 5 ELSE 6 END", 6 },
+        .{ "CASE WHEN 0.5 OR " ++ failing ++ " THEN 5 ELSE 6 END", 5 },
+        .{ "CASE WHEN i BETWEEN 2 AND " ++ failing ++ " THEN 5 ELSE 6 END", 6 },
+        .{ "CASE WHEN (i = 2 AND " ++ failing ++ ") IS NOT TRUE THEN 5 ELSE 6 END", 5 },
+    }) |case| try expectValue(.{ .integer = case[1] }, case[0]);
+    try expectRefused(error.IntegerOverflow, .value, &.{
+        failing,
+        "i = 2 AND " ++ failing,
+        "i = 1 OR " ++ failing,
+        "i BETWEEN 2 AND " ++ failing,
+        "1 IN (1, 2, " ++ failing ++ ")",
+        "1.0 OR " ++ failing,
+        "1_0 OR " ++ failing,
+        "2147483648 OR " ++ failing,
+        "CASE WHEN NOT (NULL AND " ++ failing ++ ") THEN 1 END",
+        "CASE NULL WHEN " ++ failing ++ " THEN 1 END",
+    });
+}
+
+test "evaluate: a condition keeps a row only if it is true, and stops early" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{
+        .{ "i", true },
+        .{ "'1x'", true },
+        .{ "'x'", false },
+        .{ "NULL", false },
+        .{ "NOT NULL", false },
+        .{ "NOT (NULL AND i)", false },
+        .{ "NOT (NULL OR 0)", false },
+        .{ "NOT (NULL IS TRUE)", true },
+        .{ "NULL IS NOT FALSE", true },
+        .{ "NOT (i NOT BETWEEN NULL AND 0)", false },
+        .{ "NOT (i BETWEEN NULL AND 0)", true },
+        .{ "i BETWEEN NULL AND 2", false },
+        .{ "i = 2 AND " ++ failing, false },
+        .{ "i OR " ++ failing, true },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        try testing.expectEqual(ofTruth(case[1]), try evaluateSource(arena.allocator(), case[0], .condition));
+    }
+    try expectRefused(error.IntegerOverflow, .condition, &.{ "i AND " ++ failing, "(i = 2 AND " ++ failing ++ ") + 1" });
+}
+
+test "evaluate: mistakes are found before a row is there" {
+    try expectRefused(error.UnknownFunction, .value, &.{ "nope(1)", "1 OR nope(1)", "nope(x) IN ()", "CASE WHEN 1 THEN 2 ELSE nope(1) END", "0x10000000000000000 + nope(1)", "abs(nope(1), 2)" });
+    try expectRefused(error.WrongArgumentCount, .value, &.{ "length()", "abs(*)", "'a' GLOB 'a' ESCAPE 'b'", "abs(1, abs())", "nope(abs())" });
+    try expectRefused(error.HexTooBig, .value, &.{ "0x10000000000000000", "-0x8000000000000000", "CASE WHEN 1 THEN 2 ELSE 0x10000000000000000 END", "1.0 OR 0x10000000000000000" });
+    try expectRefused(error.UnknownCollation, .value, &.{ "e = 1", "1 = e", "e BETWEEN 1 AND 2", "e IN (1)", "CASE e WHEN 1 THEN 2 END", "'a' = 'b' COLLATE nope", "0 = ('a' COLLATE nope || 'b')" });
+    // A collation is looked up only if a comparison uses it.
+    try expectTruths(true, &.{ "e IS NULL", "e IS NOT TRUE", "'a' COLLATE nocase = 'A' COLLATE nope", "'a' IN ('a' COLLATE nope, 'b')", "1 OR e = 1", "c = c OR (e COLLATE nocase = 1)" });
+    try expectRefused(error.Unsupported, .value, &.{ "count(*)", "1 + max(i)", "'{}' -> 'a'", "'{}' ->> 'a'" });
+    try expectRefused(error.InvalidEscape, .value, &.{ "'a' LIKE 'a' ESCAPE 'ab'", "NULL LIKE 'a' ESCAPE ''" });
+}
+
+test "evaluate: each column is read once, at its place in the row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
+    var preparer: Preparer = .{ .arena = arena, .definition = &definition };
+    const column: Resolved = .{ .name = .{ .column = 2 } };
+    const rowid: Resolved = .{ .name = .rowid };
+    const first = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &column, .right = &rowid } });
+    const second = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &rowid, .right = &column } });
+    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = 2 }, .rowid }), preparer.columns.items);
+    const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
+    try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(arena, &first, &row));
+    try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(arena, &second, &row));
+}
+
+test "evaluate: the deepest trees do not use up the stack" {
+    // `zig build` gives its tests a larger stack than programs usually have, so use a thread with the usual size.
+    var result: anyerror!void = {};
+    const thread: std.Thread = try .spawn(.{ .stack_size = 8 * 1024 * 1024 }, struct {
+        fn run(out: *anyerror!void) void {
+            out.* = evaluateDeepTrees();
+        }
+    }.run, .{&result});
+    thread.join();
+    try result;
+}
+
+fn evaluateDeepTrees() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An alias can make a tree twice as deep as the parser does.
+    const depth = 2 * @import("sql_expression.zig").max_depth;
+    const one: Resolved = .{ .number = "1" };
+    for ([_]enum { sum, @"and", case, in, between, like, call, not }{ .sum, .@"and", .case, .in, .between, .like, .call, .not }) |kind| {
+        var tree: *const Resolved = &one;
+        for (1..depth) |_| {
+            const next = try arena.create(Resolved);
+            next.* = switch (kind) {
+                .sum => .{ .binary = .{ .operator = .add, .left = tree, .right = &one } },
+                .@"and" => .{ .binary = .{ .operator = .@"and", .left = tree, .right = &.{ .text = "1" } } },
+                .case => .{ .case = .{ .operand = null, .branches = try arena.dupe(Resolved.Case.Branch, &.{.{ .when = tree.*, .then = one }}), .otherwise = null } },
+                .in => .{ .in = .{ .value = &one, .items = try arena.dupe(Resolved, &.{tree.*}) } },
+                .between => .{ .between = .{ .value = &one, .lower = &one, .upper = tree } },
+                .like => .{ .match = .{ .operator = .like, .value = &one, .pattern = tree, .escape = null } },
+                .call => .{ .call = .{ .name = .{ .text = "abs" }, .arguments = try arena.dupe(Resolved, &.{tree.*}) } },
+                .not => .{ .unary = .{ .operator = .not, .operand = tree } },
+            };
+            tree = next;
+        }
+        var preparer: Preparer = .{ .arena = arena };
+        const expression = try preparer.prepare(tree);
+        const expected: i64 = switch (kind) {
+            .sum => depth,
+            .not => 0,
+            else => 1,
+        };
+        try testing.expectEqualDeep(Value{ .integer = expected }, try evaluate(arena, &expression, &.{}));
+        try testing.expectEqual(expected != 0, try isTrue(arena, &expression, &.{}));
+    }
+}
+
+test "evaluate: running out of memory is reported" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            _ = try evaluateSource(arena.allocator(), "CASE c WHEN i || 'a' THEN 1 ELSE abs(s = 1) IN (r, 2 BETWEEN 1 AND 3) END", .value);
+        }
+    }.run, .{});
+}
