@@ -29,7 +29,7 @@ const Call = struct {
             try expectRefusal(expected, answer);
             return null;
         };
-        const actual = function.call(arena, self.arguments) catch |err| switch (err) {
+        const actual = function.call(arena, self.arguments, .binary) catch |err| switch (err) {
             error.IntegerOverflow => {
                 try testing.expectEqual(0, answer.rows.len);
                 try expectRefusal("integer overflow", answer);
@@ -182,6 +182,26 @@ const cases = [_]Case{
     case("lengt(1)", "lengt", &.{.{ .integer = 1 }}, null),
     case("lenght(1)", "lenght", &.{.{ .integer = 1 }}, null),
     case("length_(1)", "length_", &.{.{ .integer = 1 }}, null),
+    case("coalesce(NULL, 2, 3)", "coalesce", &.{ .null, .{ .integer = 2 }, .{ .integer = 3 } }, .{ .integer = 2 }),
+    case("coalesce(NULL, NULL)", "coalesce", &.{ .null, .null }, .null),
+    case("coalesce()", "coalesce", &.{}, null),
+    case("coalesce(1)", "coalesce", &.{.{ .integer = 1 }}, null),
+    case("ifnull(1)", "ifnull", &.{.{ .integer = 1 }}, null),
+    case("ifnull(1, 2, 3)", "ifnull", &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } }, null),
+    case("nullif(1, 1.0)", "nullif", &.{ .{ .integer = 1 }, .{ .real = 1 } }, .null),
+    case("nullif(1, '1')", "nullif", &.{ .{ .integer = 1 }, .{ .text = "1" } }, .{ .integer = 1 }),
+    case("nullif(1, NULL)", "nullif", &.{ .{ .integer = 1 }, .null }, .{ .integer = 1 }),
+    case("nullif(1)", "nullif", &.{.{ .integer = 1 }}, null),
+    case("max(1, NULL)", "max", &.{ .{ .integer = 1 }, .null }, .null),
+    case("min(1, NULL)", "min", &.{ .{ .integer = 1 }, .null }, .null),
+    // Of equal arguments, `max` gives the first, and `min` the last.
+    case("max(1, 1.0)", "max", &.{ .{ .integer = 1 }, .{ .real = 1 } }, .{ .integer = 1 }),
+    case("max(1.0, 1)", "max", &.{ .{ .real = 1 }, .{ .integer = 1 } }, .{ .real = 1 }),
+    case("min(1, 1.0)", "min", &.{ .{ .integer = 1 }, .{ .real = 1 } }, .{ .real = 1 }),
+    case("min(1.0, 1)", "min", &.{ .{ .real = 1 }, .{ .integer = 1 } }, .{ .integer = 1 }),
+    case("max(9, '1', x'')", "max", &.{ .{ .integer = 9 }, .{ .text = "1" }, .{ .blob = "" } }, .{ .blob = "" }),
+    case("max()", "max", &.{}, null),
+    case("MIN()", "MIN", &.{}, null),
 };
 
 test "functions: well-known differences have the answers of sqlite3" {
@@ -218,14 +238,18 @@ const Generator = struct {
 
     fn call(self: Generator) !Call {
         const function = functions.table[self.random.uintLessThan(usize, functions.table.len)];
-        const count = if (self.random.uintLessThan(u8, 12) == 0)
+        var count = if (self.random.uintLessThan(u8, 12) == 0)
             self.random.uintAtMost(usize, 4)
         else
-            self.random.intRangeAtMost(usize, function.min_arguments, function.max_arguments);
+            self.random.intRangeAtMost(usize, function.min_arguments, @min(function.max_arguments, 5));
+        // This would be an aggregate function, which sqlite3 answers.
+        if (azito.resolve.isAggregate(function.name, count)) count = 0;
         const arguments = try self.arena.alloc(Value, count);
         const is_substr = std.mem.eql(u8, function.name, "substr");
         for (arguments, 0..) |*argument, i| {
-            argument.* = if (i > 0 and is_substr and self.random.uintLessThan(u8, 8) > 0)
+            argument.* = if (function.run == .first_not_null and self.random.boolean())
+                .null
+            else if (i > 0 and is_substr and self.random.uintLessThan(u8, 8) > 0)
                 try self.place()
             else if (i > 0 and self.random.uintLessThan(u8, 3) > 0)
                 try self.partOf(arguments[0])

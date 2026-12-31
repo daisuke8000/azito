@@ -15,6 +15,7 @@
 //! * `AND` with a side that is written as 0 or `false`, and `OR` with one that is written as another
 //!   number or `true`, compute nothing.
 //! * `IN` stops at the first match, but a list of more than two constants is always computed.
+//! * `coalesce` and `ifnull` stop at the first argument that is not NULL. Other functions compute all.
 //!
 //! Three rare cases still differ from sqlite3:
 //!
@@ -85,6 +86,8 @@ pub const Expression = union(enum) {
     case: Case,
     match: Match,
     call: Call,
+    /// `coalesce(arguments)` or `ifnull(arguments)`.
+    first_not_null: []const Expression,
 
     /// `operator operand`
     pub const ArithmeticUnary = struct { operator: arithmetic.Unary, operand: *const Expression };
@@ -101,8 +104,13 @@ pub const Expression = union(enum) {
     /// `left operator right`
     pub const Compared = struct { operator: Comparison, rule: Rule, left: *const Expression, right: *const Expression };
 
-    /// A function call with as many arguments as the function takes.
-    pub const Call = struct { function: *const functions.Function, arguments: []const Expression };
+    /// A function call with as many arguments as the function takes. All of them are computed.
+    pub const Call = struct {
+        function: *const functions.Function,
+        arguments: []const Expression,
+        /// Matters only if the function compares its arguments.
+        collation: Collation,
+    };
 
     /// `left AND right` or `left OR right`
     pub const Logic = struct {
@@ -211,7 +219,7 @@ pub fn truth(value: Value) ?bool {
 
 /// The answer of `a operator b`. null means NULL. `arena` holds text that is made from numbers.
 pub fn compareValues(arena: Allocator, operator: Comparison, a: Value, b: Value, rule: Rule) Allocator.Error!?bool {
-    if (operator != .is and operator != .is_not and (isNull(a) or isNull(b))) return null;
+    if (operator != .is and operator != .is_not and (compare.isNull(a) or compare.isNull(b))) return null;
     const order = try orderBy(arena, a, b, rule);
     return switch (operator) {
         .equal, .is => order == .eq,
@@ -230,11 +238,6 @@ fn orderBy(arena: Allocator, a: Value, b: Value, rule: Rule) Allocator.Error!Ord
         .text => if (a == .text or b == .text) .text else return compare.order(a, b, rule.collation),
     };
     return compare.order(try convert.applyAffinity(arena, a, target), try convert.applyAffinity(arena, b, target), rule.collation);
-}
-
-/// NaN counts as NULL, because sqlite3 stores it so.
-fn isNull(value: Value) bool {
-    return value == .null or (value == .real and std.math.isNan(value.real));
 }
 
 fn ofTruth(value: ?bool) Value {
@@ -281,6 +284,7 @@ const Evaluator = struct {
             .case => |*case| return self.caseValue(case),
             .match => |*match| return self.matchValue(match),
             .call => |*call| return self.callValue(call),
+            .first_not_null => |arguments| return self.firstNotNull(arguments),
         }
     }
 
@@ -303,7 +307,7 @@ const Evaluator = struct {
     }
 
     fn nullTestValue(self: *const Evaluator, null_test: *const Expression.NullTest) Error!Value {
-        return ofTruth(isNull(try self.value(null_test.operand)) != null_test.is_negated);
+        return ofTruth(compare.isNull(try self.value(null_test.operand)) != null_test.is_negated);
     }
 
     fn truthTestValue(self: *const Evaluator, truth_test: *const Expression.TruthTest) Error!Value {
@@ -318,7 +322,15 @@ const Evaluator = struct {
     }
 
     fn callValue(self: *const Evaluator, call: *const Expression.Call) Error!Value {
-        return call.function.call(self.arena, try self.values(call.arguments));
+        return call.function.call(self.arena, try self.values(call.arguments), call.collation);
+    }
+
+    fn firstNotNull(self: *const Evaluator, arguments: []const Expression) Error!Value {
+        for (arguments) |*argument| {
+            const result = try self.value(argument);
+            if (!compare.isNull(result)) return result;
+        }
+        return .null;
     }
 
     fn values(self: *const Evaluator, expressions: []const Expression) Error![]const Value {
@@ -811,7 +823,28 @@ pub const Preparer = struct {
     }
 
     fn applyCall(self: *Preparer, function: *const functions.Function, arguments: []const *const Part) PrepareError!*Part {
-        return self.combine(.{ .call = .{ .function = function, .arguments = try self.expressionsOf(arguments) } }, arguments);
+        const expressions = try self.expressionsOf(arguments);
+        if (function.run == .first_not_null) return self.combine(.{ .first_not_null = expressions }, arguments);
+        const result = try self.combine(.{ .call = .{ .function = function, .arguments = expressions, .collation = .binary } }, arguments);
+        if (function.run == .comparing) result.expression.call.collation = collationOf(arguments, result);
+        return result;
+    }
+
+    /// The collation for a function that compares these arguments. That of the first argument that has one
+    /// counts. Unlike in a comparison, one after a `COLLATE` does not count more than that of a column.
+    fn collationOf(arguments: []const *const Part, result: *Part) Collation {
+        var unknown: ?Part.Refusal = null;
+        const collation: Collation = for (arguments) |argument| {
+            const name = argument.collations.written orelse argument.collations.column orelse continue;
+            // After one that does not exist, sqlite3 goes on to the next argument.
+            break Collation.parse(name) catch |err| {
+                unknown = err;
+                continue;
+            };
+        } else .binary;
+        // sqlite3 looks for the collation before it makes the code for the arguments.
+        result.refusal = result.refusal orelse unknown;
+        return collation;
     }
 
     fn parts(self: *Preparer, resolved: []const Resolved) PrepareError![]const *const Part {
@@ -1013,6 +1046,49 @@ test "evaluate: mistakes are found before a row is there" {
     try expectRefused(error.InvalidEscape, .value, &.{ "'a' LIKE 'a' ESCAPE 'ab'", "NULL LIKE 'a' ESCAPE ''" });
 }
 
+test "evaluate: coalesce and ifnull compute no argument after one that is not NULL" {
+    for ([_][]const u8{
+        "coalesce(1, " ++ failing ++ ")",
+        "coalesce(NULL, i, " ++ failing ++ ", nullif(" ++ failing ++ ", 1))",
+        "ifnull(i, " ++ failing ++ ")",
+        "ifnull(nullif(2, 2.0), 1)",
+    }) |source| try expectValue(.{ .integer = 1 }, source);
+    try expectRefused(error.IntegerOverflow, .value, &.{
+        "coalesce(NULL, " ++ failing ++ ", 1)",
+        "ifnull(NULL, " ++ failing ++ ")",
+        "nullif(NULL, " ++ failing ++ ")",
+        "max(NULL, " ++ failing ++ ")",
+    });
+    // Mistakes that need no row are found in every argument.
+    try expectRefused(error.UnknownFunction, .value, &.{"coalesce(1, nope(1))"});
+    try expectRefused(error.HexTooBig, .value, &.{ "coalesce(1, 0x10000000000000000)", "max(1, 0x10000000000000000, 'a' COLLATE nope)" });
+    try expectRefused(error.WrongArgumentCount, .value, &.{ "coalesce(1)", "ifnull(1, 2, 3)", "nullif(1)", "max()", "min(*)" });
+}
+
+test "evaluate: the first argument with a collation decides how nullif, min and max compare" {
+    for ([_]struct { []const u8, Value }{
+        .{ "max('a', 'B' COLLATE nocase)", .{ .text = "B" } },
+        .{ "max('a', 'B' COLLATE nocase, 'C' COLLATE binary)", .{ .text = "C" } },
+        .{ "min('b', c, 'A' COLLATE binary)", .{ .text = "A" } },
+        .{ "max(c, 'B')", .{ .text = "B" } },
+        .{ "max('B', +c)", .{ .text = "B" } },
+        .{ "max('B', c || '')", .{ .text = "abc" } },
+        // A column without a written collation has BINARY, but the rowid has none.
+        .{ "max(s, 'a', 'B' COLLATE nocase)", .{ .text = "a" } },
+        .{ "max(k, 'a', 'B' COLLATE nocase)", .{ .text = "B" } },
+        .{ "nullif('a' COLLATE nocase, 'A')", .null },
+        .{ "nullif('ABC', c)", .null },
+        .{ "nullif(s, 'a' COLLATE nocase)", .{ .text = "1" } },
+        // No affinity is applied.
+        .{ "nullif(i, '1')", .{ .integer = 1 } },
+        .{ "max(i, '0')", .{ .text = "0" } },
+    }) |case| try expectValue(case[1], case[0]);
+    try expectRefused(error.UnknownCollation, .value, &.{ "max('a' COLLATE nope, 'b')", "nullif(e, 1)", "min(1, 'a' COLLATE nope, 'b' COLLATE nocase)" });
+    // These look up no collation, or only that of an earlier argument.
+    try expectValue(.{ .integer = 1 }, "coalesce(1, 'a' COLLATE nope)");
+    try expectValue(.{ .text = "1" }, "max(s, 0 COLLATE nope)");
+}
+
 test "evaluate: each column is read once, at its place in the row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1048,7 +1124,7 @@ fn evaluateDeepTrees() !void {
     // An alias can make a tree twice as deep as the parser does.
     const depth = 2 * @import("sql_expression.zig").max_depth;
     const one: Resolved = .{ .number = "1" };
-    for ([_]enum { sum, @"and", case, in, between, like, call, not }{ .sum, .@"and", .case, .in, .between, .like, .call, .not }) |kind| {
+    for ([_]enum { sum, @"and", case, in, between, like, call, coalesce, not }{ .sum, .@"and", .case, .in, .between, .like, .call, .coalesce, .not }) |kind| {
         var tree: *const Resolved = &one;
         for (1..depth) |_| {
             const next = try arena.create(Resolved);
@@ -1060,6 +1136,7 @@ fn evaluateDeepTrees() !void {
                 .between => .{ .between = .{ .value = &one, .lower = &one, .upper = tree } },
                 .like => .{ .match = .{ .operator = .like, .value = &one, .pattern = tree, .escape = null } },
                 .call => .{ .call = .{ .name = .{ .text = "abs" }, .arguments = try arena.dupe(Resolved, &.{tree.*}) } },
+                .coalesce => .{ .call = .{ .name = .{ .text = "coalesce" }, .arguments = try arena.dupe(Resolved, &.{ .null, tree.* }) } },
                 .not => .{ .unary = .{ .operator = .not, .operand = tree } },
             };
             tree = next;

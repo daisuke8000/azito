@@ -1,4 +1,4 @@
-//! The functions of SQL that work on text and numbers, with the answers of sqlite3 3.55.
+//! The functions of SQL that work on the values of one row, with the answers of sqlite3 3.55.
 //!
 //! All text is UTF-8, and blobs are read as UTF-8 where a function needs text. Nothing is checked
 //! for being valid UTF-8. NaN counts as NULL, because sqlite3 stores it so.
@@ -10,6 +10,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = @import("record.zig").Value;
+const compare = @import("compare.zig");
+const Collation = compare.Collation;
+const isNull = compare.isNull;
 const convert = @import("convert.zig");
 const real_text = @import("real_text.zig");
 const testing = std.testing;
@@ -17,11 +20,15 @@ const testing = std.testing;
 /// The longest text or blob that sqlite3 makes, in bytes, unless it was built with another limit.
 pub const max_length = 1_000_000_000;
 
+/// The most arguments that sqlite3 takes in one call, unless it was built with another limit.
+pub const max_argument_count = 1000;
+
 /// The reasons to refuse a call before its arguments are known.
 pub const FindError = error{
     /// There is no function with this name.
     UnknownFunction,
-    /// There is a function with this name, but it does not take this many arguments.
+    /// There is a function with this name, but it does not take this many arguments. `min` and `max`
+    /// of one argument are aggregate functions, which are not here. `resolve.isAggregate` knows them.
     WrongArgumentCount,
 };
 
@@ -40,15 +47,30 @@ pub const Function = struct {
     name: []const u8,
     min_arguments: usize,
     max_arguments: usize,
-    run: *const Run,
+    run: Run,
 
-    const Run = fn (arena: Allocator, arguments: []const Value) CallError!Value;
+    /// What the function needs besides its arguments.
+    pub const Run = union(enum) {
+        plain: *const fn (arena: Allocator, arguments: []const Value) CallError!Value,
+        /// Compares its arguments, so it needs a collation. The result is one of the arguments or NULL.
+        comparing: *const fn (arguments: []const Value, collation: Collation) Value,
+        /// Gives the first argument that is not NULL. sqlite3 does not compute the ones after it, so
+        /// a caller that computes the arguments must stop there too.
+        first_not_null,
+    };
 
-    /// Calls the function. The number of arguments must be one that `find` accepts. The result
-    /// points into `arguments`, `arena`, or static memory.
-    pub fn call(self: Function, arena: Allocator, arguments: []const Value) CallError!Value {
+    /// Calls the function. The number of arguments must be one that `find` accepts. `collation`
+    /// matters only if the function compares its arguments. The result points into `arguments`,
+    /// `arena`, or static memory.
+    pub fn call(self: Function, arena: Allocator, arguments: []const Value, collation: Collation) CallError!Value {
         std.debug.assert(self.takes(arguments.len));
-        return self.run(arena, arguments);
+        return switch (self.run) {
+            .plain => |run| run(arena, arguments),
+            .comparing => |run| run(arguments, collation),
+            .first_not_null => for (arguments) |argument| {
+                if (!isNull(argument)) break argument;
+            } else .null,
+        };
     }
 
     fn takes(self: Function, argument_count: usize) bool {
@@ -58,20 +80,25 @@ pub const Function = struct {
 
 /// Every function. No two have the same name.
 pub const table = [_]Function{
-    .{ .name = "length", .min_arguments = 1, .max_arguments = 1, .run = length },
-    .{ .name = "substr", .min_arguments = 2, .max_arguments = 3, .run = substr },
-    .{ .name = "upper", .min_arguments = 1, .max_arguments = 1, .run = MapBytes(std.ascii.toUpper).run },
-    .{ .name = "lower", .min_arguments = 1, .max_arguments = 1, .run = MapBytes(std.ascii.toLower).run },
-    .{ .name = "trim", .min_arguments = 1, .max_arguments = 2, .run = Trim(.{ .start = true, .end = true }).run },
-    .{ .name = "ltrim", .min_arguments = 1, .max_arguments = 2, .run = Trim(.{ .start = true, .end = false }).run },
-    .{ .name = "rtrim", .min_arguments = 1, .max_arguments = 2, .run = Trim(.{ .start = false, .end = true }).run },
-    .{ .name = "replace", .min_arguments = 3, .max_arguments = 3, .run = replace },
-    .{ .name = "instr", .min_arguments = 2, .max_arguments = 2, .run = instr },
-    .{ .name = "hex", .min_arguments = 1, .max_arguments = 1, .run = hex },
-    .{ .name = "quote", .min_arguments = 1, .max_arguments = 1, .run = quote },
-    .{ .name = "abs", .min_arguments = 1, .max_arguments = 1, .run = abs },
-    .{ .name = "round", .min_arguments = 1, .max_arguments = 2, .run = round },
-    .{ .name = "typeof", .min_arguments = 1, .max_arguments = 1, .run = typeOf },
+    .{ .name = "length", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = length } },
+    .{ .name = "substr", .min_arguments = 2, .max_arguments = 3, .run = .{ .plain = substr } },
+    .{ .name = "upper", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = MapBytes(std.ascii.toUpper).run } },
+    .{ .name = "lower", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = MapBytes(std.ascii.toLower).run } },
+    .{ .name = "trim", .min_arguments = 1, .max_arguments = 2, .run = .{ .plain = Trim(.{ .start = true, .end = true }).run } },
+    .{ .name = "ltrim", .min_arguments = 1, .max_arguments = 2, .run = .{ .plain = Trim(.{ .start = true, .end = false }).run } },
+    .{ .name = "rtrim", .min_arguments = 1, .max_arguments = 2, .run = .{ .plain = Trim(.{ .start = false, .end = true }).run } },
+    .{ .name = "replace", .min_arguments = 3, .max_arguments = 3, .run = .{ .plain = replace } },
+    .{ .name = "instr", .min_arguments = 2, .max_arguments = 2, .run = .{ .plain = instr } },
+    .{ .name = "hex", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = hex } },
+    .{ .name = "quote", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = quote } },
+    .{ .name = "abs", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = abs } },
+    .{ .name = "round", .min_arguments = 1, .max_arguments = 2, .run = .{ .plain = round } },
+    .{ .name = "typeof", .min_arguments = 1, .max_arguments = 1, .run = .{ .plain = typeOf } },
+    .{ .name = "coalesce", .min_arguments = 2, .max_arguments = max_argument_count, .run = .first_not_null },
+    .{ .name = "ifnull", .min_arguments = 2, .max_arguments = 2, .run = .first_not_null },
+    .{ .name = "nullif", .min_arguments = 2, .max_arguments = 2, .run = .{ .comparing = nullIf } },
+    .{ .name = "min", .min_arguments = 2, .max_arguments = max_argument_count, .run = .{ .comparing = smallest } },
+    .{ .name = "max", .min_arguments = 2, .max_arguments = max_argument_count, .run = .{ .comparing = largest } },
 };
 
 /// Finds the function that a call with `argument_count` arguments means. The case of ASCII letters
@@ -263,6 +290,32 @@ fn typeOf(_: Allocator, arguments: []const Value) CallError!Value {
     return .{ .text = if (is_nan) "null" else @tagName(arguments[0]) };
 }
 
+/// Gives NULL if the arguments are equal, and the first one otherwise. They are not converted, so a
+/// number is never equal to a text.
+fn nullIf(arguments: []const Value, collation: Collation) Value {
+    return if (compare.order(arguments[0], arguments[1], collation) == .eq) .null else arguments[0];
+}
+
+/// The smallest argument, or NULL if there is a NULL. Of equal ones, sqlite3 gives the last.
+fn smallest(arguments: []const Value, collation: Collation) Value {
+    var best = arguments[0];
+    for (arguments) |argument| {
+        if (isNull(argument)) return .null;
+        if (compare.order(argument, best, collation) != .gt) best = argument;
+    }
+    return best;
+}
+
+/// The largest argument, or NULL if there is a NULL. Of equal ones, sqlite3 gives the first.
+fn largest(arguments: []const Value, collation: Collation) Value {
+    var best = arguments[0];
+    for (arguments) |argument| {
+        if (isNull(argument)) return .null;
+        if (compare.order(argument, best, collation) == .gt) best = argument;
+    }
+    return best;
+}
+
 /// The bytes of text and blobs, and the text of numbers. Returns null for NULL.
 fn textOf(arena: Allocator, value: Value) Allocator.Error!?[]const u8 {
     return switch (try convert.cast(arena, value, .text)) {
@@ -347,7 +400,7 @@ fn expectCall(expected: Value, name: []const u8, arguments: []const Value) !void
     defer arena.deinit();
     errdefer std.debug.print("{s} of {any}\n", .{ name, arguments });
     const function = try find(name, arguments.len);
-    try testing.expectEqualDeep(expected, try function.call(arena.allocator(), arguments));
+    try testing.expectEqualDeep(expected, try function.call(arena.allocator(), arguments, .binary));
 }
 
 test "functions: a name is found in any case, and only with the right number of arguments" {
@@ -507,12 +560,14 @@ test "functions: instr counts characters, and bytes only in two blobs" {
 
 test "functions: a NULL or NaN argument makes the result NULL" {
     for (&table) |*function| {
-        // These describe their argument, and NULL is as good as any other. Another test has their answers.
-        const describes = for ([_][]const u8{ "hex", "quote", "typeof" }) |name| {
+        // The first three describe their argument, and NULL is as good as any other. The rest are about
+        // which argument is NULL. Other tests have their answers.
+        const describes = for ([_][]const u8{ "hex", "quote", "typeof", "coalesce", "ifnull", "nullif" }) |name| {
             if (std.mem.eql(u8, function.name, name)) break true;
         } else false;
         if (describes) continue;
-        for (function.min_arguments..function.max_arguments + 1) |count| {
+        const most: usize = @min(function.max_arguments, 3);
+        for (function.min_arguments..most + 1) |count| {
             for (0..count) |place| {
                 for ([_]Value{ .null, .{ .real = std.math.nan(f64) } }) |missing| {
                     var arguments: [3]Value = @splat(.{ .text = "1" });
@@ -526,7 +581,7 @@ test "functions: a NULL or NaN argument makes the result NULL" {
 
 test "functions: a result over the length limit is refused before it is made" {
     const text: Value = .{ .text = &@as([40_000]u8, @splat('a')) };
-    try testing.expectError(error.TooBig, (try find("replace", 3)).call(testing.failing_allocator, &.{ text, .{ .text = "a" }, text }));
+    try testing.expectError(error.TooBig, (try find("replace", 3)).call(testing.failing_allocator, &.{ text, .{ .text = "a" }, text }, .binary));
 }
 
 test "functions: the functions of numbers and types are found with the right number of arguments" {
@@ -590,7 +645,7 @@ test "functions: abs keeps an integer and refuses the smallest one" {
     try expectCall(.{ .real = 0 }, "abs", &.{.{ .text = "abc" }});
     try expectCall(.{ .real = 2 }, "abs", &.{.{ .blob = " -2x" }});
     try expectCall(.{ .real = 0x1p63 }, "abs", &.{.{ .text = "-9223372036854775808" }});
-    try testing.expectError(error.IntegerOverflow, (try find("abs", 1)).call(testing.failing_allocator, &.{min_integer}));
+    try testing.expectError(error.IntegerOverflow, (try find("abs", 1)).call(testing.failing_allocator, &.{min_integer}, .binary));
 }
 
 test "functions: round takes from 0 to 30 places and gives a real number" {
@@ -618,8 +673,86 @@ test "functions: hex and quote refuse a blob whose digits would be over the leng
     for (refused) |case| {
         const name, const len = case;
         const function = try find(name, 1);
-        try testing.expectError(error.TooBig, function.call(testing.failing_allocator, &.{.{ .blob = start[0..len] }}));
+        try testing.expectError(error.TooBig, function.call(testing.failing_allocator, &.{.{ .blob = start[0..len] }}, .binary));
         // One byte less is accepted, and gets as far as asking for memory.
-        try testing.expectError(error.OutOfMemory, function.call(testing.failing_allocator, &.{.{ .blob = start[0 .. len - 1] }}));
+        try testing.expectError(error.OutOfMemory, function.call(testing.failing_allocator, &.{.{ .blob = start[0 .. len - 1] }}, .binary));
+    }
+}
+
+test "functions: coalesce, ifnull, nullif, min and max are found with the right number of arguments" {
+    for ([_]struct { []const u8, usize }{
+        .{ "Coalesce", 1000 },
+        .{ "IFNULL", 2 },
+        .{ "nullif", 2 },
+        .{ "Min", 1000 },
+        .{ "max", 1000 },
+    }) |case| {
+        const name, const most = case;
+        for ([_]usize{ 0, 1, 2, 3, 1000, 1001 }) |count| {
+            errdefer std.debug.print("{s} with {d} arguments\n", .{ name, count });
+            if (count < 2 or count > most) {
+                try testing.expectError(error.WrongArgumentCount, find(name, count));
+            } else {
+                try testing.expect(std.ascii.eqlIgnoreCase(name, (try find(name, count)).name));
+            }
+        }
+    }
+}
+
+test "functions: coalesce and ifnull give the first argument that is not NULL" {
+    const nan: Value = .{ .real = std.math.nan(f64) };
+    const one: Value = .{ .integer = 1 };
+    const empty: Value = .{ .text = "" };
+    for ([_][]const u8{ "coalesce", "ifnull" }) |name| {
+        try expectCall(one, name, &.{ one, empty });
+        try expectCall(empty, name, &.{ .null, empty });
+        try expectCall(empty, name, &.{ nan, empty });
+        try expectCall(.null, name, &.{ .null, .null });
+        try expectCall(.null, name, &.{ .null, nan });
+    }
+    try expectCall(one, "coalesce", &.{ .null, nan, .null, one, empty });
+}
+
+fn expectCompared(expected: Value, name: []const u8, arguments: []const Value, collation: Collation) !void {
+    errdefer std.debug.print("{s} of {any} with {t}\n", .{ name, arguments, collation });
+    const function = try find(name, arguments.len);
+    try testing.expectEqualDeep(expected, try function.call(testing.failing_allocator, arguments, collation));
+}
+
+test "functions: nullif compares without converting" {
+    const one: Value = .{ .integer = 1 };
+    try expectCompared(.null, "nullif", &.{ one, .{ .real = 1 } }, .binary);
+    try expectCompared(one, "nullif", &.{ one, .{ .text = "1" } }, .binary);
+    try expectCompared(one, "nullif", &.{ one, .null }, .binary);
+    try expectCompared(.null, "nullif", &.{ .null, one }, .binary);
+    try expectCompared(.null, "nullif", &.{ .null, .null }, .binary);
+    try expectCompared(.{ .text = "a" }, "nullif", &.{ .{ .text = "a" }, .{ .blob = "a" } }, .binary);
+    try expectCompared(.{ .text = "a" }, "nullif", &.{ .{ .text = "a" }, .{ .text = "A" } }, .binary);
+    try expectCompared(.null, "nullif", &.{ .{ .text = "a" }, .{ .text = "A" } }, .nocase);
+    try expectCompared(.null, "nullif", &.{ .{ .text = "a" }, .{ .text = "a " } }, .rtrim);
+}
+
+test "functions: min gives the last of equal arguments, and max the first" {
+    const Case = struct { []const Value, Collation, Value, Value };
+    const one: Value = .{ .integer = 1 };
+    const one_real: Value = .{ .real = 1 };
+    const lower: Value = .{ .text = "a" };
+    const upper: Value = .{ .text = "A" };
+    for ([_]Case{
+        // The answers are for min and max.
+        .{ &.{ one, one_real }, .binary, one_real, one },
+        .{ &.{ one_real, one }, .binary, one, one_real },
+        .{ &.{ .{ .integer = 2 }, one, .{ .integer = 3 }, one_real }, .binary, one_real, .{ .integer = 3 } },
+        .{ &.{ .{ .integer = 9 }, .{ .text = "1" }, .{ .blob = "" } }, .binary, .{ .integer = 9 }, .{ .blob = "" } },
+        .{ &.{ lower, upper }, .binary, upper, lower },
+        .{ &.{ lower, upper }, .nocase, upper, lower },
+        .{ &.{ upper, lower }, .nocase, lower, upper },
+        .{ &.{ lower, .{ .text = "B" } }, .nocase, lower, .{ .text = "B" } },
+        .{ &.{ max_integer, .{ .real = 0x1p63 } }, .binary, max_integer, .{ .real = 0x1p63 } },
+        .{ &.{ one, .null }, .binary, .null, .null },
+        .{ &.{ one, lower, .{ .real = std.math.nan(f64) } }, .binary, .null, .null },
+    }) |case| {
+        try expectCompared(case[2], "min", case[0], case[1]);
+        try expectCompared(case[3], "max", case[0], case[1]);
     }
 }
