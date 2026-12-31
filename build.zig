@@ -7,6 +7,28 @@ const cross_targets = [_]struct { query: std.Target.Query, qemu: []const u8 }{
     .{ .query = .{ .cpu_arch = .s390x, .os_tag = .linux }, .qemu = "qemu-s390x" },
 };
 
+/// The programs in `examples`, and what each prints for the sample database.
+const examples = [_]struct { name: []const u8, output: []const u8 }{
+    .{ .name = "people", .output =
+    \\bob is 30
+    \\Alice has no age
+    \\carol is 25
+    \\BOB has no age
+    \\
+    },
+    .{ .name = "query", .output =
+    \\BOB: 31
+    \\CAROL: 26
+    \\Alice: unknown
+    \\bob: 30
+    \\carol: 25
+    \\bob
+    \\carol
+    \\bob
+    \\
+    },
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -234,18 +256,25 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(step);
     }
 
-    // Build the example with its own build file, as another program would, so that both files are checked.
-    const example = b.addRunFile(.zig_exe);
-    example.setName("build examples/people");
-    example.setCwd(b.path("examples/people"));
-    example.addArgs(&.{ "build", "--cache-dir" });
-    example.addDirectoryArg(.cache_root);
-    example.addArg("--prefix");
-    _ = example.addOutputDirectoryArg("people");
-    // zig cannot tell when the example or `src` changes, so do not reuse an earlier result.
-    example.has_side_effects = true;
-    example.expectExitCode(0);
-    check_step.dependOn(&example.step);
+    // Build each example with its own build file, as another program would, so that both files are checked. Then run it.
+    for (examples) |example| {
+        const build_example = b.addRunFile(.zig_exe);
+        build_example.setName(b.fmt("build examples/{s}", .{example.name}));
+        build_example.setCwd(b.path(b.fmt("examples/{s}", .{example.name})));
+        build_example.addArgs(&.{ "build", "--cache-dir" });
+        build_example.addDirectoryArg(.cache_root);
+        build_example.addArg("--prefix");
+        const prefix = build_example.addOutputDirectoryArg(example.name);
+        // zig cannot tell when the example or `src` changes, so do not reuse an earlier result.
+        build_example.has_side_effects = true;
+        build_example.expectExitCode(0);
+
+        const run_example = b.addRunFile(prefix.path(b, b.fmt("bin/{s}", .{example.name})));
+        run_example.setName(b.fmt("run examples/{s}", .{example.name}));
+        run_example.addFileArg(b.path("test/fixtures/reserved-0.db"));
+        run_example.expectStdOutEqual(example.output);
+        check_step.dependOn(&run_example.step);
+    }
 
     for (cross_targets) |cross| {
         const cross_module = b.createModule(.{

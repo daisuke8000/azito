@@ -21,12 +21,22 @@ BOB	\N
 $ ./zig-out/bin/azito query test/fixtures/reserved-0.db "SELECT upper(name), age + 1 FROM people WHERE age > 18"
 BOB	31
 CAROL	26
+$ ./zig-out/bin/azito query test/fixtures/reserved-0.db "SELECT name, count(*), max(age) FROM people GROUP BY name"
+Alice	1	\N
+bob	2	30
+carol	1	25
 ```
 
 ## Roadmap
 
 - [x] Read SQLite files
 - [ ] SQL queries
+  - [x] `SELECT` on one table, with `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and expressions
+  - [x] `count`, `sum`, `total`, `avg`, `min`, `max`, and `group_concat`
+  - [ ] Joins, subqueries, `UNION`, and `WITH`
+  - [ ] Window, date, JSON, and most math functions
+  - [ ] Files whose text is UTF-16
+  - [ ] Finding rows with an index
 - [ ] Writes
 - [ ] Crash safety
 - [ ] Faster than SQLite
@@ -54,7 +64,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`SELECT` on one table works too, with `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`, and expressions. `count`, `sum`, `total`, `avg`, `min`, `max`, and `group_concat` make one row from all rows, or with `GROUP BY` one from each group, and `HAVING` chooses among the groups. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. Joins are not supported yet.
+`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");
@@ -62,6 +72,18 @@ defer rows.deinit();
 while (try rows.next()) |row| {
     try out.print("{s}: {d}\n", .{ row[0].text.bytes, row[1].integer });
 }
+```
+
+A value can be `NULL`, or of another type than its column, so check it where that can happen.
+
+```zig
+var rows = try db.query("SELECT name, max(age) FROM people GROUP BY name");
+defer rows.deinit();
+while (try rows.next()) |row| switch (row[1]) {
+    .integer => |age| try out.print("{s}: {d}\n", .{ row[0].text.bytes, age }),
+    .null => try out.print("{s}: unknown\n", .{row[0].text.bytes}),
+    else => return error.UnexpectedType,
+};
 ```
 
 A statement that runs many times is read only once with `prepare`. The values go in the places of `?`, `?1`, or `:name`.
@@ -76,6 +98,8 @@ for ([_]i64{ 20, 30 }) |age| {
     while (try rows.next()) |row| try out.print("{s}\n", .{row[0].text.bytes});
 }
 ```
+
+See [`examples/query`](examples/query) for the whole program.
 
 ## License
 

@@ -112,3 +112,42 @@ test "example: list the tables of a database" {
     }
     try std.testing.expectEqualDeep(&[_][]const u8{ "values", "people", "empty" }, names.items);
 }
+
+/// The programs that `zig build check` builds and runs.
+const programs = [_][]const u8{ "examples/people/src/main.zig", "examples/query/src/main.zig" };
+
+/// Appends `text` without the spaces that indent each line.
+fn appendUnindented(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        try out.appendSlice(arena, std.mem.trimStart(u8, line, " "));
+        try out.append(arena, '\n');
+    }
+}
+
+test "example: the Zig code in README.md is part of the programs in examples" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd: std.Io.Dir = .cwd();
+
+    var sources: std.ArrayList(u8) = .empty;
+    for (programs) |path| {
+        try appendUnindented(arena, &sources, try cwd.readFileAlloc(std.testing.io, path, arena, .limited(1024 * 1024)));
+    }
+
+    const readme = try cwd.readFileAlloc(std.testing.io, "README.md", arena, .limited(1024 * 1024));
+    var count: usize = 0;
+    var blocks = std.mem.splitSequence(u8, readme, "\n```zig\n");
+    _ = blocks.next(); // What comes before the first block.
+    while (blocks.next()) |rest| : (count += 1) {
+        const block, _ = std.mem.cut(u8, rest, "\n```\n") orelse return error.UnclosedBlock;
+        errdefer std.debug.print("not in any program:\n{s}\n", .{block});
+        var code: std.ArrayList(u8) = .empty;
+        // The newline before it makes the first line match only a whole line.
+        try code.append(arena, '\n');
+        try appendUnindented(arena, &code, block);
+        try std.testing.expect(std.mem.find(u8, sources.items, code.items) != null);
+    }
+    try std.testing.expect(count > 0);
+}
