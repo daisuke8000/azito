@@ -35,3 +35,7 @@ $ azito query without-rowid.db "SELECT word, n * 2 FROM words WHERE n < 4"
 word-037-abcdefghijklmnop	2
 word-074-abcdefghijklmnop	4
 word-111-abcdefghijklmnop	6
+$ azito query reserved-0.db "SELECT name FROM people LIMIT 2 OFFSET 1"
+Alice
+carol
+$ azito query reserved-0.db "SELECT name FROM people LIMIT 0"

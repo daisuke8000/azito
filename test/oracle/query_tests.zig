@@ -58,6 +58,7 @@ fn reasonOf(err: Error) ![]const u8 {
         error.UnknownColumn => "no such column: ",
         error.Syntax => "syntax error",
         error.Unreadable => "unrecognized token",
+        error.DatatypeMismatch => "datatype mismatch",
         error.Unsupported => "",
         else => evaluate_tests.reasonOf(switch (err) {
             inline error.UnknownFunction,
@@ -278,11 +279,11 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT DISTINCT s FROM t",       "SELECT s FROM t GROUP BY s", "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
-                "SELECT s FROM t ORDER BY s",     "SELECT s FROM t LIMIT 1",    "SELECT 1 LIMIT 1 OFFSET 1",        "SELECT 1 ORDER BY 1",
-                "SELECT 1 FROM t, k",             "SELECT 1 FROM t JOIN k",     "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
-                "SELECT (SELECT 1)",              "SELECT 1 FROM (SELECT 2)",   "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",             "SELECT a FROM computed",     "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT DISTINCT s FROM t",       "SELECT s FROM t GROUP BY s",         "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
+                "SELECT s FROM t ORDER BY s",     "SELECT s FROM t ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",   "SELECT 1 ORDER BY 1",
+                "SELECT 1 FROM t, k",             "SELECT 1 FROM t JOIN k",             "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",              "SELECT 1 FROM (SELECT 2)",           "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",             "SELECT a FROM computed",             "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
                 "SELECT count(*) OVER () FROM t",
             };
             for (sources) |sql| {
@@ -290,6 +291,127 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
                 try testing.expectError(error.Unsupported, opened.db.query(sql));
             }
             _ = try compare(arena, space, sqlite3, "known.db", opened.db, &sources, .same);
+        }
+    }.run);
+}
+
+const limited_tables = known_tables ++
+    \\CREATE TABLE third(id INTEGER PRIMARY KEY, a);
+    \\INSERT INTO third VALUES (1, 1), (2, 2), (3, -9223372036854775808), (4, 4), (5, 5);
+;
+
+test "query: LIMIT and OFFSET have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "limited.db", limited_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "limited.db");
+            defer opened.deinit();
+            const common = [_][]const u8{
+                "LIMIT 2",                            "LIMIT 0",                             "LIMIT 9",                        "LIMIT 2 OFFSET 1",
+                "LIMIT 1, 2",                         "LIMIT 2 OFFSET 4",                    "LIMIT 2 OFFSET 5",               "LIMIT -1 OFFSET -5",
+                "LIMIT -1 OFFSET 3",                  "LIMIT 1 OFFSET -1",                   "LIMIT '2'",                      "LIMIT 2.0",
+                "LIMIT ' 2 '",                        "LIMIT '2.0'",                         "LIMIT 0.0",                      "LIMIT '0'",
+                "LIMIT 1 + 1 OFFSET 3 - 1",           "LIMIT -'2'",                          "LIMIT 1 || 0",                   "LIMIT CAST('2x' AS INT)",
+                "LIMIT 1.5",                          "LIMIT NULL",                          "LIMIT 'x'",                      "LIMIT ''",
+                "LIMIT '2x'",                         "LIMIT x'32'",                         "LIMIT 9e999",                    "LIMIT 'inf'",
+                "LIMIT 1 OFFSET 1.5",                 "LIMIT 1 OFFSET NULL",                 "LIMIT 1 OFFSET 'x'",             "LIMIT -1 OFFSET x'31'",
+                "LIMIT 0 OFFSET 'x'",                 "LIMIT 1 OFFSET '1'",                  "LIMIT 1 OFFSET 1.0",             "LIMIT id",
+                "LIMIT 1 OFFSET third.id",            "LIMIT z",                             "LIMIT 0 OFFSET nope",            "LIMIT nope()",
+                "LIMIT 9223372036854775807",          "LIMIT 9223372036854775808",           "LIMIT -9223372036854775808",     "LIMIT 9223372036854775807 OFFSET 2",
+                "LIMIT 1 OFFSET 9223372036854775807", "LIMIT 1 OFFSET -9223372036854775808", "WHERE id <> 2 LIMIT 2 OFFSET 1", "WHERE id > 9 LIMIT 'x'",
+                "WHERE 0 LIMIT 'x'",
+            };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for (common) |rest| try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT id, a AS z FROM third {s}", .{rest}));
+            try sources.appendSlice(arena, &.{
+                "SELECT 1 LIMIT 1",                                   "SELECT 1 LIMIT 0",                              "SELECT 1 LIMIT 1 OFFSET 1",                     "SELECT 1 WHERE 0 LIMIT 'x'",
+                "SELECT * FROM k LIMIT 1, 1",                         "SELECT * FROM empty LIMIT 1",                   "SELECT * FROM empty LIMIT NULL",
+                // The third row is refused only if it is computed.
+                               "SELECT id, abs(a) FROM third LIMIT 2",
+                "SELECT id, abs(a) FROM third LIMIT 3",               "SELECT id, abs(a) FROM third LIMIT 2 OFFSET 1", "SELECT id, abs(a) FROM third LIMIT 2 OFFSET 3", "SELECT id FROM third WHERE abs(a) LIMIT 2",
+                "SELECT id FROM third WHERE abs(a) LIMIT 1 OFFSET 2",
+            });
+            if (!is_old) for ([_][]const u8{
+                // Whether the rest is computed depends on the limit, which comes first.
+                "SELECT 1 FROM third LIMIT " ++ limit_failing,               "SELECT 1 FROM third LIMIT 1 OFFSET " ++ limit_failing,
+                "SELECT 1 FROM third LIMIT 0 OFFSET " ++ limit_failing,      "SELECT 1 FROM third WHERE " ++ limit_failing ++ " LIMIT 0",
+                "SELECT 1 FROM third WHERE " ++ limit_failing ++ " LIMIT 1", "SELECT 1 FROM third WHERE " ++ limit_failing ++ " LIMIT 'x'",
+                "SELECT " ++ limit_failing ++ " LIMIT 0",                    "SELECT " ++ limit_failing ++ " LIMIT 1 OFFSET 1",
+                // Real numbers at the edges.
+                "SELECT id FROM third LIMIT -0.0",                           "SELECT id FROM third LIMIT '-0.0'",
+                "SELECT id FROM third LIMIT -9223372036854775808.0",         "SELECT id FROM third LIMIT '-9223372036854775808.0'",
+                "SELECT id FROM third LIMIT 9223372036854774784.0",          "SELECT id FROM third LIMIT 9223372036854775807.0",
+                "SELECT id FROM third LIMIT 9e999 - 9e999",                  "SELECT id FROM third LIMIT CAST(x'3200' AS TEXT)",
+                "SELECT id FROM third LIMIT true OFFSET true",               "SELECT id FROM third LIMIT 0 AND nope",
+                "SELECT id FROM third LIMIT CASE WHEN 1 THEN 2 END",         "SELECT id FROM third LIMIT 0x2",
+            }) |sql| try sources.append(arena, sql);
+            // `compare` accepts a statement that azito does not support.
+            for (sources.items) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expect((try answer(arena, opened.db, sql)).refusal != @as(?Error, error.Unsupported));
+            }
+            try testing.expect(try compare(arena, space, sqlite3, "limited.db", opened.db, sources.items, .same) > 60);
+
+            // The reasons are those of sqlite3, and the rows are what a reader expects.
+            for ([_]struct { []const u8, usize, ?Error }{
+                .{ "SELECT id FROM third LIMIT -1 OFFSET -5", 5, null },
+                .{ "SELECT id FROM third LIMIT '2'", 2, null },
+                .{ "SELECT id FROM third LIMIT 1.5", 0, error.DatatypeMismatch },
+                .{ "SELECT id FROM third LIMIT id", 0, error.UnknownColumn },
+                .{ "SELECT id, abs(a) FROM third LIMIT 2", 2, null },
+                .{ "SELECT id, abs(a) FROM third LIMIT 3", 2, error.IntegerOverflow },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const outcome = try answer(arena, opened.db, case[0]);
+                try testing.expectEqual(case[1], outcome.rows.len);
+                try testing.expectEqual(case[2], outcome.refusal);
+            }
+        }
+    }.run);
+}
+
+/// `abs` of the smallest integer, which is refused when it is computed.
+const limit_failing = "abs(-9223372036854775808)";
+
+test "query: with a LIMIT, a big table is read only as far as needed" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // More than 1000 pages. The blob of the first row takes more than 1000 others.
+            try create(arena, space, sqlite3, "big.db",
+                \\PRAGMA page_size = 1024;
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, body);
+                \\INSERT INTO t VALUES (1, 'a', zeroblob(1100000));
+                \\WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i, i % 7, zeroblob(400) FROM n;
+            );
+            for ([_]struct { []const u8, bool }{
+                .{ "SELECT id, a FROM t", true },
+                .{ "SELECT id, a FROM t LIMIT 1", false },
+                .{ "SELECT id, a FROM t LIMIT 1 OFFSET 5", false },
+                .{ "SELECT id FROM t WHERE a = 6 LIMIT 2", false },
+                .{ "SELECT id FROM t LIMIT 0", false },
+                .{ "SELECT id FROM t LIMIT 1 OFFSET 2990", true },
+                .{ "SELECT id FROM t WHERE id > 2990 LIMIT 1", true },
+                // The blob of a row that is skipped is not read.
+                .{ "SELECT body FROM t LIMIT 1", true },
+                .{ "SELECT body FROM t LIMIT 1 OFFSET 1", false },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                var opened: Opened = undefined;
+                try opened.init(space, "big.db");
+                defer opened.deinit();
+                var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+                const file = try counted.wrap(try opened.files.openReadOnly());
+                defer file.close();
+                const db: *azito.Database = try .open(testing.allocator, file, .{});
+                defer db.close();
+                const before = counted.count;
+                _ = try answer(arena, db, case[0]);
+                const reads = counted.count - before;
+                errdefer std.debug.print("reads: {d}\n", .{reads});
+                try testing.expect(if (case[1]) reads > 1000 else reads < 20);
+                _ = try compare(arena, space, sqlite3, "big.db", opened.db, &.{case[0]}, .same);
+            }
         }
     }.run);
 }
@@ -561,6 +683,8 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.without_rows > 3 * seeds.count);
             try testing.expect(seen.refused_at_start > seeds.count);
             try testing.expect(seen.refused_later > seeds.count / 2);
+            try testing.expect(seen.limited_with_rows > 2 * seeds.count);
+            try testing.expect(seen.refused_limit > seeds.count / 4);
         }
     }.run);
 }
@@ -571,6 +695,10 @@ const SeenAnswers = struct {
     without_rows: usize = 0,
     refused_at_start: usize = 0,
     refused_later: usize = 0,
+    /// How many of `with_rows` have a `LIMIT`.
+    limited_with_rows: usize = 0,
+    /// How many of `refused_later` have a `LIMIT` or `OFFSET` that is not an integer.
+    refused_limit: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -618,6 +746,10 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         else
             &seen.without_rows;
         kind.* += 1;
+        if (query.has_limit and outcome.rows.len > 0 and outcome.refusal == null) seen.limited_with_rows += 1;
+        if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
+            seen.refused_limit += 1;
+        };
     }
     try space.dir.deleteFile(space.io, database);
 }
