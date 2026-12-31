@@ -365,9 +365,18 @@ pub const Generator = struct {
     arena: Allocator,
     random: std.Random,
     trouble: Trouble = .none,
+    /// What an expression can use as a column. By default, those of `table`.
+    columns: []const []const u8 = &(names ++ .{ "k", "rowid" }),
+    /// Whether an expression without `trouble` can still be refused for the values that it gets.
+    can_fail: bool = true,
+    /// What `Trouble.computed` can put into an expression.
+    failures: []const []const u8 = &(overflows ++ bad_escapes),
+
+    pub const overflows = [_][]const u8{ failing, failing_with_column };
+    pub const bad_escapes = [_][]const u8{ "'a' LIKE 'a' ESCAPE 'ab'", "a LIKE b ESCAPE ''" };
 
     /// What an expression can have that is refused. More than one kind would make it unclear what sqlite3 reports.
-    const Trouble = enum { none, computed, unknown_function, argument_count, number, collation };
+    pub const Trouble = enum { none, computed, unknown_function, argument_count, number, collation };
 
     const names = [_][]const u8{ "a", "b", "c", "d", "e" };
     const types = [_][]const u8{ "INT", "TEXT", "", "REAL", "NUMERIC", "BLOB", "VARCHAR(9)" };
@@ -488,7 +497,11 @@ pub const Generator = struct {
                 try out.print(" AS {s})", .{self.pick(&types)});
             },
             else => {
-                const function = azito.functions.table[self.random.uintLessThan(usize, azito.functions.table.len)];
+                const function = while (true) {
+                    const function = azito.functions.table[self.random.uintLessThan(usize, azito.functions.table.len)];
+                    // The others are refused only for values that are much longer than those made here.
+                    if (self.can_fail or !std.mem.eql(u8, function.name, "abs")) break function;
+                };
                 try out.print("{s}(", .{function.name});
                 for (0..self.random.intRangeAtMost(usize, function.min_arguments, function.max_arguments)) |i| {
                     if (i > 0) try out.writeAll(", ");
@@ -508,13 +521,13 @@ pub const Generator = struct {
     fn leaf(self: *Generator, out: *Io.Writer) !void {
         if (self.chance(1, 5)) switch (self.trouble) {
             .none => {},
-            .computed => return out.writeAll(self.pick(&.{ failing, failing_with_column, "'a' LIKE 'a' ESCAPE 'ab'", "a LIKE b ESCAPE ''" })),
+            .computed => return out.writeAll(self.pick(self.failures)),
             .unknown_function => return out.writeAll(self.pick(&.{ "nope(1)", "abs(nope(a))", "nope()" })),
             .argument_count => return out.writeAll(self.pick(&.{ "length()", "abs(1, a)", "abs(round())" })),
             .number => return out.writeAll(self.pick(&.{ "0x10000000000000000", "-0x8000000000000000" })),
             .collation => return out.writeAll(self.pick(&.{ "'a' COLLATE nope", "a COLLATE nope" })),
         };
-        if (self.chance(3, 5)) return out.writeAll(self.pick(&(names ++ .{ "k", "rowid" })));
+        if (self.chance(3, 5)) return out.writeAll(self.pick(self.columns));
         try self.constant(out);
     }
 

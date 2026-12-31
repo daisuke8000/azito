@@ -1,0 +1,333 @@
+//! Makes a database and `SELECT` statements on its tables from a seed number, for comparing `azito.Database.query` with the real sqlite3.
+//!
+//! Every statement has a form that azito answers. When azito gets a new form, add it here. sqlite3 refuses some of the statements, but only for
+//! mistakes that azito reports too. There is at most one kind of mistake in a statement, because sqlite3 does not promise which one it reports.
+//!
+//! In a `WHERE`, nothing is refused for the values of a row. sqlite3 can skip a row with an index before it computes the other conditions, so
+//! whether it refuses such a statement depends on how it searches. In the columns of the result, both compute the same rows.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const azito = @import("azito");
+const Expressions = @import("evaluate_tests.zig").Generator;
+const Value = azito.record.Value;
+const writeValue = @import("compare_tests.zig").writeValue;
+
+/// How many statements each seed has.
+pub const query_count = 40;
+
+pub const Query = struct {
+    /// Has no `;` at the end.
+    sql: []const u8,
+    /// How many values each row has, if sqlite3 does not refuse the statement.
+    column_count: usize,
+};
+
+pub const Script = struct {
+    /// The statements that fill an empty database.
+    setup: []const u8,
+    queries: []const Query,
+};
+
+/// The same `seed` always gives the same result, which `arena` owns.
+pub fn generate(arena: Allocator, seed: u64) !Script {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var builder: Builder = .{
+        .arena = arena,
+        .random = prng.random(),
+        .expressions = .{ .arena = arena, .random = prng.random() },
+    };
+    var setup: Io.Writer.Allocating = .init(arena);
+    try setup.writer.print("PRAGMA page_size = {s};\nBEGIN;\n", .{builder.pick(&.{ "512", "1024", "4096" })});
+    const tables = try arena.alloc(Table, 1 + builder.below(3));
+    for (tables, 1..) |*table, number| table.* = try builder.table(&setup.writer, number);
+    try setup.writer.writeAll("COMMIT;\n");
+
+    const queries = try arena.alloc(Query, query_count);
+    for (queries) |*query| query.* = try builder.query(tables);
+    return .{ .setup = setup.written(), .queries = queries };
+}
+
+const Table = struct {
+    name: []const u8,
+    /// As they are written in SQL, with their quotes.
+    columns: []const []const u8,
+    has_rowid: bool,
+    /// Some of the values that were put in, as literals. Conditions compare with them, so that they are true for some rows.
+    literals: []const []const u8,
+};
+
+/// Every table has these, because the mistakes that `Expressions` makes use them.
+const required_columns = [_][]const u8{ "k", "a", "b" };
+const other_columns = [_][]const u8{ "c", "D", "\"group\"", "\"two words\"", "[列]", "\"q\"\"q\"" };
+const types = [_][]const u8{ "INT", "TEXT", "", "REAL", "NUMERIC", "BLOB", "VARCHAR(9)" };
+const collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE rtrim" };
+/// Only literals. azito does not know the value of another default for the rows that do not have the column.
+const defaults = [_][]const u8{ "NULL", "0", "-7", "1.5", "'1'", "'Abc '", "''", "x'31'", "9223372036854775807" };
+const comparisons = [_][]const u8{ " = ", " = ", " == ", " <> ", " != ", " < ", " <= ", " > ", " >= ", " IS ", " IS NOT " };
+const patterns = [_][]const u8{ "'a%'", "'A%'", "'%c'", "'1%'", "'_'", "'%'", "''", "'é%'", "'abc'" };
+const globs = [_][]const u8{ "'a*'", "'A*'", "'*c'", "'1*'", "'?'", "'*'", "'[a-c]*'", "'abc'" };
+/// These go into the tables besides the cells that `Expressions` makes.
+const more_cells = [_]Value{
+    .{ .text = "é" },
+    .{ .text = "列 it's" },
+    .{ .text = "😀abc" },
+    .{ .blob = "\x00\xff" },
+    .{ .blob = "\xe5\x88\x97" },
+    .{ .integer = 200 },
+    .{ .integer = -70000 },
+    .{ .real = 0x1.8p-1074 },
+    .{ .real = 123456.789 },
+    // Needs overflow pages if the pages are small.
+    .{ .text = "abc" ++ @as([700]u8, @splat('~')) },
+    .{ .blob = "ABC" ++ @as([1500]u8, @splat('~')) },
+};
+
+/// The one kind of mistake that a statement can have.
+const Mistake = union(enum) {
+    /// None, or one in an expression.
+    expression: Expressions.Trouble,
+    unknown_column,
+    unknown_table,
+};
+
+const Builder = struct {
+    arena: Allocator,
+    random: std.Random,
+    expressions: Expressions,
+
+    /// Writes the SQL that makes one table with its rows and indexes.
+    fn table(self: *Builder, out: *Io.Writer, number: usize) !Table {
+        const name = try self.format("t{d}", .{number});
+        const columns = try self.arena.alloc([]const u8, required_columns.len + self.below(4));
+        const first_other = self.below(other_columns.len);
+        for (columns, 0..) |*column, i| {
+            column.* = if (i < required_columns.len) required_columns[i] else other_columns[(first_other + i) % other_columns.len];
+        }
+        self.random.shuffleWithIndex([]const u8, columns, u32);
+
+        const Key = enum { none, integer, without_rowid };
+        const key = self.random.enumValue(Key);
+        // The last columns can be added when there are rows already. A column of the primary key cannot.
+        var created = columns.len;
+        while (created > 1 and !std.mem.eql(u8, columns[created - 1], "k") and self.chance(1, 3)) created -= 1;
+        try out.print("CREATE TABLE {s}(", .{name});
+        for (columns[0..created], 0..) |column, i| {
+            if (i > 0) try out.writeAll(", ");
+            const is_alias = key == .integer and std.mem.eql(u8, column, "k");
+            if (is_alias) try out.writeAll("k INTEGER PRIMARY KEY") else try out.print("{s} {s}{s}", .{ column, self.pick(&types), self.pick(&collations) });
+        }
+        if (key == .without_rowid) {
+            const other = columns[self.below(created)];
+            const has_two = !std.mem.eql(u8, other, "k") and self.chance(1, 2);
+            try out.print(", PRIMARY KEY({s}{s}k{s})", .{ if (has_two) other else "", if (has_two) ", " else "", self.pick(&.{ "", " DESC" }) });
+        }
+        try out.print("){s};\n", .{if (key == .without_rowid) " WITHOUT ROWID" else ""});
+
+        var literals: std.ArrayList([]const u8) = .empty;
+        try literals.append(self.arena, "1");
+        const row_count = if (self.chance(1, 10)) 0 else 1 + self.below(30);
+        for (0..row_count + 1) |n| {
+            // The columns are added after some of the rows, or after all of them.
+            const is_last = n == row_count;
+            while (created < columns.len and (is_last or self.chance(1, 8))) : (created += 1) {
+                try out.print("ALTER TABLE {s} ADD COLUMN {s} {s}{s} DEFAULT {s};\n", .{ name, columns[created], self.pick(&types), self.pick(&collations), self.pick(&defaults) });
+            }
+            if (is_last) break;
+            // Leaves out a row whose key is NULL or was there before.
+            try out.print("INSERT OR IGNORE INTO {s} VALUES (", .{name});
+            for (columns[0..created], 0..) |column, i| {
+                if (i > 0) try out.writeAll(", ");
+                const value: Value = if (key == .integer and std.mem.eql(u8, column, "k")) self.rowid() else self.cell();
+                try writeValue(out, value);
+                if (self.chance(1, 4)) try literals.append(self.arena, try self.literal(value));
+            }
+            try out.writeAll(");\n");
+        }
+
+        for (0..self.below(4)) |i| {
+            try out.print("CREATE INDEX {s}_{d} ON {s}(", .{ name, i, name });
+            for (0..1 + self.below(3)) |j| {
+                if (j > 0) try out.writeAll(", ");
+                const column = self.pick(columns);
+                if (self.chance(1, 8)) try out.print("length({s})", .{column}) else try out.print("{s}{s}", .{ column, self.pick(&collations) });
+                try out.writeAll(self.pick(&.{ "", "", " DESC" }));
+            }
+            try out.writeAll(")");
+            if (self.chance(1, 5)) try out.print(" WHERE {s}{s}", .{ self.pick(columns), self.pick(&.{ " IS NOT NULL", " > 0", " = 'abc'" }) });
+            try out.writeAll(";\n");
+        }
+        return .{ .name = name, .columns = columns, .has_rowid = key != .without_rowid, .literals = literals.items };
+    }
+
+    fn cell(self: *Builder) Value {
+        return if (self.chance(1, 6)) more_cells[self.below(more_cells.len)] else self.expressions.cell();
+    }
+
+    fn rowid(self: *Builder) Value {
+        const edges = [_]i64{ std.math.minInt(i64), -1, 0, 9007199254740993, std.math.maxInt(i64) };
+        return .{ .integer = if (self.chance(1, 8)) edges[self.below(edges.len)] else self.random.intRangeAtMost(i64, 1, 40) };
+    }
+
+    /// Writes `value` in a way that azito can read, unlike `writeValue`.
+    fn literal(self: *Builder, value: Value) ![]const u8 {
+        return switch (value) {
+            .null => "NULL",
+            .integer => |integer| self.format("{d}", .{integer}),
+            .real => |real| if (std.math.isInf(real)) "9e999" else self.format("{e}", .{real}),
+            .text => |bytes| self.format("'{s}'", .{try std.mem.replaceOwned(u8, self.arena, bytes, "'", "''")}),
+            .blob => |bytes| self.format("x'{x}'", .{bytes}),
+        };
+    }
+
+    fn query(self: *Builder, tables: []const Table) !Query {
+        if (self.chance(1, 12)) return self.queryWithoutTable();
+        const from = &tables[self.below(tables.len)];
+        const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(8)) {
+            0 => .unknown_column,
+            1 => .unknown_table,
+            2, 3, 4 => .{ .expression = .computed },
+            else => .{ .expression = self.random.enumValue(Expressions.Trouble) },
+        };
+
+        // The table can have another name in the statement, and then the first one is not known.
+        const alias: ?[]const u8 = if (self.chance(1, 3)) self.pick(&.{ "x", "\"an alias\"" }) else null;
+        const name = alias orelse from.name;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (from.columns) |column| {
+            try names.append(self.arena, column);
+            if (self.chance(1, 4)) try names.append(self.arena, try self.format("{s}.{s}", .{ name, column }));
+        }
+        if (from.has_rowid) try names.append(self.arena, self.pick(&.{ "rowid", "oid", "_ROWID_" }));
+
+        self.expressions.columns = names.items;
+        self.expressions.trouble = if (mistake == .expression) mistake.expression else .none;
+        // With an index, sqlite3 can come to another row first. So all rows must be refused for the same reason.
+        const has_overflows = self.chance(1, 2);
+        self.expressions.failures = if (has_overflows) &Expressions.overflows else &Expressions.bad_escapes;
+        self.expressions.can_fail = self.expressions.trouble == .computed and has_overflows;
+
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        try out.writeAll("SELECT ");
+        var column_count: usize = 0;
+        // The names of columns of the result. A condition can use them too.
+        var aliases: std.ArrayList([]const u8) = .empty;
+        for (0..1 + self.below(4)) |i| {
+            if (i > 0) try out.writeAll(", ");
+            column_count += 1;
+            switch (self.below(10)) {
+                0 => {
+                    try out.writeAll("*");
+                    column_count += from.columns.len - 1;
+                },
+                1 => {
+                    try out.print("{s}.*", .{name});
+                    column_count += from.columns.len - 1;
+                },
+                2...4 => try out.writeAll(self.pick(names.items)),
+                5...6 => {
+                    const given = try self.format("z{d}", .{i});
+                    try out.print("{s} AS {s}", .{ try self.expressions.source(), given });
+                    try aliases.append(self.arena, given);
+                },
+                else => try out.writeAll(try self.expressions.source()),
+            }
+        }
+        const in_condition = self.chance(1, 2);
+        if (mistake == .unknown_column and !in_condition) {
+            try out.writeAll(", nope");
+            column_count += 1;
+        }
+
+        try out.print(" FROM {s}{s}", .{ self.pick(&.{ "", "", "main." }), if (mistake == .unknown_table) "nope" else from.name });
+        if (alias) |given| try out.print(" AS {s}", .{given});
+        if (self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
+
+        // From here on, nothing is refused for the values of a row.
+        if (self.expressions.trouble == .computed) {
+            self.expressions.trouble = .none;
+            self.expressions.can_fail = false;
+        } else {
+            try names.appendSlice(self.arena, aliases.items);
+            self.expressions.columns = names.items;
+        }
+        const condition_count = self.below(4);
+        for (0..condition_count) |i| {
+            try out.writeAll(if (i == 0) " WHERE " else " AND ");
+            try self.condition(out, names.items, from.literals);
+        }
+        if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
+        return .{ .sql = sql.written(), .column_count = column_count };
+    }
+
+    /// Writes one of the conditions between the `AND`s of a `WHERE`. Most have a form for which sqlite3 can use an index or the rowid.
+    fn condition(self: *Builder, out: *Io.Writer, names: []const []const u8, literals: []const []const u8) !void {
+        const name = self.pick(names);
+        switch (self.below(12)) {
+            0...2 => try out.print("{s}{s}{s}", .{ name, self.pick(&comparisons), self.pick(literals) }),
+            3 => try out.print("{s}{s}{s}", .{ self.pick(literals), self.pick(&comparisons), name }),
+            4 => try out.print("{s}{s}{s}", .{ name, self.pick(&comparisons), self.pick(names) }),
+            5 => try out.print("{s} {s}BETWEEN {s} AND {s}", .{ name, self.pick(&.{ "", "", "NOT " }), self.pick(literals), self.pick(literals) }),
+            6 => {
+                try out.print("{s} {s}IN (", .{ name, self.pick(&.{ "", "", "NOT " }) });
+                for (0..self.below(5)) |i| try out.print("{s}{s}", .{ if (i == 0) "" else ", ", self.pick(literals) });
+                try out.writeAll(")");
+            },
+            7 => try out.print("{s}{s}", .{ name, self.pick(&.{ " IS NULL", " NOTNULL", " IS NOT NULL" }) }),
+            8 => if (self.chance(1, 2)) {
+                try out.print("{s} {s}LIKE {s}", .{ name, self.pick(&.{ "", "", "NOT " }), self.pick(&patterns) });
+            } else {
+                try out.print("{s} {s}GLOB {s}", .{ name, self.pick(&.{ "", "", "NOT " }), self.pick(&globs) });
+            },
+            9 => {
+                try out.print("({s}{s}{s}", .{ name, self.pick(&comparisons), self.pick(literals) });
+                try out.print(" OR {s}{s}{s})", .{ self.pick(names), self.pick(&comparisons), self.pick(literals) });
+            },
+            else => try out.print("({s})", .{try self.expressions.source()}),
+        }
+    }
+
+    /// Makes a statement whose values are all constants. It gives one row at most.
+    fn queryWithoutTable(self: *Builder) !Query {
+        self.expressions.columns = &.{ "1", "-2.5", "'abc'", "NULL", "x'31'" };
+        // The other mistakes use columns.
+        self.expressions.trouble = if (self.chance(1, 6)) .number else .none;
+        self.expressions.can_fail = false;
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const column_count = 1 + self.below(3);
+        for (0..column_count) |i| try sql.writer.print("{s}{s}", .{ if (i == 0) "SELECT " else ", ", try self.expressions.source() });
+        if (self.chance(1, 2)) try sql.writer.print(" WHERE {s}", .{try self.expressions.source()});
+        return .{ .sql = sql.written(), .column_count = column_count };
+    }
+
+    fn format(self: *Builder, comptime text: []const u8, args: anytype) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, text, args);
+    }
+
+    fn below(self: *Builder, limit: usize) usize {
+        return self.random.uintLessThan(usize, limit);
+    }
+
+    fn chance(self: *Builder, numerator: usize, denominator: usize) bool {
+        return self.below(denominator) < numerator;
+    }
+
+    fn pick(self: *Builder, from: []const []const u8) []const u8 {
+        return from[self.below(from.len)];
+    }
+};
+
+test "query_gen: a seed always makes the same script, and another seed makes another one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generate(arena, 1);
+    try testing.expectEqualDeep(first, try generate(arena, 1));
+    try testing.expectEqual(query_count, first.queries.len);
+    const other = try generate(arena, 2);
+    try testing.expect(!std.mem.eql(u8, first.setup, other.setup));
+    try testing.expect(!std.mem.eql(u8, first.queries[0].sql, other.queries[0].sql));
+}
