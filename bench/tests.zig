@@ -3,5 +3,6 @@
 test {
     _ = @import("machine.zig");
     _ = @import("measurement.zig");
+    _ = @import("queries.zig");
     _ = @import("report.zig");
 }

@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
     const oracle_step = b.step("test-oracle", "Compare results with the real sqlite3");
     const crash_step = b.step("test-crash", "Run the crash and fault tests");
     const lock_step = b.step("test-lock", "Run the file locking tests");
-    const bench_step = b.step("bench", "Run a benchmark against libsqlite3 (zig build bench -- read)");
+    const bench_step = b.step("bench", "Run a benchmark against libsqlite3 (zig build bench -- read, or sql)");
     const check_step = b.step("check", "Run everything except bench, and build for other CPUs");
 
     const lib_tests = b.addTest(.{ .name = "azito", .root_module = azito, .filters = test_filters });
@@ -355,7 +355,7 @@ fn addBench(
     });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     // The output is not asked for, so this stops after type checking and passes without libsqlite3.
-    test_step.dependOn(&addBenchProgram(b, target, options, null).step);
+    for (bench_programs) |program| test_step.dependOn(&addBenchProgram(b, target, options, null, program).step);
 
     if (target.result.os.tag != .linux) {
         return bench_step.dependOn(&b.addFail("bench runs only on Linux, because it reads the memory of a process from /proc").step);
@@ -365,9 +365,10 @@ fn addBench(
     else
         findLibsqlite3(b, target.result.cpu.arch) orelse return bench_step.dependOn(&b.addFail("bench needs the libsqlite3 shared library; give its path with -Dlibsqlite3=PATH").step);
 
-    const run = b.addRunArtifact(addBenchProgram(b, target, options, library));
+    const run = b.addRunArtifact(addBenchProgram(b, target, options, library, bench_programs[0]));
     // The program itself checks that the library loaded at run time is the one linked here.
     run.addArgs(&.{ if (given == null) "system" else "given", library });
+    run.addArtifactArg(addBenchProgram(b, target, options, library, bench_programs[1]));
     run.addPassthruArgs();
     run.setCwd(b.path("."));
     run.stdio = .inherit;
@@ -376,13 +377,22 @@ fn addBench(
     bench_step.dependOn(&run.step);
 }
 
-/// The benchmark program. `library` is an absolute path. Only when it is given is libsqlite3 linked, which makes the program runnable.
+/// The program that the user starts, and the one that it runs to measure SQL.
+const bench_programs = [_]BenchProgram{
+    .{ .name = "azito-bench", .root = "bench/main.zig" },
+    .{ .name = "azito-bench-sql", .root = "bench/sql_child.zig" },
+};
+
+const BenchProgram = struct { name: []const u8, root: []const u8 };
+
+/// One of the benchmark programs. `library` is an absolute path. Only when it is given is libsqlite3 linked, which makes the program runnable.
 /// The build mode changes the numbers a lot, so azito is always built for speed too, whatever `-Doptimize` says.
 fn addBenchProgram(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     options: *std.Build.Step.Options,
     library: ?[]const u8,
+    program: BenchProgram,
 ) *std.Build.Step.Compile {
     const azito = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -391,7 +401,7 @@ fn addBenchProgram(
     });
     azito.addOptions("build_options", options);
     const module = b.createModule(.{
-        .root_source_file = b.path("bench/main.zig"),
+        .root_source_file = b.path(program.root),
         .target = target,
         .optimize = .fast,
         .link_libc = true, // Needed by libsqlite3.
@@ -402,7 +412,7 @@ fn addBenchProgram(
         // Without this, a system library of the same name would be loaded at run time instead of the given one.
         module.addRPath(b.graph.cwdRelativePath(std.fs.path.dirname(path).?));
     }
-    return b.addExecutable(.{ .name = "azito-bench", .root_module = module });
+    return b.addExecutable(.{ .name = program.name, .root_module = module });
 }
 
 /// Makes `path` absolute. Returns null if there is no such file.

@@ -1,4 +1,4 @@
-//! Makes the file to measure and reads it, with libsqlite3. `Reader` has the same interface as the one in `azito.zig`.
+//! Makes the file to measure and reads it, with libsqlite3. `Reader` and `Runner` have the same interfaces as the ones in `azito.zig`.
 
 const std = @import("std");
 const measurement = @import("measurement.zig");
@@ -132,6 +132,16 @@ const Connection = struct {
         std.log.err("sqlite3: {s} is {s}, but the benchmark needs {s}", .{ name, found, expected });
         return error.UnexpectedSetting;
     }
+
+    /// Reads the settings back, and checks that they are the conditions that the results file states.
+    fn checkSettings(connection: Connection) !void {
+        try connection.expectPragma("page_size", std.fmt.comptimePrint("{d}", .{conditions.page_size}));
+        try connection.expectPragma("cache_size", std.fmt.comptimePrint("-{d}", .{conditions.cache_kib}));
+        try connection.expectPragma("journal_mode", "delete");
+        try connection.expectPragma("locking_mode", "normal");
+        try connection.expectPragma("mmap_size", "0");
+        if (c.sqlite3_db_mutex(connection.db) != null) return error.UnexpectedSetting;
+    }
 };
 
 /// `pointer` is what `sqlite3_column_text` or `sqlite3_column_blob` returned for the same column. The length must be asked for after that call.
@@ -176,6 +186,59 @@ pub fn createFile(path: [:0]const u8) !void {
     try connection.close();
 }
 
+/// Every setting stays at the SQLite default. Statements that change settings would add to the time of opening.
+fn openReadOnly(path: [:0]const u8) !Connection {
+    // azito can be used from only one thread, so SQLite does not get a mutex for threads either.
+    return .open(path, c.open_readonly | c.open_nomutex);
+}
+
+fn addRow(statement: *c.Statement, digest: *Digest) void {
+    var index: c_int = 0;
+    const count = c.sqlite3_column_count(statement);
+    while (index < count) : (index += 1) switch (c.sqlite3_column_type(statement, index)) {
+        c.type_null => digest.addNull(),
+        c.type_integer => digest.addInteger(c.sqlite3_column_int64(statement, index)),
+        c.type_float => digest.addReal(c.sqlite3_column_double(statement, index)),
+        c.type_text => digest.addText(columnBytes(statement, index, c.sqlite3_column_text(statement, index))),
+        c.type_blob => digest.addBlob(columnBytes(statement, index, c.sqlite3_column_blob(statement, index))),
+        else => unreachable, // These five are the only types.
+    };
+}
+
+/// A read-only connection and one prepared statement.
+pub const Runner = struct {
+    connection: Connection,
+    statement: *c.Statement,
+
+    pub fn open(self: *Runner, _: std.Io, path: [:0]const u8, sql: []const u8) !void {
+        self.connection = try openReadOnly(path);
+        errdefer _ = c.sqlite3_close(self.connection.db); // Report the original error.
+        self.statement = try self.connection.prepare(sql);
+    }
+
+    pub fn close(self: *Runner) !void {
+        _ = c.sqlite3_finalize(self.statement); // `step` has already reported any failure.
+        try self.connection.close();
+    }
+
+    pub fn checkSettings(self: *Runner) !void {
+        try self.connection.checkSettings();
+    }
+
+    /// Sets the only variable of the statement.
+    pub fn bind(self: *Runner, value: i64) !void {
+        try self.connection.check(c.sqlite3_bind_int64(self.statement, 1, value));
+    }
+
+    /// Runs the statement to its last row and returns how many there are. Holds the lock only during the call.
+    pub fn run(self: *Runner, digest: *Digest) !u64 {
+        var count: u64 = 0;
+        while (try self.connection.step(self.statement)) : (count += 1) addRow(self.statement, digest);
+        try self.connection.check(c.sqlite3_reset(self.statement));
+        return count;
+    }
+};
+
 /// A read-only connection and its prepared statements.
 pub const Reader = struct {
     connection: Connection,
@@ -183,10 +246,8 @@ pub const Reader = struct {
     /// Set only from `beginLookups` to `endLookups`.
     one: ?*c.Statement,
 
-    /// Every setting stays at the SQLite default. Statements that change settings would add to the time of opening.
     pub fn open(self: *Reader, _: std.Io, path: [:0]const u8) !void {
-        // azito can be used from only one thread, so SQLite does not get a mutex for threads either.
-        self.connection = try .open(path, c.open_readonly | c.open_nomutex);
+        self.connection = try openReadOnly(path);
         errdefer _ = c.sqlite3_close(self.connection.db); // Report the original error.
         self.all = try self.connection.prepare("SELECT * FROM t");
         self.one = null;
@@ -198,15 +259,8 @@ pub const Reader = struct {
         try self.connection.close();
     }
 
-    /// Reads the settings back, and checks that they are the conditions that the results file states.
     pub fn checkSettings(self: *Reader) !void {
-        const connection = self.connection;
-        try connection.expectPragma("page_size", std.fmt.comptimePrint("{d}", .{conditions.page_size}));
-        try connection.expectPragma("cache_size", std.fmt.comptimePrint("-{d}", .{conditions.cache_kib}));
-        try connection.expectPragma("journal_mode", "delete");
-        try connection.expectPragma("locking_mode", "normal");
-        try connection.expectPragma("mmap_size", "0");
-        if (c.sqlite3_db_mutex(connection.db) != null) return error.UnexpectedSetting;
+        try self.connection.checkSettings();
     }
 
     /// Reads the first row. Holds the lock until `close`.
@@ -241,18 +295,5 @@ pub const Reader = struct {
         try self.connection.execute("COMMIT");
         _ = c.sqlite3_finalize(self.one); // `step` has already reported any failure.
         self.one = null;
-    }
-
-    fn addRow(statement: *c.Statement, digest: *Digest) void {
-        var index: c_int = 0;
-        const count = c.sqlite3_column_count(statement);
-        while (index < count) : (index += 1) switch (c.sqlite3_column_type(statement, index)) {
-            c.type_null => digest.addNull(),
-            c.type_integer => digest.addInteger(c.sqlite3_column_int64(statement, index)),
-            c.type_float => digest.addReal(c.sqlite3_column_double(statement, index)),
-            c.type_text => digest.addText(columnBytes(statement, index, c.sqlite3_column_text(statement, index))),
-            c.type_blob => digest.addBlob(columnBytes(statement, index, c.sqlite3_column_blob(statement, index))),
-            else => unreachable, // These five are the only types.
-        };
     }
 };
