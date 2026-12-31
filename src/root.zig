@@ -114,6 +114,7 @@ test {
     _ = @import("record.zig");
     _ = @import("resolve.zig");
     _ = @import("rowid_range.zig");
+    _ = @import("scan.zig");
     _ = @import("schema.zig");
     _ = @import("sort.zig");
     _ = @import("sql_expression.zig");
