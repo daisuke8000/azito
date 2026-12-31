@@ -39,3 +39,12 @@ $ azito query reserved-0.db "SELECT name FROM people LIMIT 2 OFFSET 1"
 Alice
 carol
 $ azito query reserved-0.db "SELECT name FROM people LIMIT 0"
+$ azito query reserved-0.db "SELECT name, age FROM people ORDER BY age DESC, rowid LIMIT 3"
+bob	30
+carol	25
+Alice	\N
+$ azito query reserved-0.db "SELECT name FROM people ORDER BY name COLLATE binary"
+Alice
+BOB
+bob
+carol

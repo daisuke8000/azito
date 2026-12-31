@@ -50,7 +50,7 @@ const Limits = struct {
                 // A 2-byte cell pointer gives at most two page numbers, so all of this together is no more than the number of bytes in the file.
                 .check => rounded_size + 1,
                 // A statement reads the header, and maybe the list of tables again. Then it walks to the end once, and reads the
-                // overflow pages of a row once for the conditions and once more for the columns.
+                // overflow pages of a row once for the conditions or the ORDER BY, and once more for the columns.
                 .query => 40 * pages + 2,
             },
             // Each row uses 2 bytes for its cell pointer, and a walk visits no more leaves than there are pages.
@@ -166,6 +166,7 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT * FROM \"{t}\"",
             "SELECT 1 FROM \"{t}\"",
             "SELECT \"{a}\" || 'x', length(\"{z}\") FROM \"{t}\" WHERE \"{z}\" IS NOT NULL AND \"{a}\" <> 7",
+            "SELECT \"{z}\" FROM \"{t}\" ORDER BY length(\"{z}\"), \"{a}\" DESC LIMIT 5",
         }) |form| {
             var sql: []const u8 = try gpa.dupe(u8, form);
             defer gpa.free(sql);

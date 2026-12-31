@@ -477,6 +477,28 @@ pub const Preparer = struct {
         return .{ .expression = prepared.expression, .is_constant = prepared.is_constant or prepared.known_truth != null };
     }
 
+    /// One term of an `ORDER BY`.
+    pub const Term = struct {
+        expression: Expression,
+        /// For comparing the values of two rows.
+        collation: Collation,
+    };
+
+    /// Prepares one term of an `ORDER BY`. sqlite3 does not make the code for a term that changes nothing, and
+    /// then it does not notice a number that is too big. For such a term, `is_computed` is false.
+    pub fn prepareTerm(self: *Preparer, resolved: *const Resolved, is_computed: bool) PrepareError!Term {
+        self.function_error = null;
+        const prepared = try self.part(resolved);
+        if (self.function_error) |err| return err;
+        // sqlite3 looks for the collation of every term before it makes the code for any of them.
+        const refusal = prepared.refusal;
+        prepared.refusal = null;
+        const collation = prepared.collationWith(null, prepared);
+        if (prepared.refusal) |err| return err;
+        if (is_computed) if (refusal) |err| return err;
+        return .{ .expression = prepared.expression, .collation = collation };
+    }
+
     /// What an operator needs to know about its operand.
     const Part = struct {
         expression: Expression,
@@ -1088,6 +1110,33 @@ test "evaluate: the first argument with a collation decides how nullif, min and 
     // These look up no collation, or only that of an earlier argument.
     try expectValue(.{ .integer = 1 }, "coalesce(1, 'a' COLLATE nope)");
     try expectValue(.{ .text = "1" }, "max(s, 0 COLLATE nope)");
+}
+
+test "evaluate: a term of ORDER BY has the collation of its column, unless one is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
+    var preparer: Preparer = .{ .arena = arena, .definition = &definition };
+    const rowid: Resolved = .{ .name = .rowid };
+    const c: Resolved = .{ .name = .{ .column = 4 } };
+    const e: Resolved = .{ .name = .{ .column = 6 } };
+    const too_big: Resolved = .{ .number = "0x10000000000000000" };
+    for ([_]struct { PrepareError!Collation, Resolved }{
+        .{ .binary, rowid },
+        .{ .nocase, c },
+        .{ .nocase, .{ .unary = .{ .operator = .plus, .operand = &c } } },
+        .{ .binary, .{ .unary = .{ .operator = .negate, .operand = &c } } },
+        .{ .rtrim, .{ .collate = .{ .operand = &c, .collation = "RTRIM" } } },
+        .{ .rtrim, .{ .collate = .{ .operand = &e, .collation = "rtrim" } } },
+        .{ error.UnknownCollation, e },
+        .{ error.UnknownCollation, .{ .collate = .{ .operand = &too_big, .collation = "nope" } } },
+        .{ error.UnknownFunction, .{ .call = .{ .name = .{ .text = "nope" }, .arguments = &.{} } } },
+    }) |case| for ([_]bool{ true, false }) |is_computed| {
+        if (preparer.prepareTerm(&case[1], is_computed)) |term| try testing.expectEqual(case[0], term.collation) else |err| try testing.expectError(err, case[0]);
+    };
+    try testing.expectError(error.HexTooBig, preparer.prepareTerm(&too_big, true));
+    _ = try preparer.prepareTerm(&too_big, false);
 }
 
 test "evaluate: each column is read once, at its place in the row" {
