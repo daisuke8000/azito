@@ -542,12 +542,10 @@ const Group = struct {
         return if (has_extreme) self.is_new_extreme else !self.has_row;
     }
 
-    /// Copies the values beside the functions from the current row of `cursor`.
-    fn takeRow(self: *Group, scratch: Allocator, cursor: *const Cursor) Cursor.Error!void {
-        const needs = &self.aggregation.row_needs;
-        try needs.read(scratch, cursor, self.values);
+    /// Copies the values beside the functions, which were just read from a row into `values`, so that they stay after it.
+    fn keepRow(self: *Group) Allocator.Error!void {
         _ = self.row_arena.reset(.{ .retain_with_limit = Rows.retained_size });
-        for (needs.stored) |stored| switch (self.values[stored.place]) {
+        for (self.aggregation.row_needs.stored) |stored| switch (self.values[stored.place]) {
             .text, .blob => |*content| content.* = try self.row_arena.allocator().dupe(u8, content.*),
             .null, .integer, .real => {},
         };
@@ -977,7 +975,9 @@ pub const Rows = struct {
             group.failure = err;
             return;
         };
-        if (is_taken) if (self.cursor) |*cursor| try group.takeRow(memory.uncounted(), cursor);
+        if (!is_taken) return;
+        try self.readNeeds(memory.uncounted(), &group.aggregation.row_needs, group.values);
+        try group.keepRow();
     }
 
     /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
@@ -1120,6 +1120,8 @@ pub const Rows = struct {
         return if (try areTrue(memory, self.conditions, values)) values else null;
     }
 
+    /// Every value that is read from the table comes through here, so that it adds to what the statement can hold before anything
+    /// copies it.
     fn readNeeds(self: *Rows, arena: Allocator, needs: *const Needs, values: []record.Value) Cursor.Error!void {
         const cursor = if (self.cursor) |*cursor| cursor else return;
         try needs.read(arena, cursor, values);

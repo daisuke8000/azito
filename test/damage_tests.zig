@@ -1328,37 +1328,71 @@ test "damage: the rows of every table can be kept as they are, however small the
     var rows: usize = 0;
     for (try fixtures_tests.listFixtures(arena)) |fixture| {
         errdefer std.debug.print("{s}.db\n", .{fixture.name});
-        var sample: Sample = undefined;
-        try sample.init(try fixture.read(arena, "db"));
-        defer sample.deinit();
-        const file = WatchedLock.wrap(sample.raw);
-        const db: *azito.Database = try .open(testing.allocator, file, .{});
-        defer db.close();
-        // Room for what is there before the first row, such as the first step in which a list grows. That depends on the CPU.
-        const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 16 * 1024 });
-        defer small.close();
-        for (try db.entries()) |entry| {
-            if (entry.object != .table) continue;
-            const columns = (try db.table(entry.name)).columns();
-            for ([_][]const u8{
-                "SELECT * FROM \"{t}\" ORDER BY \"{z}\" DESC, \"{a}\"",
-                "SELECT DISTINCT * FROM \"{t}\"",
-                "SELECT DISTINCT * FROM \"{t}\" ORDER BY \"{z}\"",
-                "SELECT \"{a}\", \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\", \"{z}\"",
-                "SELECT max(\"{z}\"), min(\"{a}\"), group_concat(\"{z}\"), count(DISTINCT \"{z}\") FROM \"{t}\"",
-            }) |form| {
-                var sql: []const u8 = form;
-                for ([_][]const u8{ "{t}", "{a}", "{z}" }, [_][]const u8{ entry.name, columns[0].name, columns[columns.len - 1].name }) |mark, name| {
-                    sql = try std.mem.replaceOwned(u8, arena, sql, mark, name);
-                }
-                errdefer std.debug.print("{s}\n", .{sql});
-                const expected: Answer = try .of(db, sql);
-                rows += expected.rows;
-                try testing.expectEqualDeep(expected, try Answer.of(small, sql));
-            }
-        }
+        rows += try expectKept(arena, try fixture.read(arena, "db"));
     }
     try testing.expect(rows > 1000);
+}
+
+test "damage: long values of many rows can be kept as they are, however small the limit is" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // 150 groups with two rows each. The values take about 3 MB.
+            const bytes = try createDatabase(arena, space, sqlite3,
+                \\CREATE TABLE t(a INT, first TEXT, second BLOB, z TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                \\INSERT INTO t SELECT i % 150, i || hex(zeroblob(1500)), zeroblob(4000), hex(zeroblob(2000)) || i FROM n;
+            );
+            try testing.expect(try expectKept(arena, bytes) > 1000);
+        }
+    }.run);
+}
+
+/// Checks that statements which keep the rows of the tables in `bytes`, but compute nothing from them, have the same answer with a small
+/// limit as with the usual one. Returns how many rows they gave.
+fn expectKept(arena: Allocator, bytes: []const u8) !usize {
+    var sample: Sample = undefined;
+    try sample.init(bytes);
+    defer sample.deinit();
+    const file = WatchedLock.wrap(sample.raw);
+    const db: *azito.Database = try .open(testing.allocator, file, .{});
+    defer db.close();
+    // Room for what is there before the first row, such as the first step in which a list grows. That depends on the CPU.
+    const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 16 * 1024 });
+    defer small.close();
+    var rows: usize = 0;
+    for (try db.entries()) |entry| {
+        if (entry.object != .table) continue;
+        const columns = (try db.table(entry.name)).columns();
+        for ([_][]const u8{
+            "SELECT * FROM \"{t}\" ORDER BY \"{z}\" DESC, \"{a}\"",
+            "SELECT DISTINCT * FROM \"{t}\"",
+            "SELECT DISTINCT * FROM \"{t}\" ORDER BY \"{z}\"",
+            "SELECT \"{a}\", \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\", \"{z}\"",
+            "SELECT max(\"{z}\"), min(\"{a}\"), group_concat(\"{z}\"), count(DISTINCT \"{z}\") FROM \"{t}\"",
+            // Columns that are neither a key nor in a function. With a `max`, a group takes them from more than one row.
+            "SELECT \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\"",
+            "SELECT \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\" ORDER BY count(*) DESC, \"{a}\"",
+            "SELECT *, count(*) FROM \"{t}\" GROUP BY \"{a}\"",
+            "SELECT DISTINCT *, count(*) FROM \"{t}\" GROUP BY \"{a}\" ORDER BY \"{z}\" DESC, \"{a}\"",
+            "SELECT *, max(\"{z}\") FROM \"{t}\" GROUP BY \"{a}\" HAVING \"{z}\" IS NOT 5 ORDER BY \"{z}\"",
+            "SELECT *, max(\"{z}\") FROM \"{t}\"",
+        }) |form| {
+            var sql: []const u8 = form;
+            for ([_][]const u8{ "{t}", "{a}", "{z}" }, [_][]const u8{ entry.name, columns[0].name, columns[columns.len - 1].name }) |mark, name| {
+                sql = try std.mem.replaceOwned(u8, arena, sql, mark, name);
+            }
+            errdefer std.debug.print("{s}\n", .{sql});
+            const expected: Answer = try .of(db, sql);
+            // UTF-16 is not supported.
+            if (expected.refusal) |err| try testing.expectEqual(error.Unsupported, err);
+            rows += expected.rows;
+            try testing.expectEqualDeep(expected, try Answer.of(small, sql));
+        }
+    }
+    return rows;
 }
 
 test "damage: the deepest statements are answered with a usual stack, and deeper ones are refused" {
