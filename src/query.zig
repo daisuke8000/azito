@@ -42,8 +42,11 @@
 //! * With an index, sqlite3 can skip rows without computing anything from them. Here a condition before the
 //!   one that uses the index is computed for those rows too, and can be refused. The other way round, sqlite3
 //!   uses only one condition for each end of a range of rowids, and here all of them count. So of
-//!   `rowid < 5 AND rowid < 3`, only sqlite3 computes the other conditions for the row 3. It can also read the
-//!   whole table for an `OR` of ranges.
+//!   `rowid < 5 AND rowid < 3`, only sqlite3 computes the other conditions for the row 3. For an `OR` that has
+//!   more than `rowid = value` in it, sqlite3 can read the whole table, or look for the rows of one side after the
+//!   other. Then it computes the values of each side, even if no row needs them, and those of the conditions beside
+//!   the `OR` only for the rows that it finds. Here the values in the `OR` are computed only for a row that needs
+//!   them.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
@@ -515,8 +518,22 @@ pub const Rows = struct {
         for (statement.searches) |*search| is_decided[search.condition] = search.is_exact;
         var ranges = rowid_range.everything;
         for (statement.searches) |*search| {
+            if (search.timing == .before_rows) ranges = try rowid_range.intersect(arena, ranges, try search.set.ranges(arena));
+        }
+        if (try rowid_range.knownValue(arena, statement.searches)) |known| {
+            // These need no other value of the row.
+            const values = try arena.alloc(record.Value, statement.value_count);
+            values[statement.condition_needs.rowid_place.?] = known.value;
+            for (statement.row_conditions, is_decided, 0..) |*condition, is_exact, i| {
+                if (i == known.condition or !is_exact or try evaluate.isTrue(arena, condition, values)) continue;
+                ranges = &.{};
+                break;
+            }
+        }
+        for (statement.searches) |*search| {
+            if (search.timing != .at_first_row and search.timing != .with_rows) continue;
             const found = search.set.ranges(arena) catch |err| {
-                if (err == error.OutOfMemory or search.timing == .before_rows) return err;
+                if (err == error.OutOfMemory) return err;
                 if (search.timing == .at_first_row) self.first_row_error = err;
                 // It is computed again for each row, as the other conditions are.
                 is_decided[search.condition] = false;
@@ -958,13 +975,39 @@ test "query: a value that the rowid is compared with is computed when sqlite3 ne
         try expectFailure(error.IntegerOverflow, db, try std.fmt.bufPrint(&sql, "SELECT 1 FROM {s}", .{rest}));
     }
     for ([_][]const u8{
-        "u WHERE rowid < " ++ failing,                         "t WHERE rowid > 9 AND rowid < " ++ failing,                   "t WHERE rowid BETWEEN 9 AND " ++ failing,
-        "t WHERE rowid > 9 AND rowid > " ++ failing,           "t WHERE rowid IN (7, 8) AND rowid IN (9, " ++ failing ++ ")", "t WHERE 0.0 AND rowid = " ++ failing,
-        "t WHERE a = 5 AND rowid > 1 AND rowid > " ++ failing, "t WHERE rowid = " ++ failing ++ " LIMIT 0",
+        "u WHERE rowid < " ++ failing,                                  "t WHERE rowid > 9 AND rowid < " ++ failing,                   "t WHERE rowid BETWEEN 9 AND " ++ failing,
+        "t WHERE rowid > 9 AND rowid > " ++ failing,                    "t WHERE rowid IN (7, 8) AND rowid IN (9, " ++ failing ++ ")", "t WHERE 0.0 AND rowid = " ++ failing,
+        "t WHERE a = 5 AND rowid > 1 AND rowid > " ++ failing,          "t WHERE rowid = " ++ failing ++ " LIMIT 0",
+            // An `OR` that is no list is computed for each row.
+                          "u WHERE rowid < " ++ failing ++ " OR rowid > 5",
+        "u WHERE rowid = 1 OR rowid < " ++ failing,
+            // With the 9 in the place of the rowid, the value is not needed.
+                            "t WHERE rowid = 9 AND rowid IN (9, " ++ failing ++ ")",       "t WHERE (rowid > 5 OR rowid > " ++ failing ++ ") AND rowid = 9",
+        "t WHERE rowid BETWEEN 10 AND " ++ failing ++ " AND rowid = 9", "t WHERE rowid IS 9 AND rowid > " ++ failing,
     }) |rest| {
         var sql: [128]u8 = undefined;
         try expectRows(&.{}, db, try std.fmt.bufPrint(&sql, "SELECT 1 FROM {s}", .{rest}));
     }
+}
+
+test "query: an OR of conditions on the rowid stops at the side that is true" {
+    var fixture: Fixture = undefined;
+    // 1 and 0.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: []const Value = &.{.{ .integer = 1 }};
+    const two: []const Value = &.{.{ .integer = 2 }};
+    try expectRows(&.{ one, two }, db, "SELECT rowid FROM t WHERE rowid > 0 OR rowid > " ++ failing);
+    try expectRows(&.{ two, one }, db, "SELECT rowid FROM t WHERE rowid > 0 OR rowid > " ++ failing ++ " ORDER BY rowid DESC");
+    try expectRows(&.{one}, db, "SELECT rowid FROM t WHERE rowid = 1 OR rowid > " ++ failing ++ " LIMIT 1");
+    try expectRows(&.{one}, db, "SELECT rowid FROM t WHERE rowid = 1 AND (rowid = 1 OR rowid = " ++ failing ++ ")");
+    // The row before the one that is refused is given.
+    var rows = try db.query("SELECT rowid FROM t WHERE rowid = 1 OR rowid > " ++ failing);
+    defer rows.deinit();
+    try testing.expectEqualDeep(@as(?[]const Value, one), try rows.next());
+    for (0..2) |_| try testing.expectError(error.IntegerOverflow, rows.next());
 }
 
 fn readRanges(gpa: Allocator, file: Storage) !void {

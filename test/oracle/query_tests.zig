@@ -576,6 +576,29 @@ test "query: a statement with a condition on the rowid is refused only for what 
                 .{ "t WHERE id IN (7, 8) AND id IN (9, " ++ failing ++ ")", &.{}, null },
                 .{ "t WHERE 0 AND id = " ++ failing, &.{}, null },
                 .{ "t WHERE id = " ++ failing ++ " LIMIT 0", &.{}, null },
+                // Of an OR, only the values that a row needs are computed, unless it is a list of equal signs.
+                .{ "empty WHERE id < " ++ failing ++ " OR id > 5", &.{}, null },
+                .{ "empty WHERE id < " ++ failing ++ " OR id > 5 ORDER BY id DESC", &.{}, null },
+                .{ "empty WHERE id = 1 OR id < " ++ failing, &.{}, null },
+                .{ "empty WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id DESC", &.{}, null },
+                .{ "empty WHERE id IN (1) OR id = 2 OR id = " ++ failing ++ " ORDER BY id DESC", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id = " ++ failing ++ " LIMIT 1", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " LIMIT 1", &.{1}, null },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id", &.{ 1, 2, 3, 5 }, null },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id DESC", &.{ 5, 3, 2, 1 }, null },
+                .{ "t WHERE id = 1 OR id > " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id > " ++ failing ++ " ORDER BY id DESC", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 5 OR id > " ++ failing ++ " ORDER BY id DESC", &.{5}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id IS " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id IN (2, " ++ failing ++ ") LIMIT 1", &.{1}, null },
+                .{ "t WHERE id = 1 OR (id = " ++ failing ++ " AND a = 1)", &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id BETWEEN 2 AND " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE (id > 0 OR id > " ++ failing ++ ") AND id > 1", &.{ 2, 3, 5 }, null },
+                .{ "t WHERE (id > 0 OR id > " ++ failing ++ ") AND id IN (1, 2) ORDER BY id DESC", &.{ 2, 1 }, null },
+                // Next to an IS, the others are computed for the row that is found.
+                .{ "t WHERE id IS 9 AND id > " ++ failing, &.{}, null },
+                .{ "t WHERE id IS 1 AND id > " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id IN (8, " ++ failing ++ ") AND id IS 9", &.{}, null },
             }) |case| {
                 // These are compared as statements alone, with the rows before the one that is refused.
                 const sql = try std.fmt.allocPrint(arena, "SELECT id FROM {s}", .{case[0]});
@@ -590,6 +613,50 @@ test "query: a statement with a condition on the rowid is refused only for what 
                 try testing.expectEqual(case[1].len, outcome.rows.len);
                 for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
             }
+        }
+    }.run);
+}
+
+test "query: next to an equal rowid, the other conditions are refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "rowid.db", rowid_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "rowid.db");
+            defer opened.deinit();
+            const others = [_][]const u8{
+                "id = {F}",            "id IS {F}",           "id > {F}",             "id < {F}",             "id IN (1, {F})",                  "id IN ({F}, 1)",
+                "id IN (1, 9, {F})",   "id IN ({F})",         "id BETWEEN 5 AND {F}", "id BETWEEN {F} AND 5", "id = 1 OR id = {F}",              "id = {F} OR id = 1",
+                "id = 1 OR id > {F}",  "id > 5 OR id < {F}",  "id < 5 OR id IS {F}",  "id > 2 OR id > {F}",   "id = 9 OR id IN (8, {F})",        "id = 1 OR id BETWEEN 5 AND {F}",
+                "id > 5 AND id > {F}", "id > {F} AND id > 5", "id = 1 AND id < {F}",  "id IS 1 AND id < {F}", "(id = 1 AND id > {F}) OR id = 9", "id = 9 AND id > {F}",
+                "id < {F} AND id = 9", "id = {F} AND id = 8", "id = 8 AND id = {F}",
+            };
+            var list: std.ArrayList(statements.Statement) = .empty;
+            for ([_][]const u8{ "1", "9", "'1'", "1.5", "'a'", "NULL" }) |value| for (others) |form| for ([_][]const u8{ "t", "empty" }) |table| {
+                const other = try std.mem.replaceOwned(u8, arena, form, "{F}", limit_failing);
+                for ([_][2][]const u8{ .{ try std.fmt.allocPrint(arena, "id = {s}", .{value}), try std.fmt.allocPrint(arena, "({s})", .{other}) }, .{ try std.fmt.allocPrint(arena, "({s})", .{other}), try std.fmt.allocPrint(arena, "id = {s}", .{value}) } }) |sides| {
+                    try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT id FROM {s} WHERE {s} AND {s}", .{ table, sides[0], sides[1] }), .columns = 1 });
+                }
+            };
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const answers = try statements.run(arena, space, sqlite3, "rowid.db", list.items, &log.writer);
+            var refused: usize = 0;
+            var different: usize = 0;
+            for (list.items, answers) |statement, expected| {
+                const outcome = try answer(arena, opened.db, statement.sql);
+                expectSameOrder(arena, expected.rows, expected.refusal, outcome) catch {
+                    std.debug.print("sql: {s}\nsqlite3: {any} {?s}\nazito: {any}\n", .{ statement.sql, expected.rows, expected.refusal, outcome });
+                    different += 1;
+                };
+                refused += @intFromBool(outcome.refusal != null);
+            }
+            try testing.expectEqual(0, different);
+            // The comparison means little if all are refused, or none.
+            try testing.expect(refused > 100);
+            try testing.expect(list.items.len - refused > 100);
         }
     }.run);
 }

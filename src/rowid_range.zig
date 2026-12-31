@@ -50,10 +50,19 @@ pub const Search = struct {
     set: Set,
     timing: Timing = .with_rows,
 
+    fn kind(self: *const Search) Set.Kind {
+        const found = self.set.kind();
+        // `rowid = 1 OR (rowid = 2 AND a)` is no list for sqlite3.
+        return if (found == .list and !self.is_exact) .other else found;
+    }
+
     /// When sqlite3 computes the values that the rowid is compared with. This matters only if one is refused.
     pub const Timing = enum {
         /// Before it looks for the first row.
         before_rows,
+        /// Before it looks for the first row too, but only as far as it takes to tell whether the condition is true
+        /// for the one rowid that there can be. `knownValue` gives that.
+        for_known_value,
         /// Once it has found a first row, whatever the other conditions say about that one.
         at_first_row,
         /// For each row, like any other condition.
@@ -78,15 +87,21 @@ pub fn addSearches(arena: Allocator, definition: ?*const Definition, searches: *
 
 /// Sets the `timing` of all searches of a statement. If `is_backward`, the table is read from its last row.
 ///
-/// sqlite3 looks for the rows with one condition: the first that names one rowid, or else the first that names several.
-/// If there is neither, it takes the first for each end of a range, and computes the value for the far end later.
-/// After `rowid = 1`, it also puts the 1 in the place of the rowid in all others, and computes those before the first row.
+/// If there is a `rowid = 1`, sqlite3 puts the 1 in the place of the rowid in the other conditions. Then no column is
+/// left in them, so it computes them before the first row, in order, until one is false. If there are several, it takes
+/// the last one. It does not do so for `rowid IS 1`.
+///
+/// Otherwise it looks for the rows with one condition: the first `IS`, or else the first list. If there is neither, it
+/// takes the first for each end of a range, and computes the value for the far end later. It computes the others for
+/// the rows that it finds.
 pub fn setTimings(searches: []Search, is_backward: bool) void {
-    if (firstOf(searches, .one) != null) {
-        for (searches) |*search| search.timing = .before_rows;
+    if (lastEqual(searches)) |last| {
+        for (searches, 0..) |*search, i| {
+            search.timing = if (i == last) .before_rows else if (search.is_exact) .for_known_value else .with_rows;
+        }
         return;
     }
-    if (firstOf(searches, .several)) |search| {
+    if (firstOf(searches, .is) orelse firstOf(searches, .list)) |search| {
         search.timing = .before_rows;
         return;
     }
@@ -94,8 +109,36 @@ pub fn setTimings(searches: []Search, is_backward: bool) void {
     if (firstOf(searches, if (is_backward) .from else .to)) |search| search.timing = .at_first_row;
 }
 
+/// What a condition `rowid = value` tells about the other conditions.
+pub const Known = struct {
+    /// Which of the conditions it is.
+    condition: usize,
+    /// As a column with numbers has it. If it is not an integer, there is no row at all.
+    value: Value,
+};
+
+/// Computes the last `rowid = value`. Returns null if there is none.
+pub fn knownValue(arena: Allocator, searches: []const Search) evaluate.Error!?Known {
+    const search = &searches[lastEqual(searches) orelse return null];
+    const value = switch (search.set) {
+        .comparison => |*comparison| &comparison.value,
+        .in => |items| &items[0],
+        .both, .either => unreachable, // These are of another kind.
+    };
+    return .{ .condition = search.condition, .value = try convert.applyAffinity(arena, try evaluate.evaluate(arena, value, &.{}), .numeric) };
+}
+
+fn lastEqual(searches: []const Search) ?usize {
+    var i = searches.len;
+    while (i > 0) {
+        i -= 1;
+        if (searches[i].kind() == .equal) return i;
+    }
+    return null;
+}
+
 fn firstOf(searches: []Search, kind: Set.Kind) ?*Search {
-    for (searches) |*search| if (search.set.kind() == kind) return search;
+    for (searches) |*search| if (search.kind() == kind) return search;
     return null;
 }
 
@@ -110,19 +153,39 @@ pub const Set = union(enum) {
     /// `rowid operator value`
     const Compared = struct { operator: Comparison, value: Expression };
 
-    const Kind = enum { one, several, from, to };
+    const Kind = enum {
+        equal,
+        is,
+        /// An `IN`, or an `OR` that sqlite3 turns into one.
+        list,
+        from,
+        to,
+        /// Any other `OR`. The value on its right side is not needed for a row for which the left side is true.
+        other,
+    };
 
     fn kind(self: Set) Kind {
         return switch (self) {
             .comparison => |comparison| switch (comparison.operator) {
-                .equal, .is => .one,
+                .equal => .equal,
+                .is => .is,
                 .greater, .greater_equal => .from,
                 .less, .less_equal => .to,
                 .not_equal, .is_not => unreachable, // `Finder` makes no set for these.
             },
             // For sqlite3, `rowid IN (1)` is the same as `rowid = 1`.
-            .in => |items| if (items.len == 1) .one else .several,
-            .both, .either => .several,
+            .in => |items| if (items.len == 1) .equal else .list,
+            .both => .other,
+            .either => |sides| if (sides[0].isEqualities() and sides[1].isEqualities()) .list else .other,
+        };
+    }
+
+    /// Whether this is `rowid = value`, or some of them with an `OR` in between.
+    fn isEqualities(self: Set) bool {
+        return switch (self) {
+            .either => |sides| sides[0].isEqualities() and sides[1].isEqualities(),
+            .comparison, .in => self.kind() == .equal,
+            .both => false,
         };
     }
 
@@ -380,10 +443,18 @@ test "rowid_range: the timing follows the condition that sqlite3 looks for rows 
     const list: Set = .{ .in = &.{ value, value } };
     const from: Set = .{ .comparison = .{ .operator = .greater, .value = value } };
     const to: Set = .{ .comparison = .{ .operator = .less, .value = value } };
+    const is: Set = .{ .comparison = .{ .operator = .is, .value = value } };
+    const equalities: Set = .{ .either = &.{ equal, .{ .either = &.{ equal, .{ .in = &.{value} } } } } };
+    const ranges: Set = .{ .either = &.{ equal, from } };
     for ([_]struct { []const Set, bool, []const Search.Timing }{
-        .{ &.{ from, list, equal }, false, &.{ .before_rows, .before_rows, .before_rows } },
-        .{ &.{ from, .{ .in = &.{value} } }, false, &.{ .before_rows, .before_rows } },
+        .{ &.{ from, list, equal, equal }, false, &.{ .for_known_value, .for_known_value, .for_known_value, .before_rows } },
+        .{ &.{ from, .{ .in = &.{value} } }, false, &.{ .for_known_value, .before_rows } },
+        .{ &.{ ranges, equalities, is, equal }, false, &.{ .for_known_value, .for_known_value, .for_known_value, .before_rows } },
+        .{ &.{ from, list, is, is }, false, &.{ .with_rows, .with_rows, .before_rows, .with_rows } },
         .{ &.{ from, list, list }, false, &.{ .with_rows, .before_rows, .with_rows } },
+        .{ &.{ from, equalities }, false, &.{ .with_rows, .before_rows } },
+        .{ &.{ ranges, to, from }, false, &.{ .with_rows, .at_first_row, .before_rows } },
+        .{ &.{ .{ .either = &.{ equal, is } }, .{ .either = &.{ equal, list } } }, false, &.{ .with_rows, .with_rows } },
         .{ &.{ to, from, from, to }, false, &.{ .at_first_row, .before_rows, .with_rows, .with_rows } },
         .{ &.{ to, from, from, to }, true, &.{ .before_rows, .at_first_row, .with_rows, .with_rows } },
         .{ &.{to}, false, &.{.at_first_row} },
@@ -394,5 +465,15 @@ test "rowid_range: the timing follows the condition that sqlite3 looks for rows 
         for (used, case[0]) |*search, set| search.* = .{ .condition = 0, .is_exact = true, .set = set };
         setTimings(used, case[1]);
         for (used, case[2]) |search, timing| try testing.expectEqual(timing, search.timing);
+    }
+}
+
+test "rowid_range: an OR with an AND that needs more than the rowid is no list" {
+    const value: Expression = .{ .constant = .{ .integer = 1 } };
+    const equal: Set = .{ .comparison = .{ .operator = .equal, .value = value } };
+    for ([_]bool{ true, false }, [_]Search.Timing{ .before_rows, .with_rows }) |is_exact, timing| {
+        var searches = [_]Search{.{ .condition = 0, .is_exact = is_exact, .set = .{ .either = &.{ equal, equal } } }};
+        setTimings(&searches, false);
+        try testing.expectEqual(timing, searches[0].timing);
     }
 }
