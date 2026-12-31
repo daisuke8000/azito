@@ -134,7 +134,7 @@ fn orderRows(terms: []const Term, a: Row, b: Row) Order {
 }
 
 /// Compares only as many values as there are terms.
-fn orderKeys(terms: []const Term, a: []const Value, b: []const Value) Order {
+pub fn orderKeys(terms: []const Term, a: []const Value, b: []const Value) Order {
     for (terms, a[0..terms.len], b[0..terms.len]) |term, x, y| {
         const by_value = orderValues(x, y, term.collation);
         if (by_value == .eq) continue;

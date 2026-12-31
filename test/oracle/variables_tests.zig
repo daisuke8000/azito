@@ -217,6 +217,36 @@ test "variables: a statement with values has the answers of sqlite3 to the one w
     }.run);
 }
 
+test "variables: a GROUP BY and a HAVING take the values of variables" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "known.db", query_tests.known_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            const cases = [_]Case{
+                .{ .sql = "SELECT id % ?1, count(*) FROM t GROUP BY id % ?1 HAVING count(*) > ?2", .runs = &.{
+                    .{ .bindings = &.{ .{ .{ .number = 1 }, two }, .{ .{ .number = 2 }, zero } }, .literal = "SELECT id % 2, count(*) FROM t GROUP BY id % 2 HAVING count(*) > 0" },
+                    .{ .bindings = &.{.{ .{ .number = 2 }, one }}, .literal = "SELECT id % 2, count(*) FROM t GROUP BY id % 2 HAVING count(*) > 1" },
+                    .{ .bindings = &.{.{ .{ .number = 1 }, nine }}, .literal = "SELECT id % 9, count(*) FROM t GROUP BY id % 9 HAVING count(*) > 1" },
+                } },
+                // It is a value, and not the number of a column.
+                .{ .sql = "SELECT id, count(*) FROM t GROUP BY ?1", .runs = &.{
+                    .{ .bindings = &.{.{ .{ .number = 1 }, one }}, .literal = "SELECT id, count(*) FROM t GROUP BY 1 + 0" },
+                } },
+                // This limits the rowid before there are groups.
+                .{ .sql = "SELECT id, count(*) FROM t GROUP BY id HAVING id >= :v", .runs = &.{
+                    .{ .bindings = &.{.{ .{ .name = ":v" }, two }}, .literal = "SELECT id, count(*) FROM t GROUP BY id HAVING id >= 2" },
+                    .{ .bindings = &.{.{ .{ .name = ":v" }, .{ .text = "a" } }}, .literal = "SELECT id, count(*) FROM t GROUP BY id HAVING id >= 'a'" },
+                } },
+            };
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, "known.db", opened.db, &cases, &seen);
+            try testing.expectEqualDeep(Seen{ .with_rows = 4, .without_rows = 2, .same_as_literal = 6 }, seen);
+        }
+    }.run);
+}
+
 test "variables: sqlite3 adds a column between two runs, and the second one has it" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
@@ -320,6 +350,10 @@ fn replaceConstants(arena: Allocator, random: std.Random, sql: []const u8) !Repl
     var copied: usize = 0;
     var previous: [2][]const u8 = @splat("");
     var is_in_order = false;
+    // sqlite3 compares the terms of a `GROUP BY` with the expressions around it, and a variable is not the same as a constant. So
+    // beside one, only the constants of the `WHERE` and the `LIMIT` are replaced.
+    const is_grouped = std.mem.find(u8, sql, " GROUP BY ") != null;
+    var is_kept = is_grouped;
     // Whether a `-` belongs to the constant that comes next. `-(0.0)` is another value than `-?1` with 0.0.
     var has_sign = false;
     var tokenizer: azito.sql_token.Tokenizer = .{ .source = sql };
@@ -331,6 +365,9 @@ fn replaceConstants(arena: Allocator, random: std.Random, sql: []const u8) !Repl
         }
         if (std.mem.eql(u8, text, "ORDER")) is_in_order = true;
         if (std.mem.eql(u8, text, "LIMIT")) is_in_order = false;
+        if (std.mem.eql(u8, text, "WHERE") or std.mem.eql(u8, text, "LIMIT")) is_kept = false;
+        if (std.mem.eql(u8, text, "GROUP")) is_kept = true;
+        if (is_kept) continue;
         const value: Value = switch (token.tag) {
             .number => number: {
                 // The number of a column, a part of the constant with its sign, or a part of a type.

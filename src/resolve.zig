@@ -1,10 +1,9 @@
 //! Finds what the names in a `SELECT` statement stand for: a column of the table, the rowid, or
 //! another column of the result. The rules are those of sqlite3 3.55.
 //!
-//! No value is computed. These are left to whoever computes them: whether there is such a function or
-//! collation, and whether a `HAVING` can be used where it is written. An alias or a number that stands for
-//! an aggregate function is refused where there can be none. sqlite3 lets some of those pass if it finds out
-//! that the value does not matter, as in `n OR 1`.
+//! No value is computed. Whether there is such a function or collation is left to whoever computes them. An alias
+//! or a number that stands for an aggregate function is refused where there can be none. sqlite3 lets some of
+//! those pass if it finds out that the value does not matter, as in `n OR 1`.
 //!
 //! An aggregate function itself is refused here only where sqlite3 does it while it looks up the names. In a
 //! `WHERE` beside a result with an aggregate function, and in an `ORDER BY`, it does so later, and only if the
@@ -45,6 +44,8 @@ pub const Error = Allocator.Error || error{
     MisusedAlias,
     /// An aggregate function where there can be none, as in another aggregate function.
     MisusedAggregate,
+    /// A `HAVING`, but neither a `GROUP BY` nor an aggregate function in the result.
+    MisusedHaving,
     /// A number in `ORDER BY` or `GROUP BY` that is not one of a column of the result.
     OutOfRange,
     /// The table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
@@ -121,6 +122,23 @@ pub fn isSame(first: *const Expression, second: *const Expression) bool {
     }
 }
 
+/// Whether the expression is only the word `false` or a number that is written as 0. sqlite3 treats these unlike others
+/// that are never true, such as `0.0`.
+pub fn isWrittenFalse(expression: *const Expression) bool {
+    const inner = withoutAlias(expression);
+    return switch (inner.*) {
+        .number => |digits| isWrittenZero(digits),
+        .name => |reference| reference == .boolean and !reference.boolean,
+        else => false,
+    };
+}
+
+/// With a `_` in the number, sqlite3 does not see that it is 0.
+fn isWrittenZero(digits: []const u8) bool {
+    const is_hex = digits.len > 2 and std.ascii.toLower(digits[1]) == 'x';
+    return std.mem.allEqual(u8, if (is_hex) digits[2..] else digits, '0');
+}
+
 fn areSameBinaries(a: *const Expression.Binary, b: *const Expression.Binary) bool {
     return a.operator == b.operator and isSame(a.left, b.left) and isSame(a.right, b.right);
 }
@@ -165,6 +183,10 @@ pub const Query = struct {
     /// Empty if there is no `GROUP BY`. A number of a column is replaced by its expression. A number
     /// that is still here is only a constant.
     group_by: []const Expression,
+    /// For each of `group_by`, the index of the column of the result that sqlite3 takes for the same. That is the one with the
+    /// number that is written, or the last one with the same expression. null if there is none.
+    group_columns: []const ?usize,
+    /// There is one only if there is a `GROUP BY` or an aggregate function in the result.
     having: ?Expression,
     /// Empty if there is no `ORDER BY`. For numbers, the same as for `group_by`.
     order_by: []const OrderTerm,
@@ -218,26 +240,36 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     // A column of the result cannot use the names of the others, so they are not there yet.
     resolver.columns = try resolver.resultColumns(select.columns);
 
+    const is_aggregated = select.group_by.len > 0 or for (resolver.columns) |*column| {
+        if (column.has_aggregate) break true;
+    } else false;
+    if (select.having != null and !is_aggregated) return error.MisusedHaving;
     resolver.allows_aggregate = true;
     const having = if (select.having) |*having| try resolver.expression(having) else null;
     resolver.allows_aggregate = false;
     // sqlite3 refuses one in a `WHERE` right away only if the statement gives a row for each row of the table.
-    resolver.allows_calls = select.group_by.len > 0 or for (resolver.columns) |*column| {
-        if (column.has_aggregate) break true;
-    } else false;
+    resolver.allows_calls = is_aggregated;
     const where = if (select.where) |*where| try resolver.expression(where) else null;
     resolver.allows_aggregate = true;
     resolver.allows_calls = true;
     const order_by = try arena.alloc(Query.OrderTerm, select.order_by.len);
     for (order_by, select.order_by) |*term, *written| term.* = .{
-        .expression = try resolver.term(&written.expression, .order),
+        .expression = (try resolver.term(&written.expression, .order)).expression,
         .is_descending = written.is_descending,
         .nulls = written.nulls,
     };
     resolver.allows_aggregate = false;
     resolver.allows_calls = false;
     const group_by = try arena.alloc(Expression, select.group_by.len);
-    for (group_by, select.group_by) |*term, *written| term.* = try resolver.term(written, .group);
+    const group_columns = try arena.alloc(?usize, select.group_by.len);
+    for (group_by, group_columns, select.group_by) |*term, *column, *written| {
+        const resolved = try resolver.term(written, .group);
+        term.* = resolved.expression;
+        column.* = resolved.column;
+        if (resolved.column == null) for (resolver.columns, 0..) |*other, i| {
+            if (isSame(term, &other.expression)) column.* = i;
+        };
+    }
 
     return .{
         .is_distinct = select.is_distinct,
@@ -245,6 +277,7 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
         .table = table,
         .where = where,
         .group_by = group_by,
+        .group_columns = group_columns,
         .having = having,
         .order_by = order_by,
         .limit = limit,
@@ -322,30 +355,36 @@ const Resolver = struct {
         return columns.toOwnedSlice(self.arena);
     }
 
+    const Term = struct {
+        expression: Expression,
+        /// The index of the column of the result that the name or number stands for. null if it is an expression.
+        column: ?usize,
+    };
+
     /// Resolves a term of `ORDER BY` or `GROUP BY`. It can be the number of a column of the result. In
     /// `ORDER BY` only, a name alone is first looked for in the result, and then in the table.
-    fn term(self: *Resolver, written: *const Written, clause: enum { order, group }) Error!Expression {
+    fn term(self: *Resolver, written: *const Written, clause: enum { order, group }) Error!Term {
         // Of several collations, the outer one counts.
         const collation = if (written.* == .collate) written.collate.collation else null;
         var inner = written;
         while (inner.* == .collate) inner = inner.collate.operand;
 
-        const column = found: {
+        const column: usize = found: {
             if (clause == .order and inner.* == .name) {
                 if (self.resultNamed(inner.name)) |column| break :found column;
             }
-            const number = try wholeNumber(self.arena, inner) orelse return self.expression(written);
+            const number = try wholeNumber(self.arena, inner) orelse return .{ .expression = try self.expression(written), .column = null };
             if (number < 1 or number > self.columns.len) return error.OutOfRange;
-            break :found &self.columns[@intCast(number - 1)];
+            break :found @intCast(number - 1);
         };
-        const value = try self.valueOf(column);
-        return if (collation) |name| .{ .collate = .{ .operand = value, .collation = name } } else value.*;
+        const value = try self.valueOf(&self.columns[column]);
+        return .{ .expression = if (collation) |name| .{ .collate = .{ .operand = value, .collation = name } } else value.*, .column = column };
     }
 
-    /// The first column of the result with this name.
-    fn resultNamed(self: *const Resolver, name: Name) ?*const Query.Column {
+    /// The index of the first column of the result with this name.
+    fn resultNamed(self: *const Resolver, name: Name) ?usize {
         if (name.table != null) return null;
-        for (self.columns) |*column| if (eqlName(column.name orelse continue, name.column.text)) return column;
+        for (self.columns, 0..) |*column, i| if (eqlName(column.name orelse continue, name.column.text)) return i;
         return null;
     }
 
@@ -356,7 +395,7 @@ const Resolver = struct {
     /// Resolves a name inside an expression. Those of the table come first.
     fn nameValue(self: *const Resolver, name: Name) Error!Expression {
         if (self.tableReference(name)) |reference| return .{ .name = reference };
-        if (self.resultNamed(name)) |column| return .{ .name = .{ .alias = try self.valueOf(column) } };
+        if (self.resultNamed(name)) |column| return .{ .name = .{ .alias = try self.valueOf(&self.columns[column]) } };
         if (name.table == null and name.column.quote == .none) {
             for ([_]bool{ true, false }) |value| {
                 if (eqlName(name.column.text, if (value) "true" else "false")) return .{ .name = .{ .boolean = value } };
@@ -534,11 +573,7 @@ const Outline = struct {
         switch (written.*) {
             .null, .name, .variable, .collate => return .{},
             .text, .blob => return .{ .is_constant = true },
-            .number => |digits| {
-                const is_hex = digits.len > 2 and std.ascii.toLower(digits[1]) == 'x';
-                // With a `_`, sqlite3 does not see that it is 0.
-                return .{ .is_constant = true, .is_zero = std.mem.allEqual(u8, if (is_hex) digits[2..] else digits, '0') };
-            },
+            .number => |digits| return .{ .is_constant = true, .is_zero = isWrittenZero(digits) },
             .unary => |unary| {
                 const operand: Outline = .of(unary.operand);
                 switch (unary.operator) {
@@ -736,6 +771,31 @@ test "resolve: an aggregate function is refused where there can be none" {
     try expectResolved("rowid; order sum(rowid)", "SELECT i FROM t ORDER BY sum(i)");
     // What comes after an aggregate function is not in it.
     try expectResolved("max(sum(rowid), count(*))", "SELECT max(sum(i), count(*)) FROM t");
+}
+
+test "resolve: a HAVING needs a GROUP BY or an aggregate function in the result" {
+    try expectResolved("count(*); having (rowid > 2)", "SELECT count(*) FROM t HAVING i > 2");
+    try expectResolved("rowid; group c1; having c1", "SELECT i FROM t GROUP BY a HAVING a");
+    // This comes before the mistakes in the other conditions.
+    try expectRefused(error.MisusedHaving, &.{ "SELECT i FROM t HAVING i > 2", "SELECT i FROM t HAVING count(*)", "SELECT 1 HAVING 1", "SELECT i FROM t WHERE nope HAVING nope ORDER BY count(*)" });
+}
+
+test "resolve: a term of the GROUP BY can be the same as a column of the result" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // Without a number, it is the last one.
+    const query = try resolveSource(arena.allocator(), "SELECT -i AS n, a, -i, count(*) FROM t GROUP BY 1, n, a, -rowid, a COLLATE x, 2 COLLATE x, abs(a)");
+    try testing.expectEqualDeep(@as([]const ?usize, &.{ 0, 2, 1, 2, null, 1, null }), query.group_columns);
+}
+
+test "resolve: only a written 0 or false is known to be false" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const query = try resolveSource(arena.allocator(), "SELECT 0, 00, 0x0, false, nope AND 0, 1, 0.0, 0_0, -0, true, NULL, '0', 0 + 0, i FROM t");
+    for (query.columns, 0..) |*column, i| {
+        errdefer std.debug.print("column: {d}\n", .{i});
+        try testing.expectEqual(i < 5, isWrittenFalse(&column.expression));
+    }
 }
 
 test "resolve: expressions are the same if they are written in the same way" {

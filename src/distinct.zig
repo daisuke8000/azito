@@ -1,4 +1,4 @@
-//! Finds the rows of a `DISTINCT` that were there before, in memory.
+//! Finds the rows of a `DISTINCT` that were there before, in memory. The rows of a `GROUP BY` are compared in the same way.
 //!
 //! Of rows that are equal, the first one counts. sqlite3 promises nothing about which one it gives.
 
@@ -39,26 +39,34 @@ pub const Set = struct {
     pub fn add(self: *Set, row: []const Value) Allocator.Error!bool {
         const entry = try self.rows.getOrPutContext(self.gpa, row, self.context);
         if (entry.found_existing) return false;
-        const arena = self.arena.allocator();
-        const copy = try arena.dupe(Value, row);
-        for (copy) |*value| switch (value.*) {
-            .text, .blob => |*content| content.* = try arena.dupe(u8, content.*),
-            .null, .integer, .real => {},
-        };
-        entry.key_ptr.* = copy;
+        entry.key_ptr.* = try copyRow(self.arena.allocator(), row);
         return true;
     }
 };
 
-const Context = struct {
+/// Copies the values, and the texts and blobs in them.
+pub fn copyRow(arena: Allocator, row: []const Value) Allocator.Error![]const Value {
+    const copy = try arena.dupe(Value, row);
+    for (copy) |*value| switch (value.*) {
+        .text, .blob => |*content| content.* = try arena.dupe(u8, content.*),
+        .null, .integer, .real => {},
+    };
+    return copy;
+}
+
+/// For a hash map whose keys are rows. Two rows are the same if each of their values is, compared with its collation.
+pub const Context = struct {
+    /// One for each value of a row.
     collations: []const Collation,
 
+    /// Rows that are the same have the same hash.
     pub fn hash(self: Context, row: []const Value) u64 {
         var hasher: std.hash.Wyhash = .init(0);
         for (row, self.collations) |value, collation| hashValue(&hasher, value, collation);
         return hasher.final();
     }
 
+    /// Whether the rows are the same.
     pub fn eql(self: Context, a: []const Value, b: []const Value) bool {
         for (a, b, self.collations) |x, y, collation| if (orderValues(x, y, collation) != .eq) return false;
         return true;
