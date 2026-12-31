@@ -11,6 +11,7 @@ const forEach = evaluate_tests.forEach;
 const Generator = evaluate_tests.Generator;
 const Opened = @import("database_tests.zig").Opened;
 const oracle = @import("sqlite3.zig");
+const query_gen = @import("query_gen.zig");
 const schema_tests = @import("schema_tests.zig");
 const seeds = @import("seeds.zig");
 const statements = @import("statements.zig");
@@ -136,13 +137,29 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database
 /// The rows as text, in the order of the text.
 fn sorted(arena: Allocator, rows: []const []const statements.Value) ![]const []const u8 {
     const lines = try arena.alloc([]const u8, rows.len);
-    for (lines, rows) |*line, row| line.* = try std.fmt.allocPrint(arena, "{any}", .{row});
+    for (lines, rows) |*line, row| line.* = try formatRow(arena, row);
     std.mem.sortUnstable([]const u8, lines, {}, struct {
         fn isBefore(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
     }.isBefore);
     return lines;
+}
+
+/// Two rows have the same text only if they are the same. `{any}` would leave out the bytes of texts and blobs.
+fn formatRow(arena: Allocator, row: []const statements.Value) ![]const u8 {
+    var line: Io.Writer.Allocating = .init(arena);
+    for (row, 0..) |value, i| {
+        if (i > 0) try line.writer.writeAll(", ");
+        switch (value) {
+            .null => try line.writer.writeAll("NULL"),
+            .integer => |integer| try line.writer.print("{d}", .{integer}),
+            .real => |bits| try line.writer.print("{e} (real {X:0>16})", .{ @as(f64, @bitCast(bits)), bits }),
+            .text => |bytes| try line.writer.print("\"{f}\"", .{std.zig.fmtString(bytes)}),
+            .blob => |bytes| try line.writer.print("x'{X}'", .{bytes}),
+        }
+    }
+    return line.written();
 }
 
 fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, sql: []const u8) !void {
@@ -521,4 +538,140 @@ fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, ra
         seen.rows += found.len;
         seen.dropped += rows.len - found.len;
     }
+}
+
+test "query: the statements of every seed have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: SeenAnswers = .{};
+            for (0..seeds.count) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                try compareScript(arena, space, sqlite3, seed, try query_gen.generate(arena, seed), &seen, &log.writer);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(query_gen.query_count * seeds.count, seen.with_rows + seen.without_rows + seen.refused_at_start + seen.refused_later);
+            // The comparison means little if some kinds of results never come up.
+            try testing.expect(seen.with_rows > 10 * seeds.count);
+            try testing.expect(seen.without_rows > 3 * seeds.count);
+            try testing.expect(seen.refused_at_start > seeds.count);
+            try testing.expect(seen.refused_later > seeds.count / 2);
+        }
+    }.run);
+}
+
+/// How many statements had each kind of answer.
+const SeenAnswers = struct {
+    with_rows: usize = 0,
+    without_rows: usize = 0,
+    refused_at_start: usize = 0,
+    refused_later: usize = 0,
+};
+
+/// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
+/// `seed`, the statement, and both answers to `log`.
+fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, script: query_gen.Script, seen: *SeenAnswers, log: *Io.Writer) !void {
+    errdefer log.print("seed: {d}\n", .{seed}) catch {}; // Do not hide the original error.
+    var list: std.ArrayList(statements.Statement) = .empty;
+    try list.append(arena, .{ .sql = script.setup, .columns = 0 });
+    for (script.queries, 0..) |query, n| {
+        // For the same reason as in `compare`, sqlite3 puts the rows into a table.
+        var table: Io.Writer.Allocating = .init(arena);
+        for (0..query.column_count) |i| try table.writer.print("{s}c{d}", .{ if (i == 0) "" else ", ", i });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer{d}({s})", .{ n, table.written() }), .columns = 0 });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer{d} {s}", .{ n, query.sql }), .columns = 0 });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT * FROM answer{d}", .{n}), .columns = query.column_count });
+    }
+    const database = try std.fmt.allocPrint(arena, "seed-{d}.db", .{seed});
+    const answers = try statements.run(arena, space, sqlite3, database, list.items, log);
+    if (answers[0].refusal) |refusal| {
+        try log.print("{s}\nsqlite3: {s}\n", .{ script.setup, refusal });
+        return error.SetupRefused;
+    }
+
+    var opened: Opened = undefined;
+    try opened.init(space, database);
+    defer opened.deinit();
+    for (script.queries, 0..) |query, n| {
+        const made, const inserted, const stored = answers[1 + 3 * n ..][0..3].*;
+        try testing.expectEqual(null, made.refusal);
+        try testing.expectEqual(null, stored.refusal);
+        const outcome = try answer(arena, opened.db, query.sql);
+        expectSameAnswer(arena, stored.rows, inserted.refusal, outcome) catch |err| {
+            try log.print("{t}\nsql: {s}\nsqlite3: {?s}\n", .{ err, query.sql, inserted.refusal });
+            for (try sorted(arena, stored.rows)) |line| try log.print("  {s}\n", .{line});
+            try log.print("azito: {?t}\n", .{outcome.refusal});
+            for (try sorted(arena, outcome.rows)) |line| try log.print("  {s}\n", .{line});
+            return err;
+        };
+        const kind = if (outcome.column_count == null)
+            &seen.refused_at_start
+        else if (outcome.refusal != null)
+            &seen.refused_later
+        else if (outcome.rows.len > 0)
+            &seen.with_rows
+        else
+            &seen.without_rows;
+        kind.* += 1;
+    }
+    try space.dir.deleteFile(space.io, database);
+}
+
+/// Unlike `compare`, this does not accept that azito does not support a statement.
+///
+/// No supported statement can have an `ORDER BY`, so the order of the rows is never compared.
+fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
+    if (outcome.refusal) |err| return if (err == error.Unsupported) err else expectReason(err, refusal);
+    if (refusal != null) return error.NotRefusedByAzito;
+    const expected = try sorted(arena, rows);
+    const found = try sorted(arena, outcome.rows);
+    if (expected.len != found.len) return error.AnotherRowCount;
+    for (expected, found) |a, b| if (!std.mem.eql(u8, a, b)) return error.AnotherRow;
+}
+
+test "query: a statement that azito does not support fails the comparison of a seed" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const supported: query_gen.Query = .{ .sql = "SELECT a FROM t", .column_count = 1 };
+            const unsupported: query_gen.Query = .{ .sql = "SELECT DISTINCT a FROM t", .column_count = 1 };
+            const setup = "CREATE TABLE t(a);\nINSERT INTO t VALUES (1), (1);\n";
+            var seen: SeenAnswers = .{};
+            var log: Io.Writer.Allocating = .init(arena);
+            try compareScript(arena, space, sqlite3, 1, .{ .setup = setup, .queries = &.{supported} }, &seen, &log.writer);
+            try testing.expectEqualStrings("", log.written());
+            try testing.expectEqual(1, seen.with_rows);
+
+            const result = compareScript(arena, space, sqlite3, 77, .{ .setup = setup, .queries = &.{ supported, unsupported } }, &seen, &log.writer);
+            try testing.expectError(error.Unsupported, result);
+            errdefer std.debug.print("{s}", .{log.written()});
+            for ([_][]const u8{ "seed: 77\n", "sql: SELECT DISTINCT a FROM t\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
+            try testing.expect(std.mem.find(u8, log.written(), supported.sql) == null);
+        }
+    }.run);
+}
+
+test "query: the comparison of a seed accepts another order of the rows, but no other difference" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const one: []const statements.Value = &.{.{ .integer = 1 }};
+    const two: []const statements.Value = &.{.{ .integer = 2 }};
+    const real: []const statements.Value = &.{.{ .real = @bitCast(@as(f64, 1)) }};
+    const found: Outcome = .{ .column_count = 1, .rows = &.{ one, two, one } };
+    try expectSameAnswer(arena, &.{ one, one, two }, null, found);
+    try testing.expectError(error.AnotherRow, expectSameAnswer(arena, &.{ one, two, two }, null, found));
+    try testing.expectError(error.AnotherRow, expectSameAnswer(arena, &.{ one, two, real }, null, found));
+    const values = [_]statements.Value{ .null, .{ .integer = 0 }, .{ .real = 0 }, .{ .real = 1 << 63 }, .{ .text = "a" }, .{ .text = "b" }, .{ .text = "\x00" }, .{ .blob = "a" }, .{ .blob = "b" } };
+    for (values, 0..) |a, i| for (values, 0..) |b, j| {
+        const result = expectSameAnswer(arena, &.{&.{a}}, null, .{ .column_count = 1, .rows = &.{&.{b}} });
+        if (i == j) try result else try testing.expectError(error.AnotherRow, result);
+    };
+    try testing.expectError(error.AnotherRowCount, expectSameAnswer(arena, &.{ one, two }, null, found));
+    try testing.expectError(error.NotRefusedByAzito, expectSameAnswer(arena, &.{}, "Error near line 1: integer overflow", found));
+    try expectSameAnswer(arena, &.{}, "Error near line 1: integer overflow", .{ .refusal = error.IntegerOverflow });
 }
