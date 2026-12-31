@@ -54,7 +54,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`SELECT` on one table works too, with `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`, and expressions. Rows are sorted and compared in memory. Joins, aggregate functions, and `GROUP BY` are not supported yet.
+`SELECT` on one table works too, with `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`, and expressions. Rows are sorted and compared in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. Joins, aggregate functions, and `GROUP BY` are not supported yet.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");

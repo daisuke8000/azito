@@ -62,6 +62,8 @@ pub const real_text = @import("real_text.zig");
 pub const record = @import("record.zig");
 /// Finds what the names in a `SELECT` statement stand for.
 pub const resolve = @import("resolve.zig");
+/// Finds which rowids a `WHERE` lets through.
+pub const rowid_range = @import("rowid_range.zig");
 /// Reads `sqlite_schema`.
 pub const schema = @import("schema.zig");
 /// Puts the rows of an `ORDER BY` in order.
@@ -107,6 +109,7 @@ test {
     _ = @import("real_text.zig");
     _ = @import("record.zig");
     _ = @import("resolve.zig");
+    _ = @import("rowid_range.zig");
     _ = @import("schema.zig");
     _ = @import("sort.zig");
     _ = @import("sql_expression.zig");
