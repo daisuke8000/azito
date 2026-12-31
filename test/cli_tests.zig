@@ -314,6 +314,60 @@ test "cli: query prints the recorded answers" {
     try testing.expectEqualStrings(expected, actual.written());
 }
 
+/// Splits the arguments of a command as sh does. Only words and double quotes without anything special in them are known here.
+fn splitArguments(arena: Allocator, line: []const u8) ![]const []const u8 {
+    // sh would change these, also inside of double quotes.
+    if (std.mem.findAny(u8, line, "\\$`'") != null) return error.UnknownQuoting;
+    var args: std.ArrayList([]const u8) = .empty;
+    var rest = line;
+    while (rest.len > 0) {
+        if (rest[0] == '"') {
+            const arg, const after = std.mem.cutScalar(u8, rest[1..], '"') orelse return error.UnknownQuoting;
+            if (after.len > 0 and after[0] != ' ') return error.UnknownQuoting;
+            try args.append(arena, arg);
+            rest = std.mem.trimStart(u8, after, " ");
+        } else {
+            const arg, const after = std.mem.cutScalar(u8, rest, ' ') orelse .{ rest, "" };
+            // sh gives these a meaning when they are not in quotes.
+            if (std.mem.findAny(u8, arg, "\"*?[]{}()<>|&;#~!") != null) return error.UnknownQuoting;
+            try args.append(arena, arg);
+            rest = std.mem.trimStart(u8, after, " ");
+        }
+    }
+    return args.items;
+}
+
+test "cli: the commands in README.md print what it shows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The paths in README.md start at the root of the repository.
+    var dir = try Io.Dir.cwd().openDir(testing.io, ".", .{});
+    defer dir.close(testing.io);
+    const readme = try Io.Dir.cwd().readFileAlloc(testing.io, "README.md", arena, .limited(1024 * 1024));
+    var query_count: usize = 0;
+    var blocks = std.mem.splitSequence(u8, readme, "\n```console\n");
+    _ = blocks.next(); // What comes before the first block.
+    while (blocks.next()) |rest| {
+        const block, _ = std.mem.cut(u8, rest, "\n```\n") orelse return error.UnclosedBlock;
+        const expected = try std.mem.concat(arena, u8, &.{ block, "\n" });
+        var actual: Io.Writer.Allocating = .init(arena);
+        var lines = std.mem.splitScalar(u8, block, '\n');
+        while (lines.next()) |line| {
+            const command = std.mem.cutPrefix(u8, line, "$ ") orelse continue;
+            errdefer std.debug.print("{s}\n", .{line});
+            try actual.writer.print("{s}\n", .{line});
+            // These print nothing. The first made the command that runs here, and the second needs the network.
+            if (std.mem.eql(u8, command, "zig build") or std.mem.startsWith(u8, command, "zig fetch --save ")) continue;
+            const args = try splitArguments(arena, std.mem.cutPrefix(u8, command, "./zig-out/bin/azito ") orelse return error.UnknownCommand);
+            if (std.mem.eql(u8, args[0], "query")) query_count += 1;
+            try actual.writer.writeAll(try output(arena, dir, args));
+        }
+        try testing.expectEqualStrings(expected, actual.written());
+    }
+    try testing.expect(query_count > 0);
+}
+
 test "cli: query prints the rows of every table as dump does, and refuses files in UTF-16" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

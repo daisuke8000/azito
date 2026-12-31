@@ -1,0 +1,14 @@
+.{
+    .name = .query,
+    .version = "0.0.0",
+    .fingerprint = 0x24bdb5ebe2d657b4,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .azito = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
