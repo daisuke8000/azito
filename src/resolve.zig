@@ -63,7 +63,7 @@ pub const Error = Allocator.Error || error{
     MisusedHaving,
     /// A number in `ORDER BY` or `GROUP BY` that is not one of a column of the result.
     OutOfRange,
-    /// The table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
+    /// There is more than one table, or the table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
     Unsupported,
 };
 
@@ -244,8 +244,13 @@ pub const Query = struct {
 /// Finds what the names in `select` stand for. `entries` are all rows of `sqlite_schema`. The result is
 /// owned by `arena` and also points into `select` and `entries`.
 pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
+    if (select.from.len > 1) return error.Unsupported;
+    const source = if (select.from.len == 1) &select.from[0] else null;
     // Of several mistakes, the one that is found first is mostly the same as in sqlite3 with this order.
-    const table = if (select.table) |*source| try findTable(source, entries) else null;
+    const table = if (source) |only| switch (only.object) {
+        .table => |*written| try findTable(written, entries),
+        .group => return error.Unsupported,
+    } else null;
     var without_names: Resolver = .{ .arena = arena, .allows_calls = false };
     const limit: ?Query.Limit = if (select.limit) |*limit| .{
         .count = try without_names.expression(&limit.count),
@@ -253,7 +258,7 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     } else null;
 
     var resolver: Resolver = .{ .arena = arena, .table = table };
-    if (select.table) |source| resolver.table_name = source.alias orelse source.name;
+    if (source) |only| resolver.table_name = only.alias orelse only.object.table.name;
     // A column of the result cannot use the names of the others, so they are not there yet.
     resolver.columns = try resolver.resultColumns(select.columns);
 
@@ -729,6 +734,18 @@ test "resolve: columns and the rowid" {
         .{ "(c1 BETWEEN rowid AND 2), (c1 IN (rowid, 'a'))", "SELECT a BETWEEN i AND 2, a IN (i, 'a') FROM t" },
         .{ "(c1 LIKE 'x' ESCAPE c2), CAST((-rowid) AS \"INT\")", "SELECT a LIKE 'x' ESCAPE [B c], CAST(-i AS INT) FROM t" },
     }) |case| try expectResolved(case[0], case[1]);
+}
+
+test "resolve: a table in parentheses is answered, and more than one table is not" {
+    for ([_][2][]const u8{
+        .{ "c1", "SELECT t.a FROM (t)" },
+        .{ "rowid, c1, c2, c1", "SELECT *, x.a FROM ((main.t AS u) AS x)" },
+    }) |case| try expectResolved(case[0], case[1]);
+    try expectRefused(error.UnknownTable, &.{ "SELECT 1 FROM (nope)", "SELECT u.* FROM (t AS u) AS x" });
+    try expectRefused(error.Unsupported, &.{
+        "SELECT 1 FROM t, u",                  "SELECT t.a FROM t JOIN u ON t.i = u.v", "SELECT 1 FROM t LEFT JOIN u USING (v)",
+        "SELECT 1 FROM t NATURAL FULL JOIN u", "SELECT 1 FROM t JOIN (u JOIN w)",       "SELECT x.a FROM (t CROSS JOIN u) AS x",
+    });
 }
 
 test "resolve: true and false are names first" {

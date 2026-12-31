@@ -15,12 +15,18 @@ const statements = @import("statements.zig");
 const Workspace = @import("workspace.zig").Workspace;
 const sql_select = azito.sql_select;
 
-/// The table that every statement can use.
+/// The tables that every statement can use.
 const setup = [_][]const u8{
     "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c)",
     "CREATE INDEX i ON t(b)",
     "INSERT INTO t VALUES (1, 'x', 5), (2, 'Y', NULL), (3, NULL, 2.5), (4, 'x', 'z'), (5, 'y', 5), (6, 'X', x'00'), (7, '10', -1)",
+    "CREATE TABLE a(id INTEGER PRIMARY KEY, k, x TEXT COLLATE NOCASE)",
+    "INSERT INTO a VALUES (1, 1, 'P'), (2, 2, 'q'), (3, NULL, 'r')",
+    "CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, y TEXT)",
+    "INSERT INTO b VALUES (1, 1, 'p'), (2, 1, 'pp'), (3, 3, 'Q'), (4, NULL, 'n')",
+    "CREATE INDEX b_k ON b(k)",
 };
+/// Each of them has as many.
 const table_columns = 3;
 
 /// How many times each kind of result came up.
@@ -41,6 +47,9 @@ const Reading = union(enum) {
     written: struct { sql: []const u8, columns: usize },
     /// The message that sqlite3 should give. null if it finds the mistake only after the place where azito stops.
     ungrammatical: ?[]const u8,
+    /// An `ON` or `USING` after a `NATURAL JOIN`. sqlite3 refuses it only after it has looked up the tables, so it can find
+    /// something else first.
+    needless_condition,
     too_deep,
     unsupported,
 
@@ -56,11 +65,13 @@ const Reading = union(enum) {
                 const text = source[span.start..span.end];
                 if (err == error.Unreadable) return .{ .ungrammatical = try std.fmt.allocPrint(arena, "unrecognized token: \"{s}\"", .{text}) };
                 // Two clauses that do not go together. sqlite3 reads on, and does not say where they are.
+                const is_condition = std.ascii.eqlIgnoreCase(text, "ON") or std.ascii.eqlIgnoreCase(text, "USING");
+                if (is_condition and std.ascii.findIgnoreCase(source, "NATURAL") != null) return .needless_condition;
                 for ([_][]const u8{ "ON", "USING", "UNION", "EXCEPT", "INTERSECT" }) |word| {
                     if (std.ascii.eqlIgnoreCase(text, word)) return .{ .ungrammatical = null };
                 }
                 // At the end, sqlite3 finds the `;` that `statements.run` adds.
-                return .{ .ungrammatical = try std.fmt.allocPrint(arena, "near \"{s}\": syntax error", .{if (text.len == 0) ";" else text}) };
+                return .{ .ungrammatical = try std.fmt.allocPrint(arena, "near \"{s}\": syntax error", .{if (text.len == 0) ";" else try withSingleSpaces(arena, text)}) };
             },
         } orelse return error.NoStatement;
         try testing.expectEqual(null, try reader.next());
@@ -75,9 +86,13 @@ const Reading = union(enum) {
                     columns += 1;
                     continue;
                 },
-                .all => select.table != null,
-                .all_of => |name| if (select.table) |table| std.ascii.eqlIgnoreCase(name, table.alias orelse table.name) else false,
+                .all => select.from.len == 1,
+                .all_of => |name| if (select.from.len == 1 and select.from[0].object == .table)
+                    std.ascii.eqlIgnoreCase(name, select.from[0].alias orelse select.from[0].object.table.name)
+                else
+                    false,
             };
+            // How many columns a `*` stands for depends on the join. `statements.run` fails if sqlite3 answers such a statement.
             // sqlite3 refuses a `*` without its table, but `statements.run` would mind that the number of columns is wrong.
             if (!has_table) return .{ .written = .{ .sql = sql, .columns = 0 } };
             columns += table_columns;
@@ -100,7 +115,7 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources:
         switch (reading.*) {
             .written => |written| for ([_][]const u8{ source, written.sql }) |sql| try list.append(arena, .{ .sql = sql, .columns = written.columns }),
             // Without columns, sqlite3 gets the source with no other SQL around it, so its message is about the source only.
-            .ungrammatical, .too_deep => try list.append(arena, .{ .sql = source, .columns = 0 }),
+            .ungrammatical, .needless_condition, .too_deep => try list.append(arena, .{ .sql = source, .columns = 0 }),
             .unsupported => {},
         }
     }
@@ -135,8 +150,17 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources:
             .ungrammatical => |message| {
                 const text = reason orelse return error.NotRefused;
                 try testing.expect(isAboutGrammar(text));
-                if (message) |expected| try testing.expectEqualStrings(expected, text);
+                // Here sqlite3 says what is wrong with the words, and azito only where they are.
+                const same = if (std.mem.cut(u8, text, " join type: ")) |parts|
+                    try std.fmt.allocPrint(arena, "near \"{s}\": syntax error", .{parts[1]})
+                else
+                    text;
+                if (message) |expected| try testing.expectEqualStrings(expected, same);
                 seen.ungrammatical += 1;
+            },
+            .needless_condition => {
+                try testing.expect(reason != null);
+                seen.refused += 1;
             },
             .too_deep => {
                 try testing.expect(std.mem.startsWith(u8, reason orelse return error.NotRefused, "Expression tree is too large"));
@@ -147,6 +171,17 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources:
     }
 }
 
+/// The tokens of `text` with one space between them, as sqlite3 writes the words of a join.
+fn withSingleSpaces(arena: Allocator, text: []const u8) ![]const u8 {
+    var tokenizer: azito.sql_token.Tokenizer = .{ .source = text };
+    var out: std.ArrayList(u8) = .empty;
+    while (try tokenizer.next()) |token| {
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, text[token.start..token.end]);
+    }
+    return out.items;
+}
+
 /// The reason in a message of sqlite3, without the line number before it and the SQL after it.
 fn reasonOf(message: []const u8) []const u8 {
     const line = message[0 .. std.mem.findScalar(u8, message, '\n') orelse message.len];
@@ -154,7 +189,7 @@ fn reasonOf(message: []const u8) []const u8 {
 }
 
 fn isAboutGrammar(reason: []const u8) bool {
-    for ([_][]const u8{ "syntax error", "unrecognized token", "incomplete input", "a JOIN clause is required before ", " clause should come after " }) |part| {
+    for ([_][]const u8{ "syntax error", "unrecognized token", "incomplete input", "a JOIN clause is required before ", " join type: ", " clause should come after " }) |part| {
         if (std.mem.find(u8, reason, part) != null) return true;
     }
     return false;
@@ -171,9 +206,16 @@ fn forEach(comptime function: fn (Allocator, Workspace, oracle.Sqlite3) anyerror
     }.run);
 }
 
+/// Whether sqlite3 is older than the one that azito follows. Older ones have no `RIGHT` and `FULL` joins, or take less of them.
+fn isOld(space: Workspace, sqlite3: oracle.Sqlite3) !bool {
+    const result = try sqlite3.run(space, ":memory:", &.{"SELECT sqlite_version();"}, .{});
+    defer result.deinit(space.gpa);
+    return !try oracle.atLeastVersion(std.mem.trim(u8, result.stdout, "\r\n"), 3, 55);
+}
+
 /// The output of sqlite3 for `sql`, with the names of the columns.
 fn output(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sql: []const u8) ![]const u8 {
-    const result = try sqlite3.run(space, ":memory:", &.{ setup[0], setup[1], setup[2], ".headers on", sql }, .{});
+    const result = try sqlite3.run(space, ":memory:", &(setup ++ .{ ".headers on", sql }), .{});
     defer result.deinit(space.gpa);
     errdefer std.debug.print("sql: {s}\n{s}{s}\n", .{ sql, result.stdout, result.stderr });
     if (!result.term.success()) return error.Sqlite3Failed;
@@ -233,8 +275,8 @@ test "sql_select: what azito does not read yet follows the grammar of sqlite3" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
             const sources = [_][]const u8{
-                "SELECT 1 FROM t, t u",                                   "SELECT 1 FROM t JOIN t u",                 "SELECT 1 FROM t LEFT JOIN t u ON 1",
-                "SELECT 1 FROM (SELECT 2)",                               "SELECT 1 FROM (t)",                        "SELECT 1 FROM json_each('[]')",
+                "SELECT 1 FROM t, (SELECT 2)",                            "SELECT 1 FROM t JOIN t u ON (SELECT 1)",   "SELECT 1 FROM t LEFT JOIN json_each('[]')",
+                "SELECT 1 FROM (SELECT 2)",                               "SELECT 1 FROM ((VALUES (1)))",             "SELECT 1 FROM json_each('[]')",
                 "SELECT (SELECT 1)",                                      "SELECT 1 WHERE EXISTS (SELECT 1)",         "SELECT 1 FROM t WHERE a IN (SELECT 2)",
                 "WITH x AS (SELECT 1) SELECT 2",                          "SELECT 1 UNION SELECT 2",                  "SELECT 1 EXCEPT SELECT 2 ORDER BY 1",
                 "SELECT 1 INTERSECT SELECT 2",                            "SELECT 1 UNION ALL SELECT 2",              "SELECT count(*) OVER () FROM t",
@@ -321,7 +363,128 @@ test "sql_select: a value of LIMIT is too deep where it is for sqlite3" {
     }.run);
 }
 
-/// Makes statements on the table `t`, as a list of tokens. If `damage` is not called, sqlite3 answers all of them.
+test "sql_select: joins have the same rows after they are written" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const common = [_][]const u8{
+                "a, b",                                                 "a JOIN b",                                                   "a INNER JOIN b ON a.k = b.k",                      "a CROSS JOIN b ON a.k < b.k",
+                "a, b ON a.k = b.k",                                    "a, b USING(k)",                                              "a LEFT JOIN b ON a.k = b.k",                       "a LEFT OUTER JOIN b USING (k, id)",
+                "a OUTER LEFT JOIN b USING (k)",                        "a NATURAL JOIN b",                                           "a NATURAL LEFT JOIN b",                            "a LEFT NATURAL OUTER JOIN b",
+                "a NATURAL CROSS JOIN b",                               "a INNER CROSS INNER JOIN b",                                 "main.a JOIN b NOT INDEXED ON 1",                   "a JOIN b INDEXED BY b_k ON b.k = 1",
+                "(a JOIN b ON a.k = b.k)",                              "((a), (b)) WHERE a.id = b.id",                               "a JOIN (b) USING (k)",                             "a LEFT JOIN (b AS c) ON a.id = b.k",
+                "a JOIN b LEFT JOIN t ON t.a = a.id AND t.c = b.id",    "a LEFT JOIN (b JOIN t ON t.a = b.k) ON a.id = b.id",         "a LEFT JOIN b ON a.id = b.k JOIN t ON t.a = b.id", "a LEFT JOIN (b LEFT JOIN t ON t.c = b.id) ON a.id = b.k",
+                "a JOIN ((b JOIN t ON t.a = b.k) AS c) ON a.id = b.id", "a JOIN (b JOIN t ON t.a = b.k) ON a.k = b.k WHERE a.id > 0",
+            };
+            const newer = [_][]const u8{
+                "a RIGHT JOIN b ON a.k = b.k",                  "a RIGHT OUTER JOIN b USING (k)",                           "a FULL JOIN b ON a.k = b.k",
+                "a FULL OUTER JOIN b USING (k)",                "a LEFT RIGHT JOIN b ON a.id = b.k",                        "a NATURAL FULL JOIN b",
+                "a FULL JOIN (b INDEXED BY b_k) ON a.id = b.k", "a RIGHT JOIN (b FULL JOIN t ON t.a = b.k) ON a.id = b.id",
+            };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for (common) |from| try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT a.id, a.x, b.id, b.y FROM {s}", .{from}));
+            if (!try isOld(space, sqlite3)) {
+                for (newer) |from| try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT a.id, a.x, b.id, b.y FROM {s}", .{from}));
+            }
+            try sources.appendSlice(arena, &.{
+                "SELECT c.id, c.y FROM (a JOIN b USING (k)) AS c",  "SELECT c.id, d.y FROM (a JOIN b USING (k)) AS c JOIN b d ON c.id = d.k",
+                "SELECT c.y FROM ((a JOIN b USING (k)) AS d) AS c", "SELECT c.id FROM ((b) AS d) AS c",
+                "SELECT c.id FROM (b AS c)",                        "SELECT k FROM a JOIN b USING (k)",
+                "SELECT a.id, c.id FROM (a JOIN b ON 1) AS c, t",   "SELECT a.x, left.x FROM a LEFT JOIN a AS left ON left.id = a.k",
+            });
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, sources.items, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = sources.items.len }, seen);
+
+            // A name that no part of the join has any more.
+            seen = .{};
+            try compare(arena, space, sqlite3, &.{
+                "SELECT c.id FROM a JOIN (b AS c)", "SELECT b.id FROM (b AS d) AS c",   "SELECT c.id FROM a d JOIN ((a JOIN b USING (k)) AS c)",
+                "SELECT 1 FROM a, nope",            "SELECT 1 FROM a JOIN b USING (x)", "SELECT id FROM a, b",
+            }, &seen);
+            try testing.expectEqualDeep(Seen{ .refused = 6 }, seen);
+        }
+    }.run);
+}
+
+test "sql_select: a star over a join has the columns of sqlite3 after it is written" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            for ([_][2][]const u8{
+                .{ "SELECT * FROM a, b USING(k)", "id|k|x|id|y\n1|1|P|1|p\n1|1|P|2|pp\n" },
+                .{ "SELECT * FROM a, b ON a.k = b.k AND a.x = b.y", "id|k|x|id|k|y\n1|1|P|1|1|p\n" },
+                .{ "SELECT * FROM a NATURAL JOIN b", "id|k|x|y\n1|1|P|p\n" },
+                .{ "SELECT b.* FROM a LEFT JOIN b ON a.id = b.k AND b.id > 1", "id|k|y\n2|1|pp\n||\n3|3|Q\n" },
+                .{ "SELECT * FROM a JOIN (b JOIN t ON t.a = b.k AND b.id = 3) ON a.k = 2", "id|k|x|id|k|y|a|b|c\n2|2|q|3|3|Q|3||2.5\n" },
+            }) |case| {
+                errdefer std.debug.print("source: {s}\n", .{case[0]});
+                try testing.expectEqualStrings(case[1], try output(arena, space, sqlite3, case[0]));
+                var reader: sql_select.Reader = .init(arena, case[0]);
+                const select = (try reader.next()).?;
+                try testing.expectEqualStrings(case[1], try output(arena, space, sqlite3, try std.fmt.allocPrint(arena, "{f}", .{&select})));
+            }
+        }
+    }.run);
+}
+
+test "sql_select: mistakes in a join are refused at the place where sqlite3 refuses them" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const sources = [_][]const u8{
+                "a LEFT b",                  "a LEFT b c",               "a LEFT b JOIN b",             "a FULL",
+                "a OUTER JOIN b",            "a INNER OUTER JOIN b",     "a NATURAL  OUTER JOIN b",     "a LEFT /**/ CROSS JOIN b",
+                "a NATURAL \"LEFT\" JOIN b", "a INNER indexed JOIN (b)", "a FULL \n x INNER JOIN b",    "a LEFT OUTER LEFT LEFT JOIN b",
+                "a OUTER JOIN 1",            "a OUTER JOIN",             "a OUTER JOIN select",         "a OUTER JOIN ^",
+                "a LEFT ^ JOIN b",           "a x y JOIN b",             "a,",                          ", a",
+                "a, , b",                    "a JOIN WHERE 1",           "a JOIN JOIN b",               "a ON 1",
+                "a USING (k), b",            "(a ON 1)",                 "(a, b) ON 1",                 "(a, b) c USING (k)",
+                "a, (b ON 1)",               "a JOIN b ON",              "a JOIN b ON 1 ON 1",          "a JOIN b ON 1 USING (k)",
+                "a JOIN b USING k",          "a JOIN b USING ()",        "a JOIN b USING (b.k)",        "a JOIN b USING (k",
+                "a JOIN b USING (k,)",       "()",                       "(a",                          "(a,)",
+                "(a WHERE 1)",               "a, b)",                    "(a) NOT INDEXED",             "(a, b) INDEXED BY i",
+                "(a) over (b)",              "(a, b) filter (c)",        "a LEFT window x AS (JOIN b)", "a WHERE 1, b",
+                "a JOIN b ON 1 AS c",        "a JOIN b USING (k) AS c",  "a JOIN (b JOIN) ON 1",        "a JOIN b ON (1",
+            };
+            // These are refused after the tables were looked up, so the grammar is not the reason.
+            const needless = [_][]const u8{ "a NATURAL JOIN b ON 1", "a NATURAL JOIN b USING (k)", "a NATURAL LEFT JOIN (b, t) ON 1", "a, (a c NATURAL JOIN b ON 1)" };
+            var all: [sources.len + needless.len][]const u8 = undefined;
+            for (sources ++ needless, &all) |from, *source| source.* = try std.fmt.allocPrint(arena, "SELECT 1 FROM {s}", .{from});
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &all, &seen);
+            try testing.expectEqualDeep(Seen{ .ungrammatical = sources.len, .refused = needless.len }, seen);
+        }
+    }.run);
+}
+
+test "sql_select: joins in parentheses are too deep where they are for sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            if (try isOld(space, sqlite3)) return;
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            var sources: [2][]const u8 = undefined;
+            for (&sources, [_]usize{ 999, 1000 }) |*source, depth| {
+                var out: Io.Writer.Allocating = .init(arena);
+                try out.writer.writeAll("SELECT 1 FROM ");
+                try out.writer.splatBytesAll("a JOIN (", depth);
+                try out.writer.writeAll("a JOIN a b");
+                try out.writer.splatByteAll(')', depth);
+                source.* = out.written();
+            }
+            // With a number of columns, there would be one more subquery around each.
+            const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{
+                .{ .sql = setup[3], .columns = 0 }, .{ .sql = sources[0], .columns = 0 }, .{ .sql = sources[1], .columns = 0 },
+            }, &log.writer);
+            // The other one has more tables than sqlite3 takes, but it is not too deep.
+            try testing.expect(std.mem.find(u8, answers[1].refusal orelse return error.NotRefused, "nested too deep") == null);
+            try testing.expect(try Reading.of(arena, sources[0]) == .written);
+            try testing.expectEqualStrings("VIEWs and/or subqueries nested too deep", reasonOf(answers[2].refusal orelse return error.NotRefused));
+            try testing.expect(try Reading.of(arena, sources[1]) == .too_deep);
+        }
+    }.run);
+}
+
+/// Makes statements on the table `t`, or on joins of `a` and `b`, as a list of tokens. If `damage` is not called, sqlite3 answers all of them
+/// that are on `t`.
 const Generator = struct {
     arena: Allocator,
     random: std.Random,
@@ -496,6 +659,92 @@ const Generator = struct {
         }
     }
 
+    /// Makes a statement on a join. sqlite3 refuses some of them, such as those where a column of a `USING` is in two places.
+    fn joined(self: *Generator, allows_right: bool) !void {
+        const from_start = self.tokens.items.len;
+        var names: std.ArrayList([]const u8) = .empty;
+        var alias_count: usize = 0;
+        try self.sources(&names, &alias_count, 2, allows_right);
+        const from = try self.arena.dupe([]const u8, self.tokens.items[from_start..]);
+        self.tokens.shrinkRetainingCapacity(from_start);
+
+        try self.add("SELECT");
+        for (0..self.random.intRangeAtMost(usize, 1, 4)) |i| {
+            if (i > 0) try self.add(",");
+            try self.joinedColumn(names.items);
+        }
+        try self.add("FROM");
+        for (from) |token| try self.add(token);
+        if (self.chance(1, 4)) {
+            try self.add("WHERE");
+            try self.joinCondition(names.items);
+        }
+        for ([_][]const u8{ "LIMIT", "40" }) |token| try self.add(token);
+    }
+
+    /// Writes two or three items of a `FROM`, and appends the names that can be used for their columns to `names`.
+    fn sources(self: *Generator, names: *std.ArrayList([]const u8), alias_count: *usize, depth: usize, allows_right: bool) Allocator.Error!void {
+        for (0..self.random.intRangeAtMost(usize, 2, 3)) |i| {
+            var is_natural = false;
+            if (i > 0) {
+                const operators = [_][]const u8{ ",", "JOIN", "INNER JOIN", "CROSS JOIN", "LEFT JOIN", "left OUTER JOIN", "OUTER LEFT JOIN", "RIGHT JOIN", "RIGHT OUTER JOIN", "FULL JOIN", "full outer JOIN", "LEFT RIGHT JOIN" };
+                const operator = self.random.uintLessThan(usize, if (allows_right) operators.len else 7);
+                is_natural = operator > 0 and self.chance(1, 12);
+                if (is_natural) try self.add("NATURAL");
+                var words = std.mem.tokenizeScalar(u8, operators[operator], ' ');
+                while (words.next()) |word| try self.add(word);
+            }
+            var needs_name = true;
+            if (depth > 0 and self.chance(1, 3)) {
+                try self.add("(");
+                // What is outside cannot be used inside.
+                var inner: std.ArrayList([]const u8) = .empty;
+                try self.sources(&inner, alias_count, depth - 1, allows_right);
+                try self.add(")");
+                needs_name = self.random.boolean();
+                if (!needs_name) try names.appendSlice(self.arena, inner.items);
+            } else {
+                const has_parentheses = self.chance(1, 5);
+                if (has_parentheses) try self.add("(");
+                try self.add(self.pick(&.{ "a", "b", "A", "\"b\"" }));
+                if (has_parentheses) {
+                    if (self.random.boolean()) try self.add("hidden");
+                    try self.add(")");
+                }
+            }
+            if (needs_name) {
+                const name = try std.fmt.allocPrint(self.arena, "s{d}", .{alias_count.*});
+                alias_count.* += 1;
+                if (self.random.boolean()) try self.add("AS");
+                try self.add(name);
+                try names.append(self.arena, name);
+            }
+            if (i == 0 or is_natural) continue;
+            switch (self.random.uintLessThan(u8, 12)) {
+                0, 1 => {},
+                2 => for ([_][]const u8{ "USING", "(", self.pick(&.{ "k", "id" }), ")" }) |token| try self.add(token),
+                3 => for ([_][]const u8{ "USING", "(", "id", ",", "k", ")" }) |token| try self.add(token),
+                else => {
+                    try self.add("ON");
+                    try self.joinCondition(names.items);
+                },
+            }
+        }
+    }
+
+    fn joinCondition(self: *Generator, names: []const []const u8) !void {
+        for (0..self.random.intRangeAtMost(usize, 1, 2)) |i| {
+            if (i > 0) try self.add(self.pick(&.{ "AND", "OR" }));
+            try self.joinedColumn(names);
+            try self.add(self.pick(&.{ "=", "=", "=", "<", "IS" }));
+            try self.joinedColumn(names);
+        }
+    }
+
+    fn joinedColumn(self: *Generator, names: []const []const u8) !void {
+        for ([_][]const u8{ self.pick(names), ".", self.pick(&.{ "id", "k" }) }) |token| try self.add(token);
+    }
+
     /// Takes out, repeats, or replaces one token.
     fn damage(self: *Generator) !void {
         const tokens = &self.tokens;
@@ -542,7 +791,8 @@ const Generator = struct {
 };
 
 /// Compares random statements of all seeds. Returns what came up.
-fn compareRandom(space: Workspace, sqlite3: oracle.Sqlite3, per_seed: usize, is_damaged: bool) !Seen {
+fn compareRandom(space: Workspace, sqlite3: oracle.Sqlite3, per_seed: usize, kind: enum { one_table, join }, is_damaged: bool) !Seen {
+    const allows_right = kind == .join and !try isOld(space, sqlite3);
     var seen: Seen = .{};
     for (0..seeds.count) |seed| {
         errdefer std.debug.print("seed: {d}\n", .{seed});
@@ -553,7 +803,10 @@ fn compareRandom(space: Workspace, sqlite3: oracle.Sqlite3, per_seed: usize, is_
         const sources = try arena.alloc([]const u8, per_seed);
         for (sources) |*source| {
             var generator: Generator = .{ .arena = arena, .random = prng.random() };
-            try generator.statement();
+            switch (kind) {
+                .one_table => try generator.statement(),
+                .join => try generator.joined(allows_right),
+            }
             if (is_damaged) try generator.damage();
             source.* = try generator.text();
         }
@@ -566,7 +819,7 @@ fn compareRandom(space: Workspace, sqlite3: oracle.Sqlite3, per_seed: usize, is_
 test "sql_select: random statements have the same rows after they are written" {
     try forEach(struct {
         fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            const seen = try compareRandom(space, sqlite3, 100, false);
+            const seen = try compareRandom(space, sqlite3, 100, .one_table, false);
             try testing.expectEqualDeep(Seen{ .answered = 100 * seeds.count }, seen);
         }
     }.run);
@@ -575,10 +828,34 @@ test "sql_select: random statements have the same rows after they are written" {
 test "sql_select: random statements with a mistake are read only if sqlite3 reads them" {
     try forEach(struct {
         fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            const seen = try compareRandom(space, sqlite3, 200, true);
+            const seen = try compareRandom(space, sqlite3, 200, .one_table, true);
             errdefer std.debug.print("{any}\n", .{seen});
             try testing.expect(seen.ungrammatical > 200 * seeds.count / 3);
             // The comparison means little if few of them have an answer.
+            try testing.expect(seen.answered > 200 * seeds.count / 20);
+            try testing.expect(seen.refused > 0);
+            try testing.expect(seen.unsupported < 200 * seeds.count / 20);
+        }
+    }.run);
+}
+
+test "sql_select: random joins have the same rows after they are written" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const seen = try compareRandom(space, sqlite3, 100, .join, false);
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(100 * seeds.count, seen.answered + seen.refused);
+            try testing.expect(seen.answered > 100 * seeds.count / 2);
+        }
+    }.run);
+}
+
+test "sql_select: random joins with a mistake are read only if sqlite3 reads them" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            const seen = try compareRandom(space, sqlite3, 200, .join, true);
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expect(seen.ungrammatical > 200 * seeds.count / 3);
             try testing.expect(seen.answered > 200 * seeds.count / 20);
             try testing.expect(seen.refused > 0);
             try testing.expect(seen.unsupported < 200 * seeds.count / 20);

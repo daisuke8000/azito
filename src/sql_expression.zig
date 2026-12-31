@@ -565,7 +565,8 @@ pub const Parser = struct {
         return if (token.tag == .word) operator_words.has(self.slice(token)) else BinaryOperator.ofTag(token.tag) != null;
     }
 
-    fn refuse(self: *Parser, token: Token) error{Syntax} {
+    /// Gives `error.Syntax` about `token` and not about the current one.
+    pub fn refuse(self: *Parser, token: Token) error{Syntax} {
         self.refused = token;
         return error.Syntax;
     }
@@ -1137,7 +1138,8 @@ pub const Parser = struct {
         return true;
     }
 
-    fn expect(self: *Parser, tag: Tag) error{Syntax}!void {
+    /// Reads a `tag`, which must be the current token.
+    pub fn expect(self: *Parser, tag: Tag) error{Syntax}!void {
         if (!self.takeTag(tag)) return error.Syntax;
     }
 
@@ -1164,7 +1166,7 @@ pub const Parser = struct {
     }
 
     /// Whether a subquery starts at the current token, which follows a `(`.
-    fn isSubquery(self: *const Parser) bool {
+    pub fn isSubquery(self: *const Parser) bool {
         return self.isWord("SELECT") or self.isWord("VALUES") or self.isWord("WITH");
     }
 

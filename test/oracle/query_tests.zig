@@ -372,6 +372,48 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
     }.run);
 }
 
+test "query: a table in parentheses is answered, joins are unsupported, and mistakes in them are refused" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "joined.db",
+                \\CREATE TABLE a(id INTEGER PRIMARY KEY, k, x TEXT COLLATE NOCASE);
+                \\INSERT INTO a VALUES (1, 1, 'P'), (2, 2, 'q'), (3, NULL, 'r');
+                \\CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, y TEXT);
+                \\INSERT INTO b VALUES (1, 1, 'p'), (2, 1, 'pp'), (3, 3, 'Q'), (4, NULL, 'n');
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const one_table = [_][]const u8{
+                "SELECT * FROM a",          "SELECT x FROM (a) WHERE x = 'Q'", "SELECT c.y, id FROM ((b)) AS c",
+                "SELECT c.* FROM (b AS c)", "SELECT d.y FROM (b AS c) d",      "SELECT k, count(*) FROM (b) GROUP BY k",
+            };
+            try testing.expectEqual(3 + 1 + 4 + 4 + 4 + 3, try compare(arena, space, sqlite3, "joined.db", opened.db, &one_table, .same));
+            _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{ "SELECT c.y FROM (b AS c) d", "SELECT 1 FROM (nope)", "SELECT 1 FROM (a, b" }, .same);
+
+            const joins = [_][]const u8{
+                "SELECT 1 FROM a, b",                      "SELECT 1 FROM a, b ON a.k = b.k",                                "SELECT 1 FROM a, b USING(k)",
+                "SELECT 1 FROM a CROSS JOIN b",            "SELECT 1 FROM a LEFT OUTER JOIN b USING (k)",                    "SELECT 1 FROM a NATURAL JOIN b",
+                "SELECT 1 FROM (a JOIN b USING (k)) AS c", "SELECT 1 FROM a JOIN (b JOIN a c ON c.id = b.k) ON a.id = b.id",
+            };
+            // sqlite3 answers all of these.
+            for (joins) |sql| try testing.expectError(error.Unsupported, opened.db.query(sql));
+            _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &joins, .same);
+
+            for ([_][]const u8{
+                "SELECT 1 FROM a LEFT b",              "SELECT 1 FROM a OUTER JOIN b", "SELECT 1 FROM a INNER OUTER JOIN b",
+                "SELECT 1 FROM a NATURAL JOIN b ON 1", "SELECT 1 FROM a, b WHERE",     "SELECT 1 FROM (a, b) ON 1",
+            }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectError(error.Syntax, opened.db.query(sql));
+                const result = try sqlite3.run(space, "joined.db", &.{sql}, .{});
+                defer result.deinit(space.gpa);
+                try testing.expect(!result.term.success());
+            }
+        }
+    }.run);
+}
+
 const limited_tables = known_tables ++
     \\CREATE TABLE third(id INTEGER PRIMARY KEY, a);
     \\INSERT INTO third VALUES (1, 1), (2, 2), (3, -9223372036854775808), (4, 4), (5, 5);
