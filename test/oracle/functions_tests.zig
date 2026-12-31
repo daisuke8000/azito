@@ -593,3 +593,26 @@ test "functions: seeded calls with numbers and quotes are answered or refused as
         }
     }.run);
 }
+
+test "functions: every function that sqlite3 is built with is there or known to be missing" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            // The names that are not words belong to operators. Some builds have `unknown`, which stands in for any function that
+            // does not exist.
+            const result = try sqlite3.run(space, ":memory:", &.{"SELECT DISTINCT name FROM pragma_function_list WHERE builtin AND name NOT LIKE '->%' AND name <> 'unknown';"}, .{});
+            defer result.deinit(space.gpa);
+            try testing.expectEqualStrings("", result.stderr);
+            try testing.expect(result.term.success());
+            var names = std.mem.tokenizeScalar(u8, result.stdout, '\n');
+            var count: usize = 0;
+            while (names.next()) |name| : (count += 1) {
+                errdefer std.debug.print("{s}\n", .{name});
+                const is_known = for (&functions.table) |*function| {
+                    if (std.mem.eql(u8, name, function.name)) break true;
+                } else false;
+                try testing.expect(is_known != functions.isMissing(name));
+            }
+            try testing.expect(count > functions.table.len);
+        }
+    }.run);
+}

@@ -1,6 +1,7 @@
 //! Tests that run the built `azito` command as a child process, and check its output and exit code.
 //!
 //! `test/cli/NAME.txt` holds the correct text for `test/fixtures/NAME.db`. A `$ azito ...` line is a command to run, and its output follows up to the next `$` line.
+//! `test/cli/query.txt` has the same form for `azito query` on several fixtures. There, the SQL is the rest of the line, in double quotes.
 //! Every command succeeds and prints nothing to stderr.
 //!
 //! The correct values are not a copy of what azito printed. They were made from the answers of `SELECT` in the real sqlite3. Do the same when you add or fix one.
@@ -289,4 +290,141 @@ test "cli: --help tells the form of every command" {
     for ([_][]const u8{ "azito tables <file>", "azito dump [--canonical] <file> <table>", "azito check <file>", "It does not look at the values in rows", "exit status" }) |part| {
         try testing.expect(std.mem.find(u8, text, part) != null);
     }
+}
+
+const unsupported = "azito cannot answer this statement yet; azito --help tells what is not supported";
+
+test "cli: query prints the recorded answers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    const expected = try Io.Dir.cwd().readFileAlloc(testing.io, "test/cli/query.txt", arena, .limited(1024 * 1024));
+    var actual: Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.splitScalar(u8, expected, '\n');
+    while (lines.next()) |line| {
+        const operands = std.mem.cutPrefix(u8, line, "$ azito query ") orelse continue;
+        errdefer std.debug.print("{s}\n", .{line});
+        const path, const quoted = std.mem.cutScalar(u8, operands, ' ') orelse return error.InvalidLine;
+        const sql = std.mem.cutSuffix(u8, std.mem.cutPrefix(u8, quoted, "\"") orelse return error.InvalidLine, "\"") orelse return error.InvalidLine;
+        try actual.writer.print("{s}\n{s}", .{ line, try output(arena, dir, &.{ "query", path, sql }) });
+    }
+    try testing.expect(actual.written().len > 0);
+    try testing.expectEqualStrings(expected, actual.written());
+}
+
+test "cli: query prints the rows of every table as dump does, and refuses files in UTF-16" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    var counts: [2]usize = @splat(0);
+    for (try fixtures_tests.listFixtures(arena)) |fixture| {
+        const file_name = try std.mem.concat(arena, u8, &.{ fixture.name, ".db" });
+        const is_utf16 = std.mem.startsWith(u8, fixture.name, "utf-16");
+        var names = std.mem.tokenizeScalar(u8, try output(arena, dir, &.{ "tables", file_name }), '\n');
+        while (names.next()) |name| {
+            errdefer std.debug.print("{s} {s}\n", .{ file_name, name });
+            // No name in the fixtures has a quote or an escape in it.
+            try testing.expect(std.mem.findAny(u8, name, "\"\\") == null);
+            const args = [_][]const u8{ "query", file_name, try std.fmt.allocPrint(arena, "SELECT * FROM \"{s}\"", .{name}) };
+            if (is_utf16) {
+                try expectFailure(arena, dir, &args, try std.fmt.allocPrint(arena, "azito: {s}: {s}\n", .{ file_name, unsupported }));
+            } else {
+                try testing.expectEqualStrings(try output(arena, dir, &.{ "dump", file_name, name }), try output(arena, dir, &args));
+            }
+            counts[@intFromBool(is_utf16)] += 1;
+        }
+    }
+    for (counts) |count| try testing.expect(count > 0);
+}
+
+test "cli: query tells mistakes, unknown names, and what is not supported apart" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    const unreadable = "the SQL has a quote that is not closed, or a character or number that cannot be read";
+    const count = "the SQL must be exactly one statement";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT", "syntax error in the SQL" },
+        .{ "SELECT name FROM people WHERE", "syntax error in the SQL" },
+        .{ "SELEC name FROM people", "syntax error in the SQL" },
+        .{ "SELECT 'a", unreadable },
+        .{ "SELECT 1_", unreadable },
+        .{ "SELECT " ++ @as([2000]u8, @splat('~')) ++ "1", "the expressions in the SQL are nested too deeply" },
+        .{ "", count },
+        .{ " ; -- nothing", count },
+        .{ "SELECT 1; SELECT 2", count },
+        .{ "SELECT 1 FROM nope", "no such table" },
+        .{ "SELECT nope FROM people", "no such column" },
+        .{ "SELECT nope(age) FROM people", "no such function" },
+        .{ "SELECT 1 FROM people INDEXED BY nope", "no such index" },
+        .{ "SELECT name = 'a' COLLATE nope FROM people", "no such collation" },
+        .{ "SELECT *", "SELECT * needs a table after FROM" },
+        .{ "SELECT count(*) AS n FROM people WHERE n", "an aggregate function is used where there can be none" },
+        .{ "SELECT abs()", "a function has the wrong number of arguments" },
+        .{ "SELECT 0x10000000000000000", "a hexadecimal number in the SQL does not fit in 64 bits" },
+        .{ "SELECT 'a' LIKE 'b' ESCAPE 'cc'", "the text after ESCAPE must be a single character" },
+        .{ "SELECT name FROM people ORDER BY name", unsupported },
+        .{ "SELECT count(*) FROM people", unsupported },
+        .{ "SELECT coalesce(age, 0) FROM people", unsupported },
+        .{ "SELECT 1 FROM people, empty", unsupported },
+        .{ "SELECT 1 FROM sqlite_schema", unsupported },
+        .{ "DELETE FROM people", unsupported },
+    }) |case| {
+        errdefer std.debug.print("sql: {s}\n", .{case[0]});
+        try expectFailure(arena, dir, &.{ "query", "reserved-0.db", case[0] }, try std.fmt.allocPrint(arena, "azito: reserved-0.db: {s}\n", .{case[1]}));
+    }
+    try expectFailure(arena, dir, &.{ "query", "none.db", "SELECT 1" }, "azito: none.db: no such file\n");
+}
+
+test "cli: query prints the rows before a value that cannot be computed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    // The third row has the smallest integer.
+    const sql = "SELECT id, abs(v) FROM \"values\" WHERE id BETWEEN 12 AND 15";
+    const result = try runAzito(arena_state.allocator(), dir, &.{ "query", "reserved-0.db", sql });
+    try testing.expectEqualStrings("12\t140737488355328\n13\t9223372036854775807\n", result.stdout);
+    try testing.expectEqualStrings("azito: reserved-0.db: the result of a function does not fit in a 64-bit integer\n", result.stderr);
+    try testing.expectEqual(Term{ .exited = 2 }, result.term);
+}
+
+test "cli: a row without a value for an expression default stops query only if the value is needed" {
+    try workspace.run(testing.allocator, testing.io, struct {
+        fn run(space: Workspace) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const bytes = try Io.Dir.cwd().readFileAlloc(space.io, "test/fixtures/reserved-0.db", arena, .limited(1024 * 1024));
+            const old = "people(name TEXT COLLATE NOCASE, age INT)";
+            const new = "people(name,age, t DEFAULT CURRENT_TIME )";
+            comptime std.debug.assert(old.len == new.len);
+            const start = std.mem.find(u8, bytes, old) orelse return error.TableNotFound;
+            bytes[start..][0..new.len].* = new.*;
+            try space.dir.writeFile(space.io, .{ .sub_path = "old.db", .data = bytes });
+            try expectFailure(arena, space.dir, &.{ "query", "old.db", "SELECT t FROM people" }, "azito: old.db: " ++ unsupported ++ "\n");
+            try testing.expectEqualStrings("30\tbob\n", try output(arena, space.dir, &.{ "query", "old.db", "SELECT age, name FROM people WHERE name = 'bob'" }));
+        }
+    }.run, .{});
+}
+
+test "cli: --help and the usage tell the form of query" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    const form = "azito query <file> \"<SQL>\"";
+    try testing.expect(std.mem.find(u8, try output(arena, dir, &.{"--help"}), form) != null);
+    const wrong = try runAzito(arena, dir, &.{ "query", "a.db" });
+    try testing.expectEqualStrings("", wrong.stdout);
+    try testing.expect(std.mem.startsWith(u8, wrong.stderr, "usage: azito "));
+    try testing.expect(std.mem.find(u8, wrong.stderr, form) != null);
+    try testing.expectEqual(Term{ .exited = 2 }, wrong.term);
 }
