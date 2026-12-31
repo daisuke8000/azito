@@ -513,6 +513,8 @@ pub const Parser = struct {
     /// The highest number of a variable so far.
     variable_count: u32 = 0,
     named_variables: std.ArrayList(Variables.Named) = .empty,
+    /// The numbers of `named_variables`, because a long text can use many names many times.
+    numbers_by_name: std.StringHashMapUnmanaged(u32) = .empty,
 
     /// An expression and the depth of its tree.
     pub const Operand = struct {
@@ -614,10 +616,13 @@ pub const Parser = struct {
             ':' => true,
             else => return error.Unsupported,
         };
-        if (is_named) if (self.variables().find(text)) |known| return known;
+        if (is_named) if (self.numbers_by_name.get(text)) |known| return known;
         const number = try variableNumber(text) orelse self.variable_count + 1;
         if (number > max_variable) return error.VariableOutOfRange;
-        if (is_named) try self.named_variables.append(self.arena, .{ .name = text, .number = number });
+        if (is_named) {
+            try self.named_variables.append(self.arena, .{ .name = text, .number = number });
+            try self.numbers_by_name.put(self.arena, text, number);
+        }
         self.variable_count = @max(self.variable_count, number);
         return number;
     }

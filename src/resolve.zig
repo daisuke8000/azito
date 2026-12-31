@@ -28,8 +28,23 @@ const Written = @import("sql_expression.zig").Expression;
 const testing = std.testing;
 const eqlName = std.ascii.eqlIgnoreCase;
 
+/// The most columns of the result, once each `*` is replaced by the columns of the table, and the most terms of an `ORDER BY`
+/// or a `GROUP BY`. This is the default limit of sqlite3.
+pub const max_columns = 2000;
+
+/// The most parts of all expressions of a statement together, if each use of a name or number of a column of the result
+/// counts as all parts of that column. A constant, a name, and an operator are one part each.
+///
+/// Without such names and numbers, a statement has no more parts than bytes, so one that is not longer than `query.max_len` never
+/// has too many. With them, a short text could stand for more than fits in memory. sqlite3 has no such limit.
+pub const max_parts = 1_000_000;
+
 /// The reasons to refuse a statement.
 pub const Error = Allocator.Error || error{
+    /// The result, the `ORDER BY`, or the `GROUP BY` has more than `max_columns`.
+    TooManyColumns,
+    /// The expressions have more than `max_parts`.
+    StatementTooLarge,
     /// There is no table with the name after `FROM`, or the table of a `t.*` is another one. The
     /// tables that sqlite3 has without a `CREATE`, such as `pragma_table_list`, count as unknown.
     UnknownTable,
@@ -199,6 +214,8 @@ pub const Query = struct {
         name: ?[]const u8,
         /// Whether there is an aggregate function in `expression`.
         has_aggregate: bool,
+        /// How many parts `expression` has, as `max_parts` counts them.
+        part_count: usize,
     };
 
     /// The table that the rows come from.
@@ -252,6 +269,7 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     const where = if (select.where) |*where| try resolver.expression(where) else null;
     resolver.allows_aggregate = true;
     resolver.allows_calls = true;
+    if (@max(select.order_by.len, select.group_by.len) > max_columns) return error.TooManyColumns;
     const order_by = try arena.alloc(Query.OrderTerm, select.order_by.len);
     for (order_by, select.order_by) |*term, *written| term.* = .{
         .expression = (try resolver.term(&written.expression, .order)).expression,
@@ -333,22 +351,39 @@ const Resolver = struct {
     allows_calls: bool = true,
     /// Set when there was an aggregate function.
     has_aggregate: bool = false,
+    /// How many parts there are so far, as `max_parts` counts them.
+    part_count: usize = 0,
+
+    fn addParts(self: *Resolver, count: usize) error{StatementTooLarge}!void {
+        // Neither is ever much more than `max_parts`, so the sum fits.
+        self.part_count += count;
+        if (self.part_count > max_parts) return error.StatementTooLarge;
+    }
 
     fn resultColumns(self: *Resolver, written: []const Select.Column) Error![]const Query.Column {
         var columns: std.ArrayList(Query.Column) = .empty;
         for (written) |*column| switch (column.*) {
             .value => |*value| {
+                if (columns.items.len == max_columns) return error.TooManyColumns;
                 self.has_aggregate = false;
+                const parts_before = self.part_count;
                 const resolved = try self.expression(&value.expression);
-                try columns.append(self.arena, .{ .expression = resolved, .name = value.alias, .has_aggregate = self.has_aggregate });
+                try columns.append(self.arena, .{
+                    .expression = resolved,
+                    .name = value.alias,
+                    .has_aggregate = self.has_aggregate,
+                    .part_count = self.part_count - parts_before,
+                });
             },
             .all, .all_of => {
                 const table = self.table orelse return if (column.* == .all) error.MissingTable else error.UnknownTable;
                 if (column.* == .all_of and !eqlName(column.all_of, self.table_name)) return error.UnknownTable;
+                if (table.definition.columns.len > max_columns - columns.items.len) return error.TooManyColumns;
                 for (table.definition.columns, 0..) |source, i| try columns.append(self.arena, .{
                     .expression = .{ .name = referenceTo(table.definition, i) },
                     .name = source.name,
                     .has_aggregate = false,
+                    .part_count = 1,
                 });
             },
         };
@@ -388,12 +423,15 @@ const Resolver = struct {
         return null;
     }
 
-    fn valueOf(self: *const Resolver, column: *const Query.Column) error{MisusedAlias}!*const Expression {
-        return if (column.has_aggregate and !self.allows_aggregate) error.MisusedAlias else &column.expression;
+    /// The expression that a name or number of a column of the result stands for. It counts for `max_parts` each time.
+    fn valueOf(self: *Resolver, column: *const Query.Column) error{ MisusedAlias, StatementTooLarge }!*const Expression {
+        if (column.has_aggregate and !self.allows_aggregate) return error.MisusedAlias;
+        try self.addParts(column.part_count);
+        return &column.expression;
     }
 
     /// Resolves a name inside an expression. Those of the table come first.
-    fn nameValue(self: *const Resolver, name: Name) Error!Expression {
+    fn nameValue(self: *Resolver, name: Name) Error!Expression {
         if (self.tableReference(name)) |reference| return .{ .name = reference };
         if (self.resultNamed(name)) |column| return .{ .name = .{ .alias = try self.valueOf(&self.columns[column]) } };
         if (name.table == null and name.column.quote == .none) {
@@ -416,6 +454,7 @@ const Resolver = struct {
     }
 
     fn expression(self: *Resolver, written: *const Written) Error!Expression {
+        try self.addParts(1);
         switch (written.*) {
             .null => return .null,
             .number => |digits| return .{ .number = digits },

@@ -1,7 +1,8 @@
-//! Tests with damaged fixtures and with injected failures. In both cases azito must not crash, must end within a fixed number of steps, and must leave nothing borrowed.
+//! Tests with damaged fixtures, with broken and very large statements, and with injected failures. In all cases azito must not crash, must end within a
+//! fixed number of steps or with limited memory, and must leave nothing borrowed.
 //!
-//! The damage depends only on the name of the fixture and the round number, so it is always the same.
-//! The number of damaged copies per fixture is small by default. Raise it with, for example, `zig build test-crash -Ddamage-rounds=1000`.
+//! The damage depends only on the name of the fixture and the round number, or on a seed, so it is always the same.
+//! The number of damaged copies per fixture, and of broken statements, is small by default. Raise it with, for example, `zig build test-crash -Ddamage-rounds=1000`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,6 +12,9 @@ const azito = @import("azito");
 const cli = @import("cli");
 const options = @import("options");
 const fixtures_tests = @import("oracle/fixtures_tests.zig");
+const oracle = @import("oracle/sqlite3.zig");
+const query_gen = @import("oracle/query_gen.zig");
+const query_tests = @import("oracle/query_tests.zig");
 const workspace = @import("oracle/workspace.zig");
 const Workspace = workspace.Workspace;
 const FaultStorage = azito.FaultStorage;
@@ -669,4 +673,775 @@ test "damage: any bytes split into tokens or are refused at a place inside them"
         counts.getPtr(try splitTokens(arena.allocator(), source)).* += 1;
     }
     for (counts.values) |count| try testing.expect(count > 1000);
+}
+
+/// Records the lock on a file that no other process uses. Only one can be used at a time.
+const WatchedLock = struct {
+    var vtable: Storage.VTable = undefined;
+    var level: Storage.LockLevel = undefined;
+
+    /// Returns a handle to the same thing as `file`. Only `file` needs to be closed.
+    fn wrap(file: Storage) Storage {
+        vtable = file.vtable.*;
+        vtable.lock = set;
+        vtable.unlock = set;
+        level = .none;
+        return .{ .ptr = file.ptr, .vtable = &vtable };
+    }
+
+    fn set(_: *anyopaque, wanted: Storage.LockLevel) Storage.Error!void {
+        level = wanted;
+    }
+};
+
+/// How a statement ended. Two that are equal gave the same rows, and then the same error if there was one.
+const Answer = struct {
+    refusal: ?anyerror = null,
+    rows: usize = 0,
+    /// Of all values.
+    hash: u64 = 0,
+
+    /// More rows than any table that is used here has.
+    const max_rows = 10_000;
+
+    /// Runs `sql` to its end or to its first error, and checks that the lock is held no longer than that.
+    fn of(db: *azito.Database, sql: []const u8) !Answer {
+        defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+        var answer: Answer = .{};
+        var rows = db.query(sql) catch |err| return answer.refuse(err);
+        defer rows.deinit();
+        try answer.take(&rows);
+        return answer;
+    }
+
+    /// Like `of`, but prepares the statement, gives a value to each variable, and runs it twice.
+    fn ofPrepared(db: *azito.Database, sql: []const u8) !Answer {
+        defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+        var answer: Answer = .{};
+        const statement = db.prepare(sql) catch |err| return answer.refuse(err);
+        defer statement.deinit();
+        for (0..2) |_| {
+            try testing.expectEqual(.none, WatchedLock.level);
+            for (1..statement.values.len + 1) |number| {
+                statement.bind(number, .{ .text = .{ .bytes = "1", .encoding = .utf8 } }) catch |err| return answer.refuse(err);
+            }
+            var rows = statement.query() catch |err| return answer.refuse(err);
+            defer rows.deinit();
+            try answer.take(&rows);
+        }
+        return answer;
+    }
+
+    fn take(self: *Answer, rows: *azito.query.Rows) !void {
+        var hasher: std.hash.Wyhash = .init(self.hash);
+        while (rows.next() catch |err| {
+            _ = try self.refuse(err);
+            // Asking again changes nothing.
+            return testing.expectError(err, rows.next());
+        }) |row| {
+            self.rows += 1;
+            if (self.rows > max_rows) return error.TooManyRows;
+            for (row) |value| {
+                hasher.update(@tagName(value));
+                switch (value) {
+                    .null => {},
+                    .integer => |integer| hasher.update(std.mem.asBytes(&integer)),
+                    .real => |real| hasher.update(std.mem.asBytes(&real)),
+                    .text => |text| hasher.update(text.bytes),
+                    .blob => |bytes| hasher.update(bytes),
+                }
+            }
+        }
+        self.hash = hasher.final();
+    }
+
+    /// The file is sound and there is enough memory, so only the statement can be a reason to refuse it.
+    fn refuse(self: *Answer, err: anyerror) !Answer {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InputOutput, error.NotADatabase, error.Corrupt, error.Busy, error.SchemaChanged => {
+                std.debug.print("unexpected error: {t}\n", .{err});
+                return error.UnexpectedError;
+            },
+            else => self.refusal = err,
+        }
+        return self.*;
+    }
+};
+
+/// A database that is open and whose allocations can be made to fail.
+const Target = struct {
+    sample: Sample,
+    failing: testing.FailingAllocator,
+    db: *azito.Database,
+
+    fn init(self: *Target, bytes: []const u8) !void {
+        try self.sample.init(bytes);
+        errdefer self.sample.deinit();
+        self.failing = .init(testing.allocator, .{ .resize_fail_index = 0 });
+        self.db = try .open(self.failing.allocator(), WatchedLock.wrap(self.sample.raw), .{});
+    }
+
+    fn deinit(self: *Target) void {
+        self.db.close();
+        self.sample.deinit();
+    }
+
+    const Way = enum { query, prepare };
+
+    fn run(self: *Target, way: Way, sql: []const u8) !Answer {
+        return switch (way) {
+            .query => .of(self.db, sql),
+            .prepare => .ofPrepared(self.db, sql),
+        };
+    }
+
+    const Measured = struct { answer: Answer, allocations: usize };
+
+    /// Runs `sql` without a failure, and checks that it gives the same answer twice and keeps no memory.
+    fn measure(self: *Target, way: Way, sql: []const u8) !Measured {
+        errdefer std.debug.print("{t}: {s}\n{X}\n", .{ way, sql, sql });
+        // The first time, pages can come into the cache, which stay there.
+        const answer = try self.run(way, sql);
+        const before_run = self.held();
+        const allocations_before = self.failing.alloc_index;
+        try testing.expectEqualDeep(answer, try self.run(way, sql));
+        try testing.expectEqual(before_run, self.held());
+        return .{ .answer = answer, .allocations = self.failing.alloc_index - allocations_before };
+    }
+
+    /// Runs `sql` with failing allocations from the one with this index on, counting from 0. Returns whether that gives
+    /// `error.OutOfMemory`. If not, the answer has to be the same, because `ArenaAllocator.reset` can go on without new memory.
+    fn failAllocation(self: *Target, way: Way, sql: []const u8, index: usize, expected: Answer) !bool {
+        errdefer std.debug.print("{t}, allocation {d} fails: {s}\n{X}\n", .{ way, index, sql, sql });
+        const before_run = self.held();
+        self.failing.has_induced_failure = false;
+        self.failing.fail_index = self.failing.alloc_index + index;
+        const result = self.run(way, sql);
+        self.failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(self.failing.has_induced_failure);
+        try testing.expectEqual(before_run, self.held());
+        if (result) |answer| {
+            try testing.expectEqualDeep(expected, answer);
+            return false;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            return true;
+        }
+    }
+
+    /// How many bytes are allocated now.
+    fn held(self: *const Target) usize {
+        return self.failing.allocated_bytes - self.failing.freed_bytes;
+    }
+};
+
+/// Words and signs that mean something in a statement.
+const sql_words = [_][]const u8{
+    "SELECT", "DISTINCT", "ALL",   "FROM",   "WHERE",  "GROUP BY", "HAVING", "ORDER BY", "LIMIT",         "OFFSET", "AS",                  "AND",   "OR",      "NOT",    "NULL", "IS",
+    "IN",     "BETWEEN",  "LIKE",  "GLOB",   "ESCAPE", "CASE",     "WHEN",   "THEN",     "ELSE",          "END",    "CAST",                "CAST(", "COLLATE", "nocase", "nope", "ISNULL",
+    "k",      "a",        "t1",    "rowid",  "z",      "*",        ",",      ".",        "(",             ")",      ";",                   "=",     "<",       "||",     "-",    "+",
+    "~",      "->",       "count", "count(", "max(",   "sum(",     "abs(",   "hex(",     "group_concat(", "0x1F",   "9223372036854775808", "1e999", "''",      "'",      "\"",   "x'00'",
+    "x'0",    "?",        "?2",    "?0",     ":a",     "@a",       "--",     "/*",       "*/",            "\x00",   "\xff",
+    "列",
+    "1",      "2",        "0",     "UNION",
+};
+
+/// Damages `sound` one to four times, mostly once. `other` is a statement that parts can come from.
+fn damageSql(arena: Allocator, random: std.Random, sound: []const u8, other: []const u8) ![]const u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(arena, sound);
+    for (0..if (random.boolean()) 1 else random.intRangeAtMost(usize, 1, 4)) |_| {
+        if (sql.items.len == 0) break;
+        const place = random.uintLessThan(usize, sql.items.len);
+        const token = pickToken(random, sql.items);
+        const token_len = token.end - token.start;
+        const Kind = enum { exchange, byte, bit, insert, remove, cut, word, drop, repeat, swap, borrow, join };
+        switch (if (random.boolean()) Kind.exchange else random.enumValue(Kind)) {
+            .byte => sql.items[place] = random.int(u8),
+            .bit => sql.items[place] ^= @as(u8, 1) << random.int(u3),
+            .insert => try sql.insert(arena, place, random.int(u8)),
+            .remove => try sql.replaceRange(arena, place, random.uintAtMost(usize, @min(20, sql.items.len - place)), ""),
+            .cut => sql.shrinkRetainingCapacity(place),
+            .word => {
+                const word = sql_words[random.uintLessThan(usize, sql_words.len)];
+                try sql.insertSlice(arena, token.start, try std.mem.concat(arena, u8, &.{ word, " " }));
+            },
+            // These keep the tokens whole, so that more of the statements can be read.
+            .drop => try sql.replaceRange(arena, token.start, token_len, ""),
+            .repeat => try sql.insertSlice(arena, token.end, try std.mem.concat(arena, u8, &.{ " ", sql.items[token.start..token.end] })),
+            .swap => {
+                const second = pickToken(random, sql.items);
+                if (second.start < token.end) continue;
+                const swapped = try std.mem.concat(arena, u8, &.{ sql.items[second.start..second.end], sql.items[token.end..second.start], sql.items[token.start..token.end] });
+                try sql.replaceRange(arena, token.start, second.end - token.start, swapped);
+            },
+            .borrow => {
+                const borrowed = pickToken(random, other);
+                try sql.replaceRange(arena, token.start, token_len, other[borrowed.start..borrowed.end]);
+            },
+            // Another token of the same kind, so that the grammar often stays right.
+            .exchange => for (0..8) |_| {
+                const candidate = pickToken(random, other);
+                if (kindOf(other, candidate) != kindOf(sql.items, token)) continue;
+                try sql.replaceRange(arena, token.start, token_len, other[candidate.start..candidate.end]);
+                break;
+            },
+            // The end of another statement.
+            .join => {
+                sql.shrinkRetainingCapacity(token.start);
+                try sql.appendSlice(arena, other[pickToken(random, other).start..]);
+            },
+        }
+    }
+    return sql.items;
+}
+
+const TokenKind = enum { none, keyword, name, value, sign };
+
+fn kindOf(source: []const u8, token: azito.sql_token.Span) TokenKind {
+    if (token.start == token.end) return .none;
+    const text = source[token.start..token.end];
+    return switch (text[0]) {
+        '0'...'9', '\'' => .value,
+        'A'...'Z' => .keyword,
+        'a'...'z', '"', '[', '`' => .name,
+        else => .sign,
+    };
+}
+
+/// One of the tokens before the first place that cannot be read. It is empty if there is none.
+fn pickToken(random: std.Random, source: []const u8) azito.sql_token.Span {
+    var tokenizer: azito.sql_token.Tokenizer = .{ .source = source };
+    var picked: azito.sql_token.Span = .{ .start = 0, .end = 0 };
+    var count: usize = 0;
+    while (tokenizer.next() catch null) |token| {
+        count += 1;
+        if (random.uintLessThan(usize, count) == 0) picked = .{ .start = token.start, .end = token.end };
+    }
+    return picked;
+}
+
+/// Statements on `t1`, which every script has, with what the random ones have too seldom or not at all.
+const fixed_statements = [_][]const u8{
+    "SELECT * FROM t1",
+    "SELECT k || (a || b) || 'x', upper(hex(a)), CAST(b AS TEXT) FROM t1 WHERE k || a LIKE '%1%' ESCAPE '!' OR a IS NOT NULL",
+    "SELECT DISTINCT a, replace(b, 'a', a) AS z FROM t1 ORDER BY z || a, k LIMIT 3 OFFSET 1",
+    "SELECT a, count(*), sum(k), total(b), avg(b), min(a), max(b), group_concat(a, '-'), count(DISTINCT b), group_concat(DISTINCT a) FROM t1",
+    "SELECT typeof(a) AS z, group_concat(b, a), max(a || b) FROM t1 GROUP BY z, b COLLATE nocase HAVING count(*) > 0 AND z <> 'x' ORDER BY max(b) DESC, z",
+    "SELECT DISTINCT count(DISTINCT a) FROM t1 GROUP BY b ORDER BY 1",
+    "SELECT a FROM t1 WHERE k IN (1, '2' || '', 3, ?1) AND a IN (a, ?2 || 'x', 1, 2) IS NOT NULL",
+    "SELECT ?1 || :name, a FROM t1 WHERE a > :name OR b BETWEEN ? AND ?1 || 'z' ORDER BY ? || a LIMIT ?1 || '0'",
+    "SELECT rowid, a FROM t1 WHERE (rowid IN (1, 3, '5' || '', 7) OR rowid > 20) AND rowid < 40 || '' ORDER BY rowid DESC",
+    "SELECT max(rowid), a || 'x' FROM t1 WHERE rowid < 9 || ''",
+    "SELECT rowid, count(*), a || b FROM t1 GROUP BY rowid, a || 'x' LIMIT 2",
+    "SELECT CASE a WHEN b || '' THEN 1 WHEN 2 THEN a || '1' ELSE coalesce(NULL, b, a) END, round(1.25, 1), quote(a), trim(b, a) FROM t1",
+    "SELECT abs(-9223372036854775808 + 0 * k) FROM t1",
+    "SELECT nope(a), \"no\"\"pe\" FROM t1",
+    "SELECT a FROM t1 WHERE 'open",
+    "SELECT 1 + x'00', 'it''s', [a b], ? FROM t1 GROUP",
+};
+
+test "damage: broken statements are answered or refused, and running out of memory in one is reported" {
+    try oracle.forEach(runBrokenStatements);
+}
+
+fn runBrokenStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var answered: usize = 0;
+    var rows: usize = 0;
+    var refusals: std.AutoArrayHashMapUnmanaged(anyerror, void) = .empty;
+    var refused: usize = 0;
+    for (0..options.damage_rounds) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        _ = arena_state.reset(.retain_capacity);
+        refusals = .empty;
+        const script = try query_gen.generate(arena, seed);
+        var target: Target = undefined;
+        try target.init(try createDatabase(arena, space, sqlite3, script.setup));
+        defer target.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        for (script.queries) |query| for (0..4) |_| {
+            const other = script.queries[random.uintLessThan(usize, script.queries.len)].sql;
+            const sql = try damageSql(arena, random, query.sql, other);
+            const way = random.enumValue(Target.Way);
+            const measured = try target.measure(way, sql);
+            rows += measured.answer.rows;
+            if (measured.answer.refusal) |err| {
+                refused += 1;
+                try refusals.put(arena, err, {});
+            } else answered += 1;
+            if (measured.allocations > 0) {
+                _ = try target.failAllocation(way, sql, random.uintLessThan(usize, measured.allocations), measured.answer);
+            }
+        };
+        // Not all for the same reason.
+        try testing.expect(refusals.count() > 5);
+    }
+    // Do not pass by breaking nothing, or by breaking everything.
+    try testing.expect(answered > 20 * options.damage_rounds);
+    try testing.expect(refused > 20 * options.damage_rounds);
+    try testing.expect(rows > 0);
+}
+
+/// Returns the content of a new file that sqlite3 makes with `sql`.
+fn createDatabase(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sql: []const u8) ![]const u8 {
+    const name = "statements.db";
+    space.dir.deleteFile(space.io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    };
+    try query_tests.create(arena, space, sqlite3, name, sql);
+    return space.dir.readFileAlloc(space.io, name, arena, .unlimited);
+}
+
+test "damage: every single failure of an allocation while a statement runs is reported without a leak or a lock" {
+    try oracle.forEach(runFailingStatements);
+}
+
+fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (0..3) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        _ = arena_state.reset(.retain_capacity);
+        const script = try query_gen.generate(arena, seed);
+        var target: Target = undefined;
+        try target.init(try createDatabase(arena, space, sqlite3, script.setup));
+        defer target.deinit();
+        var statements: std.ArrayList([]const u8) = .empty;
+        try statements.appendSlice(arena, &fixed_statements);
+        for (script.queries) |query| try statements.append(arena, query.sql);
+        for (statements.items) |sql| for (std.enums.values(Target.Way)) |way| {
+            const measured = try target.measure(way, sql);
+            try testing.expect(measured.allocations > 0);
+            var reported: usize = 0;
+            for (0..measured.allocations) |index| reported += @intFromBool(try target.failAllocation(way, sql, index, measured.answer));
+            try testing.expect(reported > 0);
+            // The same connection still gives the same answer.
+            try testing.expectEqualDeep(measured, try target.measure(way, sql));
+        };
+    }
+}
+
+test "damage: random bytes and random words are answered or refused as a statement" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, people_path, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var target: Target = undefined;
+    try target.init(bytes);
+    defer target.deinit();
+    var prng: std.Random.DefaultPrng = .init(options.damage_rounds);
+    const random = prng.random();
+    const Kind = enum { bytes, after_select, words, words_after_select };
+    var answered: std.EnumArray(Kind, usize) = .initFill(0);
+    var refused: std.EnumArray(Kind, usize) = .initFill(0);
+    for (0..1000 * options.damage_rounds) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        _ = arena_state.reset(.retain_capacity);
+        const kind = random.enumValue(Kind);
+        var sql: std.ArrayList(u8) = .empty;
+        if (kind == .after_select or kind == .words_after_select) try sql.appendSlice(arena, "SELECT ");
+        switch (kind) {
+            .bytes, .after_select => for (0..random.uintAtMost(usize, 30)) |_| try sql.append(arena, random.int(u8)),
+            .words, .words_after_select => for (0..random.uintAtMost(usize, 12)) |_| {
+                try sql.appendSlice(arena, sql_words[random.uintLessThan(usize, sql_words.len)]);
+                if (random.boolean()) try sql.append(arena, ' ');
+            },
+        }
+        const measured = try target.measure(random.enumValue(Target.Way), sql.items);
+        (if (measured.answer.refusal == null) &answered else &refused).getPtr(kind).* += 1;
+    }
+    for (refused.values) |count| try testing.expect(count > 100 * options.damage_rounds);
+    try testing.expect(answered.get(.words_after_select) > options.damage_rounds);
+}
+
+const people_path = "test/fixtures/reserved-0.db";
+
+/// The size of the stack that the main thread of a program usually has.
+const usual_stack_size = 8 * 1024 * 1024;
+
+/// Calls `function` in a thread with a usual stack. `zig build` gives its tests a larger one.
+fn withUsualStack(comptime function: fn () anyerror!void) !void {
+    var result: anyerror!void = {};
+    const thread: std.Thread = try .spawn(.{ .stack_size = usual_stack_size }, struct {
+        fn run(out: *anyerror!void) void {
+            out.* = function();
+        }
+    }.run, .{&result});
+    thread.join();
+    try result;
+}
+
+/// Runs large statements on the table `people` with a limit for the memory.
+const Bounded = struct {
+    /// No statement here is longer than about 250,000 bytes, unless it makes only a small tree.
+    const max_memory = 256 * 1024 * 1024;
+    const Limited = std.heap.DebugAllocator(.{ .enable_memory_limit = true, .stack_trace_frames = 0 });
+
+    limited: Limited,
+    sample: Sample,
+    db: *azito.Database,
+
+    /// `max_held` is that of `Database.Options`.
+    fn init(self: *Bounded, max_held: usize) !void {
+        const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, people_path, testing.allocator, .unlimited);
+        defer testing.allocator.free(bytes);
+        self.limited = .init;
+        self.limited.requested_memory_limit = max_memory;
+        try self.sample.init(bytes);
+        errdefer self.sample.deinit();
+        self.db = try .open(self.limited.allocator(), WatchedLock.wrap(self.sample.raw), .{ .max_held = max_held });
+    }
+
+    fn deinit(self: *Bounded) void {
+        self.db.close();
+        self.sample.deinit();
+        if (self.limited.deinit() == .leak) @panic("a statement left memory");
+    }
+
+    /// `expected` is null if the statement has an answer. Fails with `error.OutOfMemory` if it needs more than `max_memory`.
+    fn expect(self: *Bounded, expected: ?anyerror, sql: []const u8) !void {
+        errdefer std.debug.print("{d} bytes: {s} ... {s}\n", .{ sql.len, sql[0..@min(sql.len, 60)], sql[sql.len -| 60..] });
+        const answer: Answer = try .of(self.db, sql);
+        try testing.expectEqual(expected, answer.refusal);
+    }
+};
+
+/// `middle` with `before` and `after` around it `count` times, and then `head` and `tail` around that.
+fn nested(arena: Allocator, head: []const u8, before: []const u8, count: usize, middle: []const u8, after: []const u8, tail: []const u8) ![]const u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(arena, head);
+    for (0..count) |_| try sql.appendSlice(arena, before);
+    try sql.appendSlice(arena, middle);
+    for (0..count) |_| try sql.appendSlice(arena, after);
+    try sql.appendSlice(arena, tail);
+    return sql.items;
+}
+
+test "damage: long statements are answered or refused with limited memory" {
+    try withUsualStack(runLongStatements);
+}
+
+fn runLongStatements() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const max_len = azito.query.max_len;
+    // How many times a part is there, how the statement ends, and what is around the part.
+    for ([_]struct { usize, ?anyerror, []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        // Many items.
+        .{ 100_000, null, "SELECT 1 IN (", "1,", "1", "", ")" },
+        .{ 50_000, null, "SELECT name FROM people WHERE age IN (", "age,", "1", "", ")" },
+        .{ 50_000, null, "SELECT name FROM people WHERE rowid IN (", "1,", "2", "", ")" },
+        .{ 20_000, null, "SELECT 1 IN (", "abs(1),", "1", "", ")" },
+        .{ 20_000, error.VariableOutOfRange, "SELECT ", "?,?,", "?", "", "" },
+        .{ 10_000, null, "SELECT CASE 1 ", "WHEN 0 THEN 1 ", "", "", "END" },
+        .{ 1_001, error.WrongArgumentCount, "SELECT max(", "1,", "1", "", ")" },
+        .{ 50_000, error.WrongArgumentCount, "SELECT coalesce(", "1,", "1", "", ")" },
+        .{ 20_000, null, "SELECT count(*) IN (", "count(*),", "1", "", ") FROM people" },
+        // Many columns and terms.
+        .{ 1_999, null, "SELECT ", "1,", "1", "", "" },
+        .{ 2_000, error.TooManyColumns, "SELECT ", "1,", "1", "", "" },
+        .{ 100_000, error.TooManyColumns, "SELECT ", "1,", "1", "", "" },
+        .{ 100_000, error.TooManyColumns, "SELECT ", "*,", "*", "", " FROM people" },
+        .{ 1_999, null, "SELECT name FROM people ORDER BY ", "age,", "age", "", "" },
+        .{ 50_000, error.TooManyColumns, "SELECT name FROM people ORDER BY ", "1,", "1", "", "" },
+        .{ 1_999, null, "SELECT name FROM people GROUP BY ", "1,", "1", "", "" },
+        .{ 50_000, error.TooManyColumns, "SELECT name FROM people GROUP BY ", "1,", "1", "", "" },
+        // One long token, and tokens that make no tree.
+        .{ max_len - 9, null, "SELECT '", "a", "", "", "'" },
+        .{ max_len - 8, error.StatementTooLong, "SELECT '", "a", "", "", "'" },
+        .{ max_len - 9, error.UnknownColumn, "SELECT \"", "a", "", "", "\"" },
+        .{ max_len - 8, null, "SELECT 1", " ", "", "", "" },
+        .{ max_len - 1, error.NotOneStatement, "", ";", ";", "", "" },
+        .{ 50_000_000, error.StatementTooLong, "SELECT ", "1,", "1", "", "" },
+        .{ 300_000, error.Syntax, "SELECT ", "(", "", "", "" },
+        .{ 300_000, null, "SELECT ", "(", "1", ")", "" },
+        .{ 100_000, error.Syntax, "SELECT ", "f(", "", "", "" },
+        .{ 50_000, error.Syntax, "SELECT ", "CASE WHEN ", "", "", "" },
+        // A name that stands for a large expression many times.
+        .{ 100_000, error.StatementTooLarge, "SELECT 1 IN (1,2,3,4,5,6,7,8,9,10,11,12) AS z FROM people WHERE 1 IN (", "z,", "z", "", ")" },
+        .{ 100_000, error.StatementTooLarge, "SELECT 1 IN (1,2,3,4,5,6,7,8,9,10,11,12) AS z FROM people GROUP BY age HAVING age IN (", "z,", "z", "", ")" },
+        .{ 20_000, null, "SELECT 1 IN (1,2,3,4,5,6,7,8,9,10,11,12) AS z FROM people WHERE 1 IN (", "z,", "z", "", ")" },
+    }) |case| {
+        const count, const expected, const head, const before, const middle, const after, const tail = case;
+        _ = arena_state.reset(.free_all);
+        try bounded.expect(expected, try nested(arena_state.allocator(), head, before, count, middle, after, tail));
+    }
+
+    // Many names of variables, each of them many times.
+    _ = arena_state.reset(.free_all);
+    var names: std.ArrayList(u8) = .empty;
+    try names.appendSlice(arena_state.allocator(), "SELECT 1 IN (1");
+    for (0..60_000) |i| try names.print(arena_state.allocator(), ",:v{d}", .{i % 20_000});
+    try names.append(arena_state.allocator(), ')');
+    try bounded.expect(null, names.items);
+
+    // Conditions beside a long list of rowids, which are not all in one range.
+    _ = arena_state.reset(.free_all);
+    var list: std.ArrayList(u8) = .empty;
+    for (0..20_000) |i| try list.print(arena_state.allocator(), "{d},", .{2 * i + 100});
+    for ([_][2][]const u8{ .{ " AND rowid > 0", "" }, .{ " AND (rowid = 1", ")" }, .{ " OR rowid = 9", "" } }) |form| {
+        const start = try std.mem.concat(arena_state.allocator(), u8, &.{ "rowid IN (", list.items, "1)" });
+        const deep = try nested(arena_state.allocator(), start, form[0], 900, "", form[1], "");
+        try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT name FROM people WHERE ", deep }));
+        try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT name FROM people WHERE rowid = 7 OR (", deep, ")" }));
+    }
+}
+
+test "damage: a long text that is computed many times is not kept each time" {
+    try withUsualStack(runLongTexts);
+}
+
+fn runLongTexts() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    // Every value that is computed here has this text in it.
+    const text = try nested(arena_state.allocator(), "", "x", 100_000, "", "", "");
+    const of_text = try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT '", text, "' AS z FROM people " });
+    // Each part needs a long text, but not for longer than it takes to compute the part.
+    for ([_]struct { []const u8, []const u8, usize, []const u8, []const u8, []const u8 }{
+        .{ "'x'", "||z", 900, "", "", " IS NOT NULL" },
+        // Calls inside of calls.
+        .{ "length(", "upper(", 900, "z", ")", ")" },
+        .{ "length(", "replace(replace(", 450, "z", ", 'x', 'y'), 'y', 'x')", ")" },
+        .{ "length(", "CAST(trim(", 450, "name||z", ") AS TEXT)", ")" },
+        .{ "length(", "coalesce(NULL, 'x'||", 450, "z", ")", ")" },
+        .{ "", "name||z = (", 900, "1", ")", " IS NOT NULL" },
+        // Lists and branches.
+        .{ "1 IN (", "name||z, ", 20_000, "1", "", ")" },
+        .{ "1 IN (", "'x'||z, ", 5_000, "1", "", ")" },
+        .{ "1 IN (", "upper(name||z), ", 3_000, "1", "", ")" },
+        .{ "CASE ", "WHEN name||z = 1 THEN 0 ", 10_000, "", "", "ELSE 1 END" },
+        .{ "CASE 1 ", "WHEN name||z THEN 0 ", 3_000, "", "", "ELSE 1 END" },
+        .{ "", "CASE name||z WHEN 1 THEN 0 ELSE ", 900, "1", " END", "" },
+        .{ "coalesce(", "nullif(name||z, name||z), ", 999, "1", "", ")" },
+        .{ "max(", "name||z, ", 999, "1", "", ") IS NOT NULL" },
+        .{ "(1", " AND name||z IS NOT NULL", 900, "", "", ") IS TRUE" },
+        .{ "", "name||z NOT LIKE 'a' AND ", 900, "1", "", "" },
+        // Values that the rowid is compared with.
+        .{ "rowid IN (", "'1'||z, ", 5_000, "1", "", ")" },
+        .{ "(rowid = 1", " OR rowid = '1'||z", 900, "", "", ")" },
+    }) |case| {
+        const start, const before, const count, const middle, const after, const tail = case;
+        const condition = try nested(arena_state.allocator(), start, before, count, middle, after, tail);
+        try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ of_text, "WHERE rowid = 1 AND ", condition }));
+    }
+    // The other clauses compute their expressions in the same way.
+    const list = try nested(arena_state.allocator(), "1 IN (", "name||z, ", 3_000, "1", "", ")");
+    for ([_][]const []const u8{
+        &.{ of_text, "WHERE rowid = 1 ORDER BY ", list },
+        &.{ of_text, "WHERE rowid = 1 GROUP BY name, ", list, " HAVING ", list, " ORDER BY sum(", list, ")" },
+    }) |parts| try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, parts));
+    // Each function needs another text.
+    var calls: std.ArrayList(u8) = .empty;
+    try calls.appendSlice(arena_state.allocator(), of_text);
+    try calls.appendSlice(arena_state.allocator(), "GROUP BY 1 + 1 HAVING 1 IN (1");
+    for (0..2_000) |i| try calls.print(arena_state.allocator(), ", sum(name||z||{d})", .{i});
+    try calls.append(arena_state.allocator(), ')');
+    try bounded.expect(null, calls.items);
+}
+
+test "damage: long texts that are kept from one row to the next are refused above a limit" {
+    try withUsualStack(runKeptTexts);
+}
+
+fn runKeptTexts() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bounded: Bounded = undefined;
+    // `Bounded` has room for the rest: what an arena allocates before it is needed, and the trees.
+    try bounded.init(16 * 1024 * 1024);
+    defer bounded.deinit();
+    // The table has four rows. This makes 256 KiB, 4 MiB, and 32 MiB for each of them.
+    const small = try nested(arena, "", "hex(", 17, "'xx'", ")", "");
+    const large = try nested(arena, "", "hex(", 21, "'xx'", ")", "");
+    const too_large = try nested(arena, "", "hex(", 24, "'xx'", ")", "");
+    // The same with a long text in the statement and many places that use it.
+    const text = try nested(arena, "'", "x", 100_000, "", "", "'");
+    const z = try std.mem.concat(arena, u8, &.{ "SELECT ", text, " AS z FROM people " });
+    var columns: std.ArrayList(u8) = .empty;
+    var maxima: std.ArrayList(u8) = .empty;
+    var joined: std.ArrayList(u8) = .empty;
+    var different: std.ArrayList(u8) = .empty;
+    var extremes: std.ArrayList(u8) = .empty;
+    for (0..700) |i| {
+        if (i < 60) try columns.print(arena, ", upper(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(name || 'xxxxxxx'))))))))))))))", .{});
+        try maxima.print(arena, ", max(name||z||{d})", .{i});
+        try joined.print(arena, ", group_concat(z||{d})", .{i});
+        try different.print(arena, ", count(DISTINCT name||z||{d})", .{i});
+        try extremes.print(arena, ", min(z||{d})", .{i});
+    }
+    for ([_]struct { ?anyerror, []const []const u8 }{
+        .{ null, &.{ "SELECT ", small, " FROM people ORDER BY age" } },
+        .{ null, &.{ "SELECT DISTINCT name || ", small, " FROM people" } },
+        .{ null, &.{ "SELECT count(*) FROM people GROUP BY name || ", small } },
+        .{ null, &.{ "SELECT max(", small, "), group_concat(", small, "), count(DISTINCT name || ", small, ") FROM people" } },
+        // Without anything that is kept, only the values of one row count.
+        .{ null, &.{ "SELECT ", large, " FROM people" } },
+        .{ null, &.{ "SELECT name FROM people WHERE ", large, " <> name" } },
+        .{ error.TooBig, &.{ "SELECT ", too_large, " FROM people" } },
+
+        .{ error.TooBig, &.{ "SELECT ", large, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT name FROM people ORDER BY name || ", large } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT name || ", large, " FROM people" } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT name || ", large, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT count(*) FROM people GROUP BY name || ", large } },
+        .{ error.TooBig, &.{ "SELECT group_concat(", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT max(", large, "), min(", large, "), max(name || ", large, "), min(name || ", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT count(DISTINCT name || ", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT name, max(", large, ") FROM people GROUP BY name || rowid" } },
+        // With a limit, only the rows that are given are kept.
+        .{ null, &.{ "SELECT ", large, " FROM people ORDER BY age LIMIT 1" } },
+
+        .{ null, &.{ "SELECT 1", columns.items, " FROM people" } },
+        .{ error.TooBig, &.{ "SELECT 1", columns.items, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT 1", columns.items, " FROM people" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", maxima.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", joined.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", different.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY rowid + 0 HAVING 1 IN (1", extremes.items, ")" } },
+    }) |case| {
+        try bounded.expect(case[0], try std.mem.concat(arena, u8, case[1]));
+        // Nothing of it is left, so the next statement has the whole limit again.
+        try bounded.expect(null, "SELECT DISTINCT name, count(*) FROM people GROUP BY name ORDER BY age");
+    }
+}
+
+test "damage: the rows of every table can be kept as they are, however small the limit is" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rows: usize = 0;
+    for (try fixtures_tests.listFixtures(arena)) |fixture| {
+        errdefer std.debug.print("{s}.db\n", .{fixture.name});
+        rows += try expectKept(arena, try fixture.read(arena, "db"));
+    }
+    try testing.expect(rows > 1000);
+}
+
+test "damage: long values of many rows can be kept as they are, however small the limit is" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // 150 groups with two rows each. The values take about 3 MB.
+            const bytes = try createDatabase(arena, space, sqlite3,
+                \\CREATE TABLE t(a INT, first TEXT, second BLOB, z TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                \\INSERT INTO t SELECT i % 150, i || hex(zeroblob(1500)), zeroblob(4000), hex(zeroblob(2000)) || i FROM n;
+            );
+            try testing.expect(try expectKept(arena, bytes) > 1000);
+        }
+    }.run);
+}
+
+/// Checks that statements which keep the rows of the tables in `bytes`, but compute nothing from them, have the same answer with a small
+/// limit as with the usual one. Returns how many rows they gave.
+fn expectKept(arena: Allocator, bytes: []const u8) !usize {
+    var sample: Sample = undefined;
+    try sample.init(bytes);
+    defer sample.deinit();
+    const file = WatchedLock.wrap(sample.raw);
+    const db: *azito.Database = try .open(testing.allocator, file, .{});
+    defer db.close();
+    // Room for what is there before the first row, such as the first step in which a list grows. That depends on the CPU.
+    const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 16 * 1024 });
+    defer small.close();
+    var rows: usize = 0;
+    for (try db.entries()) |entry| {
+        if (entry.object != .table) continue;
+        const columns = (try db.table(entry.name)).columns();
+        for ([_][]const u8{
+            "SELECT * FROM \"{t}\" ORDER BY \"{z}\" DESC, \"{a}\"",
+            "SELECT DISTINCT * FROM \"{t}\"",
+            "SELECT DISTINCT * FROM \"{t}\" ORDER BY \"{z}\"",
+            "SELECT \"{a}\", \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\", \"{z}\"",
+            "SELECT max(\"{z}\"), min(\"{a}\"), group_concat(\"{z}\"), count(DISTINCT \"{z}\") FROM \"{t}\"",
+            // Columns that are neither a key nor in a function. With a `max`, a group takes them from more than one row.
+            "SELECT \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\"",
+            "SELECT \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\" ORDER BY count(*) DESC, \"{a}\"",
+            "SELECT *, count(*) FROM \"{t}\" GROUP BY \"{a}\"",
+            "SELECT DISTINCT *, count(*) FROM \"{t}\" GROUP BY \"{a}\" ORDER BY \"{z}\" DESC, \"{a}\"",
+            "SELECT *, max(\"{z}\") FROM \"{t}\" GROUP BY \"{a}\" HAVING \"{z}\" IS NOT 5 ORDER BY \"{z}\"",
+            "SELECT *, max(\"{z}\") FROM \"{t}\"",
+        }) |form| {
+            var sql: []const u8 = form;
+            for ([_][]const u8{ "{t}", "{a}", "{z}" }, [_][]const u8{ entry.name, columns[0].name, columns[columns.len - 1].name }) |mark, name| {
+                sql = try std.mem.replaceOwned(u8, arena, sql, mark, name);
+            }
+            errdefer std.debug.print("{s}\n", .{sql});
+            const expected: Answer = try .of(db, sql);
+            // UTF-16 is not supported.
+            if (expected.refusal) |err| try testing.expectEqual(error.Unsupported, err);
+            rows += expected.rows;
+            try testing.expectEqualDeep(expected, try Answer.of(small, sql));
+        }
+    }
+    return rows;
+}
+
+test "damage: the deepest statements are answered with a usual stack, and deeper ones are refused" {
+    try withUsualStack(runDeepStatements);
+}
+
+fn runDeepStatements() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const max_depth = azito.sql_expression.max_depth;
+    // Each of them adds 1 to the depth.
+    for ([_][2][]const u8{
+        .{ "NOT ", "" },               .{ "- ", "" },                      .{ "~", "" },                     .{ "", " + 1" },                         .{ "1 + (", ")" },
+        .{ "", " || 'x'" },            .{ "'x' || (", ")" },               .{ "", " AND 1.5" },              .{ "1.5 AND (", ")" },                   .{ "", " OR 0.0" },
+        .{ "", " = 1" },               .{ "", " IS 1" },                   .{ "", " IS TRUE" },              .{ "", " ISNULL" },                      .{ "", " COLLATE nocase" },
+        .{ "CAST(", " AS TEXT)" },     .{ "", " LIKE 1" },                 .{ "1 LIKE 2 ESCAPE (", ")" },    .{ "abs(", ")" },                        .{ "max(1, ", ", 2)" },
+        .{ "coalesce(NULL, ", ")" },   .{ "", " IN (1, 2)" },              .{ "1 IN (2, ", ")" },            .{ "", " IN ()" },                       .{ "", " BETWEEN 0 AND 1" },
+        .{ "1 BETWEEN 0 AND (", ")" }, .{ "CASE ", " WHEN 1 THEN 2 END" }, .{ "CASE WHEN ", " THEN 2 END" }, .{ "CASE WHEN 0 THEN 1 ELSE ", " END" },
+    }) |form| {
+        errdefer std.debug.print("{s}1{s}\n", .{ form[0], form[1] });
+        _ = arena_state.reset(.retain_capacity);
+        // Below `z`, there is another tree that is as deep.
+        const of_table = try nested(arena, "SELECT ", form[0], max_depth - 1, "age", form[1], " AS z FROM people");
+        const again = try nested(arena, "(", form[0], max_depth - 2, "z", form[1], ")");
+        const total = try nested(arena, "sum(", form[0], max_depth - 3, "age", form[1], ")");
+        const too_deep = try nested(arena, "SELECT ", form[0], max_depth, "1", form[1], "");
+        for ([_][]const []const u8{
+            &.{of_table},
+            &.{ of_table, " WHERE ", again },
+            &.{ of_table, " WHERE rowid = ", "1 AND ", again },
+            &.{ of_table, " ORDER BY ", again, ", ", again },
+            &.{ of_table, " GROUP BY z, ", again },
+            &.{ of_table, " GROUP BY z HAVING ", again, " AND ", again },
+            &.{ "SELECT DISTINCT ", total, ", ", total, " FROM people GROUP BY name HAVING ", total, " IS NOT NULL ORDER BY ", total },
+        }) |parts| {
+            const sql = try std.mem.concat(arena, u8, parts);
+            const answer: Answer = try .of(bounded.db, sql);
+            errdefer std.debug.print("{t}: {s}\n", .{ answer.refusal orelse error.None, sql[0..@min(sql.len, 40)] });
+            // The values of some of them are refused, but not the statement for its size.
+            if (answer.refusal) |err| switch (err) {
+                error.IntegerOverflow, error.InvalidEscape => {},
+                else => return error.UnexpectedError,
+            };
+        }
+        try bounded.expect(error.TooDeep, too_deep);
+        try bounded.expect(error.TooDeep, try nested(arena, "SELECT 1 LIMIT ", form[0], max_depth - 1, "1", form[1], ""));
+    }
 }

@@ -125,14 +125,14 @@ pub const Known = struct {
 };
 
 /// Computes the last `rowid = value`. Returns null if there is none.
-pub fn knownValue(arena: Allocator, searches: []const Search) evaluate.Error!?Known {
+pub fn knownValue(memory: *evaluate.Memory, searches: []const Search) evaluate.Error!?Known {
     const search = &searches[lastEqual(searches) orelse return null];
     const value = switch (search.set) {
         .comparison => |*comparison| &comparison.value,
         .in => |items| &items[0],
         .both, .either => unreachable, // These are of another kind.
     };
-    return .{ .condition = search.condition, .value = try convert.applyAffinity(arena, try evaluate.evaluate(arena, value, &.{}), .numeric) };
+    return .{ .condition = search.condition, .value = try convert.applyAffinity(memory.uncounted(), try evaluate.evaluate(memory, value, &.{}), .numeric) };
 }
 
 fn lastEqual(searches: []const Search) ?usize {
@@ -206,28 +206,39 @@ pub const Set = union(enum) {
     }
 
     /// Computes the values and returns the rowids in ascending order. There is at least one other rowid between any
-    /// two ranges.
-    pub fn ranges(self: Set, arena: Allocator) evaluate.Error![]const Range {
+    /// two ranges. Nothing stays in `memory`. The caller frees the result with `gpa`. A set can be
+    /// deep with a long list at its end, so the ranges of its parts are not kept.
+    pub fn ranges(self: Set, gpa: Allocator, memory: *evaluate.Memory) evaluate.Error![]const Range {
         switch (self) {
             .comparison => |*comparison| {
-                const range = try compared(arena, comparison.operator, try evaluate.evaluate(arena, &comparison.value, &.{}));
-                return if (range) |found| arena.dupe(Range, &.{found}) else &.{};
+                const range = try computed(memory, comparison.operator, &comparison.value);
+                return gpa.dupe(Range, if (range) |found| &.{found} else &.{});
             },
             .in => |items| {
-                var found: std.ArrayList(Range) = try .initCapacity(arena, items.len);
+                var found: std.ArrayList(Range) = try .initCapacity(gpa, items.len);
+                errdefer found.deinit(gpa);
                 for (items) |*item| {
-                    if (try compared(arena, .equal, try evaluate.evaluate(arena, item, &.{}))) |range| found.appendAssumeCapacity(range);
+                    if (try computed(memory, .equal, item)) |range| found.appendAssumeCapacity(range);
                 }
-                return merge(found.items);
+                return merge(gpa, &found);
             },
-            .both => |sides| return intersect(arena, try sides[0].ranges(arena), try sides[1].ranges(arena)),
-            .either => |sides| {
-                const left = try sides[0].ranges(arena);
-                return merge(try std.mem.concat(arena, Range, &.{ left, try sides[1].ranges(arena) }));
+            .both, .either => |sides| {
+                const left = try sides[0].ranges(gpa, memory);
+                defer gpa.free(left);
+                const right = try sides[1].ranges(gpa, memory);
+                defer gpa.free(right);
+                return if (self == .both) intersect(gpa, left, right) else unite(gpa, left, right);
             },
         }
     }
 };
+
+/// `compared` with the value of `expression`. Nothing stays in `memory`.
+fn computed(memory: *evaluate.Memory, operator: Comparison, expression: *const Expression) evaluate.Error!?Range {
+    var inner = memory.inner();
+    defer inner.deinit();
+    return compared(inner.uncounted(), operator, try evaluate.evaluate(&inner, expression, &.{}));
+}
 
 /// The rowids for which `rowid operator value` is true. They always follow each other. Returns null if there are none.
 ///
@@ -269,9 +280,19 @@ fn lastAtMost(number: Value) ?i64 {
     };
 }
 
-/// Sorts `ranges`, and joins those with no other rowid between them.
-fn merge(ranges: []Range) []const Range {
-    if (ranges.len == 0) return ranges;
+/// The rowids that are in one of the two. The caller frees the result.
+fn unite(gpa: Allocator, a: []const Range, b: []const Range) Allocator.Error![]const Range {
+    var all: std.ArrayList(Range) = try .initCapacity(gpa, a.len + b.len);
+    errdefer all.deinit(gpa);
+    all.appendSliceAssumeCapacity(a);
+    all.appendSliceAssumeCapacity(b);
+    return merge(gpa, &all);
+}
+
+/// Sorts the ranges of `list`, and joins those with no other rowid between them. Takes the memory of `list` if there is no error.
+fn merge(gpa: Allocator, list: *std.ArrayList(Range)) Allocator.Error![]const Range {
+    const ranges = list.items;
+    if (ranges.len == 0) return list.toOwnedSlice(gpa);
     std.mem.sortUnstable(Range, ranges, {}, struct {
         fn isBefore(_: void, a: Range, b: Range) bool {
             return a.first < b.first;
@@ -287,21 +308,23 @@ fn merge(ranges: []Range) []const Range {
             len += 1;
         }
     }
-    return ranges[0..len];
+    list.shrinkRetainingCapacity(len);
+    return list.toOwnedSlice(gpa);
 }
 
-/// The rowids that are in both. `a` and `b` are in the form that `Set.ranges` returns, and so is the result.
-pub fn intersect(arena: Allocator, a: []const Range, b: []const Range) Allocator.Error![]const Range {
+/// The rowids that are in both. `a` and `b` are in the form that `Set.ranges` returns, and so is the result. The caller frees it.
+pub fn intersect(gpa: Allocator, a: []const Range, b: []const Range) Allocator.Error![]const Range {
     var shared: std.ArrayList(Range) = .empty;
+    errdefer shared.deinit(gpa);
     var i: usize = 0;
     var j: usize = 0;
     while (i < a.len and j < b.len) {
         const first = @max(a[i].first, b[j].first);
         const last = @min(a[i].last, b[j].last);
-        if (first <= last) try shared.append(arena, .{ .first = first, .last = last });
+        if (first <= last) try shared.append(gpa, .{ .first = first, .last = last });
         if (a[i].last < b[j].last) i += 1 else j += 1;
     }
-    return shared.items;
+    return shared.toOwnedSlice(gpa);
 }
 
 const Finder = struct {
@@ -317,43 +340,56 @@ const Finder = struct {
     };
 
     /// Returns null if the condition says nothing about the rowid. A tree can be deep and this calls itself, so the
-    /// work for the leaves is left to others.
-    fn find(self: Finder, condition: *const Resolved) Allocator.Error!?Found {
+    /// result is in the arena and not on the stack, and all other work is left to others.
+    fn find(self: Finder, condition: *const Resolved) Allocator.Error!?*const Found {
         const inner = resolve.withoutCollate(condition);
         switch (inner.*) {
-            .binary => |*binary| switch (binary.operator) {
-                .@"and" => return self.join(.both, try self.find(binary.left), try self.find(binary.right)),
-                .@"or" => return self.join(.either, try self.find(binary.left), try self.find(binary.right)),
-                else => return exact(try self.comparison(binary)),
+            .binary => |*binary| {
+                if (binary.operator != .@"and" and binary.operator != .@"or") return self.findComparison(binary);
+                const left = try self.find(binary.left);
+                const right = try self.find(binary.right);
+                return self.join(if (binary.operator == .@"and") .both else .either, left, right);
             },
-            .between => |*between| {
-                const lower, const upper = try self.ends(between);
-                return self.join(.both, exact(lower), exact(upper));
-            },
-            .in => |*in| return exact(try self.list(in)),
+            .between => |*between| return self.findBetween(between),
+            .in => |*in| return self.exact(try self.list(in)),
             else => return null,
         }
     }
 
-    fn exact(set: ?Set) ?Found {
-        return .{ .set = set orelse return null, .is_exact = true };
+    fn findComparison(self: Finder, binary: *const Resolved.Binary) Allocator.Error!?*const Found {
+        return self.exact(try self.comparison(binary));
     }
 
-    fn join(self: Finder, operator: enum { both, either }, left: ?Found, right: ?Found) Allocator.Error!?Found {
+    fn findBetween(self: Finder, between: *const Resolved.Between) Allocator.Error!?*const Found {
+        const lower, const upper = try self.ends(between);
+        return self.join(.both, try self.exact(lower), try self.exact(upper));
+    }
+
+    fn exact(self: Finder, set: ?Set) Allocator.Error!?*const Found {
+        return self.keep(.{ .set = set orelse return null, .is_exact = true });
+    }
+
+    fn keep(self: Finder, found: Found) Allocator.Error!*const Found {
+        const created = try self.arena.create(Found);
+        created.* = found;
+        return created;
+    }
+
+    fn join(self: Finder, operator: enum { both, either }, left: ?*const Found, right: ?*const Found) Allocator.Error!?*const Found {
         if (left == null or right == null) {
             if (operator == .either) return null;
             const only = left orelse right orelse return null;
-            return .{ .set = only.set, .is_exact = false };
+            return self.keep(.{ .set = only.set, .is_exact = false });
         }
         const sides = try self.arena.create([2]Set);
         sides.* = .{ left.?.set, right.?.set };
-        return .{
+        return self.keep(.{
             .set = switch (operator) {
                 .both => .{ .both = sides },
                 .either => .{ .either = sides },
             },
             .is_exact = left.?.is_exact and right.?.is_exact,
-        };
+        });
     }
 
     fn comparison(self: Finder, binary: *const Resolved.Binary) Allocator.Error!?Set {
@@ -408,9 +444,12 @@ const Finder = struct {
 };
 
 fn expectRanges(expected: []const Range, set: Set) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqualDeep(expected, try set.ranges(arena.allocator()));
+    var budget: evaluate.Budget = .{ .gpa = testing.allocator };
+    var memory: evaluate.Memory = .init(&budget);
+    defer memory.deinit();
+    const ranges = try set.ranges(testing.allocator, &memory);
+    defer testing.allocator.free(ranges);
+    try testing.expectEqualDeep(expected, ranges);
 }
 
 test "rowid_range: a range has the rowids for which the comparison is true" {
@@ -452,6 +491,31 @@ test "rowid_range: sets are sorted, joined, and cut" {
     const edges: Set = .{ .in = &.{ .{ .constant = .{ .integer = max_rowid } }, .{ .constant = .{ .integer = max_rowid - 1 } }, .{ .constant = .{ .integer = min_rowid } } } };
     try expectRanges(&.{ .{ .first = min_rowid, .last = min_rowid }, .{ .first = max_rowid - 1, .last = max_rowid } }, edges);
     try expectRanges(&.{ .{ .first = min_rowid, .last = 5 }, .{ .first = max_rowid - 1, .last = max_rowid } }, .{ .either = &.{ edges, to } });
+}
+
+test "rowid_range: a long list below many conditions is not kept once for each of them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const items = try arena.alloc(Expression, 1000);
+    for (items, 0..) |*item, i| item.* = .{ .constant = .{ .integer = @intCast(2 * i) } };
+    const from: Set = .{ .comparison = .{ .operator = .greater_equal, .value = .{ .constant = .{ .integer = 0 } } } };
+    const one: Set = .{ .comparison = .{ .operator = .equal, .value = .{ .constant = .{ .integer = 0 } } } };
+    var set: Set = .{ .in = items };
+    for (0..1000) |i| {
+        const sides = try arena.create([2]Set);
+        sides.* = .{ set, if (i % 2 == 0) from else one };
+        set = if (i % 2 == 0) .{ .both = sides } else .{ .either = sides };
+    }
+    var debug: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer testing.expect(debug.deinit() == .ok) catch @panic("a list was not freed");
+    debug.requested_memory_limit = 20 * items.len * @sizeOf(Range);
+    var budget: evaluate.Budget = .{ .gpa = testing.allocator };
+    var memory: evaluate.Memory = .init(&budget);
+    defer memory.deinit();
+    const ranges = try set.ranges(debug.allocator(), &memory);
+    defer debug.allocator().free(ranges);
+    try testing.expectEqual(items.len, ranges.len);
 }
 
 test "rowid_range: the timing follows the condition that sqlite3 looks for rows with" {

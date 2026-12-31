@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Budget = @import("evaluate.zig").Budget;
 const Column = @import("create_table.zig").Column;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
@@ -60,6 +61,7 @@ pub const Database = struct {
     gpa: Allocator,
     file: Storage,
     cache_pages: usize,
+    max_held: usize,
     /// null for a file of size 0.
     contents: ?Contents = null,
     /// Every list that was read. The last one is the current list. There is none if the file had
@@ -85,6 +87,10 @@ pub const Database = struct {
         /// reads a large row. If there is not enough room, moving or reading gives
         /// `error.CacheFull`.
         cache_pages: usize = 256,
+        /// The most bytes that the values of a running statement take at any one time, before it is refused with
+        /// `error.TooBig`: those that are computed for a row, and those that an `ORDER BY`, `DISTINCT`, `GROUP BY`, or
+        /// aggregate function keeps. If it keeps some, each value that it reads from the table adds to this.
+        max_held: usize = @import("evaluate.zig").max_held,
         /// If given, what was learned while opening is written here, even on failure. Not used
         /// after `open` returns. When opening fails, `mayRaceWithWal` cannot be asked, so this is
         /// where to find out that a race with the WAL may be the reason.
@@ -125,7 +131,7 @@ pub const Database = struct {
         if (options.report) |report| report.* = .{};
         const self = try gpa.create(Database);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .file = file, .cache_pages = options.cache_pages };
+        self.* = .{ .gpa = gpa, .file = file, .cache_pages = options.cache_pages, .max_held = options.max_held };
         errdefer self.schemas.deinit(gpa);
         defer if (options.report) |report| {
             report.* = self.last_report;
@@ -300,6 +306,8 @@ pub const Statement = struct {
     /// text is UTF-8. `plan` points to these.
     values: []record.Value,
     plan: Plan,
+    /// What the current run holds. Set each time it starts.
+    budget: Budget,
     /// The length of `Database.schemas` when `plan` was made. If the current length differs, the list has been read
     /// again.
     schema_count: usize,
@@ -334,6 +342,7 @@ pub const Statement = struct {
             .select = undefined,
             .values = undefined,
             .plan = undefined,
+            .budget = undefined,
             .schema_count = database.schemas.items.len,
         };
         errdefer self.arena.deinit();
@@ -412,12 +421,13 @@ pub const Statement = struct {
         }
         const cursor = if (self.plan.table) |entry| (try database.choose(entry)).startCursor() else null;
         self.is_running = true;
+        self.budget = .{ .gpa = gpa, .max = database.max_held };
         return .{
             .statement = self,
             .owns_statement = false,
             .plan = &self.plan,
             .cursor = cursor,
-            .arena = .init(gpa),
+            .memory = .init(&self.budget),
             .walk_arena = .init(gpa),
         };
     }

@@ -52,13 +52,19 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     HexTooBig,
     /// A comparison needs a collation that does not exist.
     UnknownCollation,
+    /// There are more than `max_aggregates` different calls of aggregate functions.
+    TooManyAggregates,
     /// There is an aggregate function where there can be none.
     MisusedAggregate,
     /// There is a function that only sqlite3 has, `->`, or `->>`.
     Unsupported,
 };
 
-/// The reasons to refuse an expression for the values of a row.
+/// The most different calls of aggregate functions in a statement. With its default limits, sqlite3 lets one more of them
+/// through than columns.
+pub const max_aggregates = resolve.max_columns + 1;
+
+/// The reasons to refuse an expression for the values of a row. `error.TooBig` also stands for more than `Budget.max`.
 pub const Error = functions.CallError || like.Error;
 
 /// What a value of a row is.
@@ -274,29 +280,177 @@ fn ofTruth(value: ?bool) Value {
     return .{ .integer = @intFromBool(value orelse return .null) };
 }
 
+/// The most bytes that the values of a running statement take at any one time, unless `Budget.max` is another number. So a
+/// statement cannot use up the memory by asking for many long texts, or for a copy of one in every row. It is the length of the
+/// longest single value.
+pub const max_held = functions.max_length;
+
+/// Counts the bytes that a running statement holds: the values that are computed for the current row, and everything that is
+/// kept from one row to the next. Values that are only read for the current row do not count.
+pub const Budget = struct {
+    gpa: Allocator,
+    max: usize = max_held,
+    total: usize = 0,
+    /// Whether an allocation failed because of `max`.
+    is_full: bool = false,
+
+    /// For what is kept from one row to the next. Fails if there would be more than `max`. `explain` tells this from a lack of
+    /// memory. `self` may not be moved while it is used.
+    pub fn allocator(self: *Budget) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    /// Makes room for `len` more bytes.
+    pub fn allow(self: *Budget, len: usize) void {
+        self.max +|= len;
+    }
+
+    /// The reason to give for `err`.
+    pub fn explain(self: *Budget, err: anytype) (@TypeOf(err) || error{TooBig}) {
+        defer self.is_full = false;
+        return if (err == error.OutOfMemory and self.is_full) error.TooBig else err;
+    }
+
+    fn hasRoom(self: *Budget, len: usize) bool {
+        if (len <= self.max - self.total) return true;
+        self.is_full = true;
+        return false;
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(len)) return null;
+        const bytes = self.gpa.rawAlloc(len, alignment, return_address) orelse return null;
+        self.total += len;
+        return bytes;
+    }
+
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(new_len -| memory.len)) return false;
+        if (!self.gpa.rawResize(memory, alignment, new_len, return_address)) return false;
+        self.total = self.total - memory.len + new_len;
+        return true;
+    }
+
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(new_len -| memory.len)) return null;
+        const bytes = self.gpa.rawRemap(memory, alignment, new_len, return_address) orelse return null;
+        self.total = self.total - memory.len + new_len;
+        return bytes;
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        self.gpa.rawFree(memory, alignment, return_address);
+        self.total -= memory.len;
+    }
+};
+
+/// Holds the values that are computed for one row.
+///
+/// What an operator needs from its operands goes into an `inner` one, which is freed once the result is there. So the memory for a
+/// long text is not needed once for each level of a deep expression, or for each item of a list.
+pub const Memory = struct {
+    arena: std.heap.ArenaAllocator,
+    budget: *Budget,
+    /// How many bytes of `budget` this has.
+    held: usize = 0,
+
+    /// Nothing is allocated yet. `budget` has to stay where it is until `deinit`.
+    pub fn init(budget: *Budget) Memory {
+        return .{ .arena = .init(budget.gpa), .budget = budget };
+    }
+
+    /// Memory that ends before `self` does.
+    pub fn inner(self: *const Memory) Memory {
+        return .init(self.budget);
+    }
+
+    /// Frees everything.
+    pub fn deinit(self: *Memory) void {
+        self.budget.total -= self.held;
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Forgets all values.
+    pub fn reset(self: *Memory, mode: std.heap.ArenaAllocator.ResetMode) void {
+        self.budget.total -= self.held;
+        self.held = 0;
+        _ = self.arena.reset(mode); // It can still be used even if nothing could be retained.
+    }
+
+    /// For what does not count, such as the values that are read from a row.
+    pub fn uncounted(self: *Memory) Allocator {
+        return self.arena.allocator();
+    }
+
+    /// Fails if there is no room in `budget`. `Budget.explain` tells this from a lack of memory.
+    fn allocator(self: *Memory) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn count(self: *Memory, len: usize) void {
+        self.held += len;
+        self.budget.total += len;
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *Memory = @ptrCast(@alignCast(ptr));
+        if (!self.budget.hasRoom(len)) return null;
+        const bytes = self.arena.allocator().rawAlloc(len, alignment, return_address) orelse return null;
+        self.count(len);
+        return bytes;
+    }
+
+    /// What an arena gets back can often not be used again, so it still counts.
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+        const self: *Memory = @ptrCast(@alignCast(ptr));
+        const added = new_len -| memory.len;
+        if (!self.budget.hasRoom(added)) return false;
+        if (!self.arena.allocator().rawResize(memory, alignment, new_len, return_address)) return false;
+        self.count(added);
+        return true;
+    }
+
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+        return if (resize(ptr, memory, alignment, new_len, return_address)) memory.ptr else null;
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const self: *Memory = @ptrCast(@alignCast(ptr));
+        self.arena.allocator().rawFree(memory, alignment, return_address);
+    }
+};
+
 /// Computes `expression`. `row` has the value of each of `Preparer.columns`, as a reader of the table gets
 /// it: an integer that is stored in a REAL column has to be a real number already. The result points into
-/// `expression`, `row`, `arena`, the value of a variable, or static memory.
-pub fn evaluate(arena: Allocator, expression: *const Expression, row: []const Value) Error!Value {
-    const evaluator: Evaluator = .{ .arena = arena, .row = row };
-    return evaluator.value(expression);
+/// `expression`, `row`, `memory`, the value of a variable, or static memory. If there is no room in the budget of `memory`, this
+/// returns `error.TooBig`.
+pub fn evaluate(memory: *Memory, expression: *const Expression, row: []const Value) Error!Value {
+    const evaluator: Evaluator = .{ .memory = memory, .row = row };
+    return evaluator.value(expression) catch |err| memory.budget.explain(err);
 }
 
-/// Whether a `WHERE` with this condition keeps the row. NULL counts as false.
+/// Whether a `WHERE` with this condition keeps the row. NULL counts as false. Nothing stays in `memory`.
 ///
 /// sqlite3 takes the conditions between the outer `AND`s apart. It computes those without a column once,
 /// before the first row, so they can be refused even if another condition is false.
-pub fn isTrue(arena: Allocator, condition: *const Expression, row: []const Value) Error!bool {
-    const evaluator: Evaluator = .{ .arena = arena, .row = row };
-    return evaluator.holds(condition, false);
+pub fn isTrue(memory: *Memory, condition: *const Expression, row: []const Value) Error!bool {
+    const evaluator: Evaluator = .{ .memory = memory, .row = row };
+    return evaluator.holds(condition, false) catch |err| memory.budget.explain(err);
 }
 
 const Evaluator = struct {
-    arena: Allocator,
+    /// Where the result goes.
+    memory: *Memory,
     row: []const Value,
 
     /// Each kind has a function of its own, and those are given pointers. A tree can be deep and this calls
-    /// itself, so it must not need much of the stack.
+    /// itself, so it must not need much of the stack. Each function puts nothing but its result into `memory`, apart from
+    /// numbers as text.
     fn value(self: *const Evaluator, expression: *const Expression) Error!Value {
         switch (expression.*) {
             .constant => |*constant| return constant.*,
@@ -319,41 +473,143 @@ const Evaluator = struct {
         }
     }
 
+    /// The same row, for operands whose values are not needed for longer than `memory`.
+    fn within(self: *const Evaluator, memory: *Memory) Evaluator {
+        return .{ .memory = memory, .row = self.row };
+    }
+
+    /// Returns `result`, which was made from `operands`, so that it can be used after they are freed. `expressions` are what they
+    /// were computed from.
+    fn keep(self: *const Evaluator, result: Value, operands: []const Value, expressions: []const Expression) Error!Value {
+        var kept = result;
+        switch (kept) {
+            .null, .integer, .real => {},
+            .text, .blob => |*bytes| for (operands, expressions) |operand, *expression| {
+                if (!isStored(expression) and pointsInto(bytes.*, operand)) {
+                    bytes.* = try self.memory.allocator().dupe(u8, bytes.*);
+                    break;
+                }
+            },
+        }
+        return kept;
+    }
+
+    /// Whether the value is there without computing anything, so that it is not freed with the operands.
+    fn isStored(expression: *const Expression) bool {
+        return switch (expression.*) {
+            .constant, .variable, .column => true,
+            else => false,
+        };
+    }
+
+    fn pointsInto(bytes: []const u8, operand: Value) bool {
+        const all = switch (operand) {
+            .null, .integer, .real => return false,
+            .text, .blob => |all| all,
+        };
+        const start = @intFromPtr(bytes.ptr);
+        return start >= @intFromPtr(all.ptr) and start <= @intFromPtr(all.ptr) + all.len;
+    }
+
     fn unaryValue(self: *const Evaluator, unary: *const Expression.ArithmeticUnary) Error!Value {
-        return arithmetic.unary(unary.operator, try self.value(unary.operand));
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        return arithmetic.unary(unary.operator, try self.within(&memory).value(unary.operand));
     }
 
     fn binaryValue(self: *const Evaluator, binary: *const Expression.ArithmeticBinary) Error!Value {
-        const left = try self.value(binary.left);
-        const right = try self.value(binary.right);
-        return arithmetic.binary(self.arena, binary.operator, left, right, arithmetic.default_max_len);
+        if (binary.operator == .concat and (isJoin(binary.left) or isJoin(binary.right))) return self.joinedValue(binary);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operands = self.within(&memory);
+        const left = try operands.value(binary.left);
+        const right = try operands.value(binary.right);
+        return arithmetic.binary(self.memory.allocator(), binary.operator, left, right, arithmetic.default_max_len);
+    }
+
+    fn isJoin(expression: *const Expression) bool {
+        return expression.* == .arithmetic_binary and expression.arithmetic_binary.operator == .concat;
+    }
+
+    /// Joins all texts of a tree of `||` at once. With one text for each `||`, the time for a deep tree would grow with the square of
+    /// its depth.
+    fn joinedValue(self: *const Evaluator, binary: *const Expression.ArithmeticBinary) Error!Value {
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        var texts: std.ArrayList([]const u8) = .empty;
+        _ = try self.within(&memory).addJoined(&texts, binary) orelse return .null;
+        return .{ .text = try std.mem.concat(self.memory.allocator(), u8, texts.items) };
+    }
+
+    /// Adds the texts that `binary`, a `||`, joins. Returns the length of all of them, or null if the result is NULL. Refuses what
+    /// is too long at the same `||` as if each of them made a text.
+    fn addJoined(self: *const Evaluator, texts: *std.ArrayList([]const u8), binary: *const Expression.ArithmeticBinary) Error!?usize {
+        const left = try self.addOperand(texts, binary.left);
+        const right = try self.addOperand(texts, binary.right);
+        return try arithmetic.joinedLen(left orelse return null, right orelse return null, arithmetic.default_max_len);
+    }
+
+    fn addOperand(self: *const Evaluator, texts: *std.ArrayList([]const u8), operand: *const Expression) Error!?usize {
+        if (isJoin(operand)) return self.addJoined(texts, &operand.arithmetic_binary);
+        return self.addText(texts, try self.value(operand));
+    }
+
+    fn addText(self: *const Evaluator, texts: *std.ArrayList([]const u8), operand: Value) Error!?usize {
+        if (compare.isNull(operand)) return null;
+        const text = try arithmetic.textOf(self.memory.allocator(), operand);
+        try texts.append(self.memory.allocator(), text);
+        return text.len;
     }
 
     fn castValue(self: *const Evaluator, cast: *const Expression.Cast) Error!Value {
-        return convert.cast(self.arena, try self.value(cast.operand), cast.target);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operand = try self.within(&memory).value(cast.operand);
+        const result = try convert.cast(self.memory.allocator(), operand, cast.target);
+        return self.keep(result, &.{operand}, cast.operand[0..1]);
+    }
+
+    /// The truth of the value. Nothing stays in `memory`.
+    fn truthOf(self: *const Evaluator, expression: *const Expression) Error!?bool {
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        return truth(try self.within(&memory).value(expression));
     }
 
     fn notValue(self: *const Evaluator, operand: *const Expression) Error!Value {
-        return ofTruth(!(truth(try self.value(operand)) orelse return .null));
+        return ofTruth(!(try self.truthOf(operand) orelse return .null));
     }
 
     fn nullTestValue(self: *const Evaluator, null_test: *const Expression.NullTest) Error!Value {
-        return ofTruth(compare.isNull(try self.value(null_test.operand)) != null_test.is_negated);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        return ofTruth(compare.isNull(try self.within(&memory).value(null_test.operand)) != null_test.is_negated);
     }
 
     fn truthTestValue(self: *const Evaluator, truth_test: *const Expression.TruthTest) Error!Value {
-        const is_wanted = truth(try self.value(truth_test.operand)) == truth_test.wanted;
+        const is_wanted = try self.truthOf(truth_test.operand) == truth_test.wanted;
         return ofTruth(is_wanted != truth_test.is_negated);
     }
 
     fn comparisonValue(self: *const Evaluator, comparison: *const Expression.Compared) Error!Value {
-        const left = try self.value(comparison.left);
-        const right = try self.value(comparison.right);
-        return ofTruth(try compareValues(self.arena, comparison.operator, left, right, comparison.rule));
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operands = self.within(&memory);
+        const left = try operands.value(comparison.left);
+        const right = try operands.value(comparison.right);
+        return ofTruth(try compareValues(memory.allocator(), comparison.operator, left, right, comparison.rule));
     }
 
     fn callValue(self: *const Evaluator, call: *const Expression.Call) Error!Value {
-        return call.function.call(self.arena, try self.values(call.arguments), call.collation);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        // Most calls have only a few, and then nothing has to be allocated for them.
+        var few: [3]Value = undefined;
+        const arguments = if (call.arguments.len <= few.len) few[0..call.arguments.len] else try memory.allocator().alloc(Value, call.arguments.len);
+        const operands = self.within(&memory);
+        for (arguments, call.arguments) |*argument, *expression| argument.* = try operands.value(expression);
+        const result = try call.function.call(self.memory.allocator(), arguments, call.collation);
+        return self.keep(result, arguments, call.arguments);
     }
 
     fn firstNotNull(self: *const Evaluator, arguments: []const Expression) Error!Value {
@@ -364,16 +620,10 @@ const Evaluator = struct {
         return .null;
     }
 
-    fn values(self: *const Evaluator, expressions: []const Expression) Error![]const Value {
-        const results = try self.arena.alloc(Value, expressions.len);
-        for (results, expressions) |*result, *expression| result.* = try self.value(expression);
-        return results;
-    }
-
     /// Computes both sides, even if the first decides.
     fn logicValue(self: *const Evaluator, logic: *const Expression.Logic) Error!Value {
-        const left = truth(try self.value(logic.left));
-        const right = truth(try self.value(logic.right));
+        const left = try self.truthOf(logic.left);
+        const right = try self.truthOf(logic.right);
         return ofTruth(switch (logic.operator) {
             .@"and" => both(left, right),
             .@"or" => either(left, right),
@@ -381,51 +631,73 @@ const Evaluator = struct {
     }
 
     fn betweenValue(self: *const Evaluator, between: *const Expression.Between) Error!Value {
-        const operand = try self.value(between.value);
-        const lower = try self.value(between.lower);
-        const is_above = try compareValues(self.arena, .greater_equal, operand, lower, between.lower_rule);
-        const upper = try self.value(between.upper);
-        const is_below = try compareValues(self.arena, .less_equal, operand, upper, between.upper_rule);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operand = try self.within(&memory).value(between.value);
+        const is_above = try self.compareWith(.greater_equal, &operand, between.lower, between.lower_rule);
+        const is_below = try self.compareWith(.less_equal, &operand, between.upper, between.upper_rule);
         return ofTruth(both(is_above, is_below));
     }
 
+    /// The answer of `left operator right`. Nothing stays in `memory`.
+    fn compareWith(self: *const Evaluator, operator: Comparison, left: *const Value, right: *const Expression, rule: Rule) Error!?bool {
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        return compareValues(memory.allocator(), operator, left.*, try self.within(&memory).value(right), rule);
+    }
+
     fn inValue(self: *const Evaluator, in: *const Expression.In) Error!Value {
-        const computed = if (in.computes_all) try self.values(in.items) else null;
-        const operand = try self.value(in.value);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operand = self.within(&memory).value(in.value) catch |err| {
+            // sqlite3 computes the items first, so if one of them is refused too, that counts.
+            if (in.computes_all and err != error.OutOfMemory) for (in.items) |*item| {
+                _ = try self.compareWith(.equal, &.null, item, in.rule);
+            };
+            return err;
+        };
         var result: ?bool = false;
-        for (in.items, 0..) |*item, i| {
-            const other = if (computed) |all| all[i] else try self.value(item);
-            const is_equal = try compareValues(self.arena, .equal, operand, other, in.rule);
-            if (is_equal == true) return ofTruth(true);
-            result = either(result, is_equal);
+        for (in.items) |*item| {
+            result = either(result, try self.compareWith(.equal, &operand, item, in.rule));
+            if (result == true and !in.computes_all) break;
         }
         return ofTruth(result);
     }
 
     fn caseValue(self: *const Evaluator, case: *const Expression.Case) Error!Value {
-        const operand = if (case.operand) |operand| try self.value(operand) else null;
+        return if (try self.chosen(case)) |result| self.value(result) else .null;
+    }
+
+    /// The expression for the result, or null if it is NULL. Nothing stays in `memory`.
+    fn chosen(self: *const Evaluator, case: *const Expression.Case) Error!?*const Expression {
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operand = if (case.operand) |operand| try self.within(&memory).value(operand) else null;
         for (case.branches) |*branch| {
-            const is_taken = if (operand) |wanted|
-                try compareValues(self.arena, .equal, wanted, try self.value(&branch.when), branch.rule) == true
+            const is_taken = if (operand) |*wanted|
+                try self.compareWith(.equal, wanted, &branch.when, branch.rule) == true
             else
                 try self.holds(&branch.when, false);
-            if (is_taken) return self.value(&branch.then);
+            if (is_taken) return &branch.then;
         }
-        return if (case.otherwise) |otherwise| self.value(otherwise) else .null;
+        return case.otherwise;
     }
 
     fn matchValue(self: *const Evaluator, match: *const Expression.Match) Error!Value {
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operands = self.within(&memory);
         // For sqlite3, this is a function whose first argument is the pattern.
-        const pattern = try self.value(match.pattern);
-        const operand = try self.value(match.value);
+        const pattern = try operands.value(match.pattern);
+        const operand = try operands.value(match.value);
         return ofTruth(switch (match.operator) {
-            .like => try like.like(self.arena, operand, pattern, if (match.escape) |escape| try self.value(escape) else null),
-            .glob => try like.glob(self.arena, operand, pattern),
+            .like => try like.like(memory.allocator(), operand, pattern, if (match.escape) |escape| try operands.value(escape) else null),
+            .glob => try like.glob(memory.allocator(), operand, pattern),
         });
     }
 
     /// Whether the condition is true, or if it is NULL, `null_holds`. Gives the same as the truth of
-    /// `value`, but stops as soon as the answer is known.
+    /// `value`, but stops as soon as the answer is known. Nothing stays in `memory`.
     fn holds(self: *const Evaluator, condition: *const Expression, null_holds: bool) Error!bool {
         switch (condition.*) {
             .not => |operand| return !try self.holds(operand, !null_holds),
@@ -446,15 +718,15 @@ const Evaluator = struct {
     }
 
     fn betweenHolds(self: *const Evaluator, between: *const Expression.Between, null_holds: bool) Error!bool {
-        const operand = try self.value(between.value);
-        const lower = try self.value(between.lower);
-        if (!(try compareValues(self.arena, .greater_equal, operand, lower, between.lower_rule) orelse null_holds)) return false;
-        const upper = try self.value(between.upper);
-        return try compareValues(self.arena, .less_equal, operand, upper, between.upper_rule) orelse null_holds;
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const operand = try self.within(&memory).value(between.value);
+        if (!(try self.compareWith(.greater_equal, &operand, between.lower, between.lower_rule) orelse null_holds)) return false;
+        return try self.compareWith(.less_equal, &operand, between.upper, between.upper_rule) orelse null_holds;
     }
 
     fn valueHolds(self: *const Evaluator, condition: *const Expression, null_holds: bool) Error!bool {
-        return truth(try self.value(condition)) orelse null_holds;
+        return try self.truthOf(condition) orelse null_holds;
     }
 };
 
@@ -945,13 +1217,16 @@ pub const Preparer = struct {
         const index = for (aggregates.calls.items, 0..) |*other, i| {
             if (resolve.areSameCalls(call, other.resolved)) break i;
         } else aggregates.calls.items.len;
-        if (index == aggregates.calls.items.len) try aggregates.calls.append(self.arena, .{
-            .function = function,
-            .arguments = try self.expressionsOf(arguments),
-            .is_distinct = call.is_distinct,
-            .collation = collation,
-            .resolved = call,
-        });
+        if (index == aggregates.calls.items.len) {
+            if (index == max_aggregates) return error.TooManyAggregates;
+            try aggregates.calls.append(self.arena, .{
+                .function = function,
+                .arguments = try self.expressionsOf(arguments),
+                .is_distinct = call.is_distinct,
+                .collation = collation,
+                .resolved = call,
+            });
+        }
         const result = try self.combine(.{ .column = try self.placeOf(.{ .aggregate = index }) }, arguments);
         result.is_constant = false;
         result.refusal = null;
@@ -1025,9 +1300,14 @@ fn evaluateSource(arena: Allocator, source: []const u8, purpose: Purpose) !Value
     const expression = try preparer.prepare(&query.columns[0].expression);
     const row = try arena.alloc(Value, preparer.columns.items.len);
     for (row, preparer.columns.items) |*value, column| value.* = testValue(column);
+    // The arena frees it.
+    const budget = try arena.create(Budget);
+    budget.* = .{ .gpa = arena };
+    const memory = try arena.create(Memory);
+    memory.* = .init(budget);
     return switch (purpose) {
-        .value => evaluate(arena, &expression, row),
-        .condition => ofTruth(try isTrue(arena, &expression, row)),
+        .value => evaluate(memory, &expression, row),
+        .condition => ofTruth(try isTrue(memory, &expression, row)),
     };
 }
 
@@ -1266,8 +1546,11 @@ test "evaluate: each column is read once, at its place in the row" {
     const second = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &rowid, .right = &column } });
     try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = 2 }, .rowid }), preparer.columns.items);
     const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
-    try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(arena, &first, &row));
-    try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(arena, &second, &row));
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(&memory, &first, &row));
+    try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(&memory, &second, &row));
 }
 
 test "evaluate: calls of aggregate functions are collected, and each of them only once" {
@@ -1314,15 +1597,18 @@ test "evaluate: a variable has the value that is there when it is computed" {
     const equal = try preparer.prepare(&.{ .binary = .{ .operator = .equal, .left = &first, .right = &second } });
     const is_null = try preparer.prepareCondition(&.{ .unary = .{ .operator = .is_null, .operand = &first } });
     try testing.expect(is_null.is_constant);
-    try testing.expectEqualDeep(Value.null, try evaluate(arena, &joined, &.{}));
-    try testing.expect(try isTrue(arena, &is_null.expression, &.{}));
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    try testing.expectEqualDeep(Value.null, try evaluate(&memory, &joined, &.{}));
+    try testing.expect(try isTrue(&memory, &is_null.expression, &.{}));
     variables[0] = .{ .integer = 1 };
-    try testing.expectEqualDeep(Value{ .text = "11" }, try evaluate(arena, &joined, &.{}));
-    try testing.expect(!try isTrue(arena, &is_null.expression, &.{}));
+    try testing.expectEqualDeep(Value{ .text = "11" }, try evaluate(&memory, &joined, &.{}));
+    try testing.expect(!try isTrue(&memory, &is_null.expression, &.{}));
     // It has no type, so nothing is converted.
-    try testing.expectEqualDeep(Value{ .integer = 0 }, try evaluate(arena, &equal, &.{}));
+    try testing.expectEqualDeep(Value{ .integer = 0 }, try evaluate(&memory, &equal, &.{}));
     variables[0] = .{ .text = "1" };
-    try testing.expectEqualDeep(Value{ .integer = 1 }, try evaluate(arena, &equal, &.{}));
+    try testing.expectEqualDeep(Value{ .integer = 1 }, try evaluate(&memory, &equal, &.{}));
 }
 
 test "evaluate: the deepest trees do not use up the stack" {
@@ -1341,15 +1627,19 @@ fn evaluateDeepTrees() !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
     // An alias can make a tree twice as deep as the parser does.
     const depth = 2 * @import("sql_expression.zig").max_depth;
     const one: Resolved = .{ .number = "1" };
-    for ([_]enum { sum, @"and", case, in, between, like, call, coalesce, not }{ .sum, .@"and", .case, .in, .between, .like, .call, .coalesce, .not }) |kind| {
+    for ([_]enum { sum, join, @"and", case, in, between, like, call, coalesce, not }{ .sum, .join, .@"and", .case, .in, .between, .like, .call, .coalesce, .not }) |kind| {
         var tree: *const Resolved = &one;
         for (1..depth) |_| {
             const next = try arena.create(Resolved);
             next.* = switch (kind) {
                 .sum => .{ .binary = .{ .operator = .add, .left = tree, .right = &one } },
+                .join => .{ .binary = .{ .operator = .concat, .left = tree, .right = &.{ .text = "" } } },
                 .@"and" => .{ .binary = .{ .operator = .@"and", .left = tree, .right = &.{ .text = "1" } } },
                 .case => .{ .case = .{ .operand = null, .branches = try arena.dupe(Resolved.Case.Branch, &.{.{ .when = tree.*, .then = one }}), .otherwise = null } },
                 .in => .{ .in = .{ .value = &one, .items = try arena.dupe(Resolved, &.{tree.*}) } },
@@ -1368,8 +1658,8 @@ fn evaluateDeepTrees() !void {
             .not => 0,
             else => 1,
         };
-        try testing.expectEqualDeep(Value{ .integer = expected }, try evaluate(arena, &expression, &.{}));
-        try testing.expectEqual(expected != 0, try isTrue(arena, &expression, &.{}));
+        try testing.expectEqualDeep(if (kind == .join) Value{ .text = "1" } else Value{ .integer = expected }, try evaluate(&memory, &expression, &.{}));
+        try testing.expectEqual(expected != 0, try isTrue(&memory, &expression, &.{}));
 
         // The second call is compared with the first one, down to the end of both trees.
         var aggregates: Aggregates = .{ .arguments = &preparer };
@@ -1377,6 +1667,129 @@ fn evaluateDeepTrees() !void {
         for (0..2) |_| _ = try results.prepare(&.{ .call = .{ .name = .{ .text = "max" }, .arguments = &.{tree.*} } });
         try testing.expectEqual(1, aggregates.calls.items.len);
     }
+}
+
+test "evaluate: a tree of || joins its texts in order, with the memory for only one result" {
+    try expectValue(.{ .text = "1abc" }, "(i || 'a') || ('b' || 'c')");
+    try expectValue(.{ .text = "11.0ab" }, "i || (r || ('a' || x'62'))");
+    for ([_][]const u8{ "'a' || NULL || 'b'", "'a' || ('b' || NULL)", "NULL || ('a' || 'b') || 'c'" }) |source| try expectValue(.null, source);
+    // The other operands are computed even beside a NULL.
+    try expectRefused(error.IntegerOverflow, .value, &.{"NULL || 'a' || " ++ failing});
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text: Expression = .{ .constant = .{ .text = &@as([1000]u8, @splat('x')) } };
+    for ([_]bool{ true, false }) |is_left| {
+        var tree = &text;
+        for (1..1000) |_| {
+            const next = try arena.create(Expression);
+            next.* = .{ .arithmetic_binary = .{ .operator = .concat, .left = if (is_left) tree else &text, .right = if (is_left) &text else tree } };
+            tree = next;
+        }
+        // One text for each `||` would need 500 MB.
+        const buffer = try arena.alloc(u8, 4_000_000);
+        var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+        var budget: Budget = .{ .gpa = fixed.allocator() };
+        var memory: Memory = .init(&budget);
+        defer memory.deinit();
+        try testing.expectEqual(1_000_000, (try evaluate(&memory, tree, &.{})).text.len);
+    }
+}
+
+test "evaluate: a joined text that is too long is refused where sqlite3 makes it" {
+    // Only the length is looked at, never the bytes.
+    const start: [*]const u8 = "";
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    const long: Expression = .{ .constant = .{ .text = start[0..functions.max_length] } };
+    const a: Expression = .{ .constant = .{ .text = "a" } };
+    const empty: Expression = .{ .constant = .null };
+    const too_long: Expression = .{ .arithmetic_binary = .{ .operator = .concat, .left = &long, .right = &a } };
+    const with_null: Expression = .{ .arithmetic_binary = .{ .operator = .concat, .left = &long, .right = &empty } };
+    for ([_]*const Expression{ &a, &empty }) |other| {
+        try testing.expectError(error.TooBig, evaluate(&memory, &.{ .arithmetic_binary = .{ .operator = .concat, .left = &too_long, .right = other } }, &.{}));
+        try testing.expectError(error.TooBig, evaluate(&memory, &.{ .arithmetic_binary = .{ .operator = .concat, .left = other, .right = &too_long } }, &.{}));
+        try testing.expectEqualDeep(Value.null, try evaluate(&memory, &.{ .arithmetic_binary = .{ .operator = .concat, .left = other, .right = &with_null } }, &.{}));
+    }
+}
+
+test "evaluate: a result does not point into the values that it was made from" {
+    // In a debug build, bytes that are freed are overwritten.
+    for ([_]struct { []const u8, Value }{
+        .{ "substr(upper(c), 2)", .{ .text = "BC" } },
+        .{ "substr(upper(c), 9)", .{ .text = "" } },
+        .{ "trim(c || ' ')", .{ .text = "abc" } },
+        .{ "CAST(c || 'd' AS BLOB)", .{ .blob = "abcd" } },
+        .{ "CAST(substr(c || 'd', 2) AS TEXT) || 'x'", .{ .text = "bcdx" } },
+        .{ "max(lower(c), upper(c), c || 'd')", .{ .text = "abcd" } },
+        .{ "nullif(c || 'd', upper(c))", .{ .text = "abcd" } },
+        .{ "coalesce(nullif(c || 'd', 'abcd'), trim(upper(c), 'A'))", .{ .text = "BC" } },
+        .{ "CASE c || 'd' WHEN upper(c) THEN 1 WHEN 'abcd' THEN trim(upper(c), 'C') END", .{ .text = "AB" } },
+        .{ "round(i || '.75', 1)", .{ .real = 1.8 } },
+    }) |case| try expectValue(case[1], case[0]);
+}
+
+test "evaluate: a list of constants is computed before the value that is looked for" {
+    try expectRefused(error.InvalidEscape, .value, &.{"(i || " ++ failing ++ ") IN (1, 2, 'a' LIKE 'a' ESCAPE 'ab')"});
+    try expectRefused(error.IntegerOverflow, .value, &.{ "(i || " ++ failing ++ ") IN (1, 2, 3)", "(i || " ++ failing ++ ") IN (1, i, 'a' LIKE 'a' ESCAPE 'ab')", "1 IN (1, 2, 3, " ++ failing ++ ")" });
+}
+
+test "evaluate: the values that are computed for one row have a limit together, and what is freed does not count" {
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    const ten: Expression = .{ .constant = .{ .text = "0123456789" } };
+    const lowered: Expression = .{ .call = .{ .function = try functions.find("lower", 1), .arguments = (&ten)[0..1], .collation = .binary } };
+    const twice: Expression = .{ .call = .{ .function = try functions.find("lower", 1), .arguments = (&lowered)[0..1], .collation = .binary } };
+    // As if there were already other values.
+    const others = max_held - 30;
+    memory.held = others;
+    budget.total = others;
+    // The value in between counts only until the result is there.
+    for ([_]usize{ 10, 20 }) |held| {
+        _ = try evaluate(&memory, &twice, &.{});
+        try testing.expectEqual(others + held, budget.total);
+    }
+    try testing.expectError(error.TooBig, evaluate(&memory, &twice, &.{}));
+    try testing.expectEqual(others + 20, budget.total);
+    _ = try evaluate(&memory, &lowered, &.{});
+    try testing.expectError(error.TooBig, evaluate(&memory, &lowered, &.{}));
+    try testing.expectError(error.TooBig, isTrue(&memory, &lowered, &.{}));
+    memory.reset(.retain_capacity);
+    try testing.expectEqual(0, budget.total);
+    try testing.expect(try isTrue(&memory, &lowered, &.{}));
+    try testing.expectEqual(0, budget.total);
+    // This is not about the limit.
+    var empty: Budget = .{ .gpa = testing.failing_allocator };
+    var none: Memory = .init(&empty);
+    defer none.deinit();
+    try testing.expectError(error.OutOfMemory, evaluate(&none, &lowered, &.{}));
+}
+
+test "evaluate: what is kept from one row to the next has the same limit as the values of the row" {
+    // Nothing here grows in steps, because these depend on the CPU.
+    const held = 60;
+    var budget: Budget = .{ .gpa = testing.allocator, .max = held + 49 };
+    const kept = budget.allocator();
+    const copy = try kept.alloc(u8, held);
+    try testing.expectEqual(held, budget.total);
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    const text: Expression = .{ .constant = .{ .text = &@as([50]u8, @splat('y')) } };
+    const upper: Expression = .{ .call = .{ .function = try functions.find("upper", 1), .arguments = (&text)[0..1], .collation = .binary } };
+    try testing.expectError(error.TooBig, evaluate(&memory, &upper, &.{}));
+    budget.allow(50);
+    _ = try evaluate(&memory, &upper, &.{});
+    try testing.expectEqual(held + 50, budget.total);
+    try testing.expectError(error.OutOfMemory, kept.alloc(u8, budget.max - budget.total + 1));
+    try testing.expectEqual(error.TooBig, budget.explain(error.OutOfMemory));
+    // Only the last failure counts.
+    try testing.expectEqual(error.OutOfMemory, budget.explain(error.OutOfMemory));
+    memory.reset(.free_all);
+    kept.free(copy);
+    try testing.expectEqual(0, budget.total);
 }
 
 test "evaluate: running out of memory is reported" {

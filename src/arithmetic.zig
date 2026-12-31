@@ -162,12 +162,19 @@ fn shiftLeft(integer: i64, count: i64) i64 {
 fn concat(arena: Allocator, a: Value, b: Value, max_len: usize) Error![]const u8 {
     const first = try textOf(arena, a);
     const second = try textOf(arena, b);
-    // Subtracting cannot overflow, even where a usize has 32 bits.
-    if (first.len > max_len or second.len > max_len - first.len) return error.TooBig;
+    _ = try joinedLen(first.len, second.len, max_len);
     return std.mem.concat(arena, u8, &.{ first, second });
 }
 
-fn textOf(arena: Allocator, value: Value) Allocator.Error![]const u8 {
+/// The length of the text that `||` makes of two texts with these lengths.
+pub fn joinedLen(first: usize, second: usize, max_len: usize) error{TooBig}!usize {
+    // Subtracting cannot overflow, even where a usize has 32 bits.
+    if (first > max_len or second > max_len - first) return error.TooBig;
+    return first + second;
+}
+
+/// The text of an operand of `||`, which is not NULL. It points into `arena` or into `value`.
+pub fn textOf(arena: Allocator, value: Value) Allocator.Error![]const u8 {
     return switch (value) {
         .null => unreachable,
         .integer, .real => convert.numberText(arena, value),
