@@ -67,6 +67,22 @@ pub const Result = struct {
     /// The highest memory use of the process until the measuring ends.
     peak_bytes: u64,
 
+    /// `times` has the time of each repeat. This sorts it.
+    pub fn init(times: []u64, rows: u64, digest: Digest, start_bytes: u64, peak_bytes: u64) Result {
+        var total: u64 = 0;
+        for (times) |time| total += time;
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        return .{
+            .rows = rows,
+            .digest = digest.state,
+            .total_ns = total,
+            .p50_ns = percentile(times, 50),
+            .p99_ns = percentile(times, 99),
+            .start_bytes = start_bytes,
+            .peak_bytes = peak_bytes,
+        };
+    }
+
     /// Rows per second. Where one repeat reads one row, this is also repeats per second.
     pub fn rowsPerSecond(self: Result) f64 {
         return @as(f64, @floatFromInt(self.rows)) * std.time.ns_per_s / @as(f64, @floatFromInt(self.total_ns));
