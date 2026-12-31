@@ -54,7 +54,7 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     HexTooBig,
     /// A comparison needs a collation that does not exist.
     UnknownCollation,
-    /// There is an aggregate function, `->`, or `->>`.
+    /// There is an aggregate function, another function that only sqlite3 has, `->`, or `->>`.
     Unsupported,
 };
 
@@ -815,6 +815,7 @@ pub const Preparer = struct {
     fn callPart(self: *Preparer, call: *const Resolved.Call) PrepareError!*Part {
         // `DISTINCT` changes nothing for a function that is not an aggregate one.
         if (resolve.isAggregate(call.name.text, call.arguments.len)) return error.Unsupported;
+        if (functions.isMissing(call.name.text)) return error.Unsupported;
         const function = functions.find(call.name.text, call.arguments.len) catch |err| {
             self.function_error = err;
             return self.combine(.{ .constant = .null }, try self.parts(call.arguments));

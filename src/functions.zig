@@ -25,7 +25,7 @@ pub const max_argument_count = 1000;
 
 /// The reasons to refuse a call before its arguments are known.
 pub const FindError = error{
-    /// There is no function with this name.
+    /// There is no function with this name. `isMissing` tells whether sqlite3 has one.
     UnknownFunction,
     /// There is a function with this name, but it does not take this many arguments. `min` and `max`
     /// of one argument are aggregate functions, which are not here. `resolve.isAggregate` knows them.
@@ -100,6 +100,38 @@ pub const table = [_]Function{
     .{ .name = "min", .min_arguments = 2, .max_arguments = max_argument_count, .run = .{ .comparing = smallest } },
     .{ .name = "max", .min_arguments = 2, .max_arguments = max_argument_count, .run = .{ .comparing = largest } },
 };
+
+/// The functions that sqlite3 3.55 has and `table` does not, in lower case. Some builds of sqlite3 do
+/// not have all of them.
+const missing_names = [_][]const u8{
+    // zig fmt: off
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "avg", "ceil", "ceiling", "changes",
+    "char", "concat", "concat_ws", "cos", "cosh", "count", "cume_dist", "current_date",
+    "current_time", "current_timestamp", "date", "datetime", "degrees", "dense_rank", "exp",
+    "first_value", "floor", "format", "glob", "group_concat", "if", "iif", "json",
+    "json_array", "json_array_insert", "json_array_length", "json_error_position", "json_extract",
+    "json_group_array", "json_group_object", "json_insert", "json_object", "json_patch",
+    "json_pretty", "json_quote", "json_remove", "json_replace", "json_set", "json_type",
+    "json_valid", "jsonb", "jsonb_array", "jsonb_array_insert", "jsonb_extract",
+    "jsonb_group_array", "jsonb_group_object", "jsonb_insert", "jsonb_object", "jsonb_patch",
+    "jsonb_remove", "jsonb_replace", "jsonb_set", "julianday", "lag", "last_insert_rowid",
+    "last_value", "lead", "like", "likelihood", "likely", "ln", "load_extension", "log", "log10",
+    "log2", "median", "mod", "nth_value", "ntile", "octet_length",
+    "percent_rank", "percentile", "percentile_cont", "percentile_disc", "pi", "pow", "power",
+    "printf", "radians", "random", "randomblob", "rank", "row_number", "sign", "sin", "sinh",
+    "soundex", "sqlite_compileoption_get", "sqlite_compileoption_used", "sqlite_log",
+    "sqlite_offset", "sqlite_source_id", "sqlite_version", "sqrt", "strftime", "string_agg",
+    "substring", "subtype", "sum", "tan", "tanh", "time", "timediff", "total", "total_changes",
+    "trunc", "unhex", "unicode", "unistr", "unistr_quote", "unixepoch", "unlikely", "zeroblob",
+    // zig fmt: on
+};
+
+/// Whether sqlite3 has a function with this name that cannot be called here yet. The case of ASCII
+/// letters in `name` does not matter.
+pub fn isMissing(name: []const u8) bool {
+    for (&missing_names) |other| if (std.ascii.eqlIgnoreCase(name, other)) return true;
+    return false;
+}
 
 /// Finds the function that a call with `argument_count` arguments means. The case of ASCII letters
 /// in `name` does not matter.
@@ -428,6 +460,12 @@ test "functions: a name is found in any case, and only with the right number of 
     for ([_][]const u8{ "", "nope", "length ", " length", "lengt", "length\x00", "lengthé" }) |name| {
         for (0..4) |count| try testing.expectError(error.UnknownFunction, find(name, count));
     }
+}
+
+test "functions: a function that only sqlite3 has is missing, and no other one is" {
+    for ([_][]const u8{ "iif", "CHAR", "Sqrt" }) |name| try testing.expect(isMissing(name));
+    for ([_][]const u8{ "", "nope", "sqr", "sqrt " }) |name| try testing.expect(!isMissing(name));
+    for (&table) |*function| try testing.expect(!isMissing(function.name));
 }
 
 test "functions: length counts characters up to a NUL, and the bytes of a blob" {
