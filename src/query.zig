@@ -55,6 +55,10 @@
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
+//! So that a statement cannot use up the memory, a text that is longer than `max_len` is refused, and one with more parts than
+//! `resolve.max_parts`. sqlite3 answers some of these. The limits for the depth of an expression, the columns, the terms, and
+//! the aggregate functions are the ones that sqlite3 has by default.
+//!
 //! No index is used, and sqlite3 can choose other rows to read. This can be seen in six ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
@@ -120,8 +124,14 @@ const tree_fixture = @import("tree_fixture.zig");
 const Value = @import("database.zig").Value;
 const testing = std.testing;
 
+/// The length in bytes of the longest text of a statement. A tree takes hundreds of times the memory of its text, so sqlite3's
+/// default limit of 1,000,000,000 bytes would be of no use here.
+pub const max_len = 1_000_000;
+
 /// The reasons to refuse the text of a statement.
 pub const ReadError = sql_select.Error || error{
+    /// The text is longer than `max_len`.
+    StatementTooLong,
     /// There is no statement in the text, or there is more than one.
     NotOneStatement,
 };
@@ -135,6 +145,7 @@ pub const PlanError = resolve.Error || evaluate.PrepareError;
 
 /// Reads the only statement of `sql`. The result is owned by `arena` and does not point into `sql`.
 pub fn read(arena: Allocator, sql: []const u8) ReadError!sql_select.Select {
+    if (sql.len > max_len) return error.StatementTooLong;
     var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
     const select = try reader.next() orelse return error.NotOneStatement;
     if (try reader.next() != null) return error.NotOneStatement;
@@ -1007,9 +1018,11 @@ pub const Rows = struct {
         const is_decided = try arena.alloc(bool, plan.row_conditions.len);
         @memset(is_decided, false);
         for (plan.searches) |*search| is_decided[search.condition] = search.is_exact;
-        var ranges = rowid_range.everything;
+        const gpa = self.arena.child_allocator;
+        var ranges: []const rowid_range.Range = try gpa.dupe(rowid_range.Range, rowid_range.everything);
+        defer gpa.free(ranges);
         for (plan.searches) |*search| {
-            if (search.timing == .before_rows) ranges = try rowid_range.intersect(arena, ranges, try search.set.ranges(arena));
+            if (search.timing == .before_rows) try limitTo(gpa, &ranges, try search.set.ranges(gpa, arena));
         }
         if (try rowid_range.knownValue(arena, plan.searches)) |known| {
             // These need no other value of the row.
@@ -1017,20 +1030,21 @@ pub const Rows = struct {
             values[plan.condition_needs.rowid_place.?] = known.value;
             for (plan.row_conditions, is_decided, 0..) |*condition, is_exact, i| {
                 if (i == known.condition or !is_exact or try evaluate.isTrue(arena, condition, values)) continue;
+                gpa.free(ranges);
                 ranges = &.{};
                 break;
             }
         }
         for (plan.searches) |*search| {
             if (search.timing != .at_first_row and search.timing != .with_rows) continue;
-            const found = search.set.ranges(arena) catch |err| {
+            const found = search.set.ranges(gpa, arena) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 if (search.timing == .at_first_row) self.first_row_error = err;
                 // It is computed again for each row, as the other conditions are.
                 is_decided[search.condition] = false;
                 continue;
             };
-            ranges = try rowid_range.intersect(arena, ranges, found);
+            try limitTo(gpa, &ranges, found);
         }
         const kept = self.walk_arena.allocator();
         var conditions: std.ArrayList(Expression) = .empty;
@@ -1039,6 +1053,15 @@ pub const Rows = struct {
         self.walk = .{ .ranges = try kept.dupe(rowid_range.Range, ranges), .is_backward = plan.is_backward };
         // A list can be long, so do not hold what it took to compute it.
         _ = self.arena.reset(.free_all);
+    }
+
+    /// Leaves only what is also in `found` in `ranges`, and frees `found`. There can be many conditions beside a long list, so
+    /// the ranges before each of them are not kept.
+    fn limitTo(gpa: Allocator, ranges: *[]const rowid_range.Range, found: []const rowid_range.Range) Allocator.Error!void {
+        defer gpa.free(found);
+        const shared = try rowid_range.intersect(gpa, ranges.*, found);
+        gpa.free(ranges.*);
+        ranges.* = shared;
     }
 
     /// Moves to the next row to read. Without a table, there is one row that has no values.
@@ -1293,6 +1316,72 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
         try testing.expectError(case[0], db.query(sql));
         try testing.expectEqual(.none, WatchedLock.level);
     };
+}
+
+test "query: a statement that would need too much memory is refused before it is prepared" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a, b)" }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, WatchedLock.wrap(fixture.file), .{});
+    defer db.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // `count` times `part`, with a comma between them.
+    const list = struct {
+        fn list(gpa: Allocator, part: []const u8, count: usize) Allocator.Error![]const u8 {
+            const text = try gpa.alloc(u8, count * (part.len + 1));
+            for (0..count) |i| {
+                @memcpy(text[i * (part.len + 1) ..][0..part.len], part);
+                text[(i + 1) * (part.len + 1) - 1] = ',';
+            }
+            return text[0 .. text.len - 1];
+        }
+    }.list;
+    const wide = try std.mem.concat(arena.allocator(), u8, &.{ "SELECT 1 IN (", try list(arena.allocator(), "1", 1000), ") AS z FROM t " });
+    const in_condition = try std.mem.concat(arena.allocator(), u8, &.{ wide, "WHERE 1 IN (" });
+    const in_order = try std.mem.concat(arena.allocator(), u8, &.{ wide, "ORDER BY " });
+    for ([_]struct { ?Database.QueryError, []const u8, []const u8, usize, []const u8 }{
+        .{ null, "SELECT ", "1", 2000, " LIMIT 0" },
+        .{ error.TooManyColumns, "SELECT ", "1", 2001, "" },
+        .{ null, "SELECT ", "*", 1000, " FROM t" },
+        .{ error.TooManyColumns, "SELECT 1, ", "*", 1000, " FROM t" },
+        .{ error.TooManyColumns, "SELECT ", "t.*", 1001, " FROM t" },
+        .{ null, "SELECT a FROM t ORDER BY ", "b", 2000, "" },
+        .{ error.TooManyColumns, "SELECT a FROM t ORDER BY ", "b", 2001, "" },
+        .{ error.TooManyColumns, "SELECT a FROM t GROUP BY ", "b", 2001, "" },
+        // Here `z` has 1002 parts, and the condition has 2 besides those of each `z`.
+        .{ null, in_condition, "z", 990, ")" },
+        .{ error.StatementTooLarge, in_condition, "z", 1000, ")" },
+        .{ error.StatementTooLarge, in_order, "1", 1000, "" },
+    }) |case| {
+        const sql = try std.mem.concat(arena.allocator(), u8, &.{ case[1], try list(arena.allocator(), case[2], case[3]), case[4] });
+        errdefer std.debug.print("sql: {s}...{s}, {d} times {s}\n", .{ case[1][0..@min(case[1].len, 30)], case[4], case[3], case[2] });
+        if (case[0]) |expected| try testing.expectError(expected, db.query(sql)) else try expectRows(&.{}, db, sql);
+        try testing.expectEqual(.none, WatchedLock.level);
+    }
+    const long = try arena.allocator().alloc(u8, max_len + 1);
+    @memset(long, ' ');
+    @memcpy(long[0.."SELECT 1".len], "SELECT 1");
+    try expectRows(&.{&.{.{ .integer = 1 }}}, db, long[0..max_len]);
+    try testing.expectError(error.StatementTooLong, db.query(long));
+    try testing.expectError(error.StatementTooLong, db.prepare(long));
+}
+
+test "query: only so many different aggregate functions are computed" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)" }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_]usize{ evaluate.max_aggregates, evaluate.max_aggregates + 1 }) |count| {
+        var sql: std.ArrayList(u8) = .empty;
+        defer sql.deinit(testing.allocator);
+        // The same one counts only once.
+        try sql.appendSlice(testing.allocator, "SELECT 1 IN (sum(0)");
+        for (0..count) |i| try sql.print(testing.allocator, ", sum({d})", .{i});
+        try sql.appendSlice(testing.allocator, ") FROM t");
+        if (count > evaluate.max_aggregates) try testing.expectError(error.TooManyAggregates, db.query(sql.items)) else try expectRows(&.{&.{.null}}, db, sql.items);
+    }
 }
 
 test "query: a function that only sqlite3 has is not supported, rather than unknown" {

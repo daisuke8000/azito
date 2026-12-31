@@ -52,11 +52,17 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     HexTooBig,
     /// A comparison needs a collation that does not exist.
     UnknownCollation,
+    /// There are more than `max_aggregates` different calls of aggregate functions.
+    TooManyAggregates,
     /// There is an aggregate function where there can be none.
     MisusedAggregate,
     /// There is a function that only sqlite3 has, `->`, or `->>`.
     Unsupported,
 };
+
+/// The most different calls of aggregate functions in a statement. With its default limits, sqlite3 lets one more of them
+/// through than columns.
+pub const max_aggregates = resolve.max_columns + 1;
 
 /// The reasons to refuse an expression for the values of a row.
 pub const Error = functions.CallError || like.Error;
@@ -324,9 +330,42 @@ const Evaluator = struct {
     }
 
     fn binaryValue(self: *const Evaluator, binary: *const Expression.ArithmeticBinary) Error!Value {
+        if (binary.operator == .concat and (isJoin(binary.left) or isJoin(binary.right))) return self.joinedValue(binary);
         const left = try self.value(binary.left);
         const right = try self.value(binary.right);
         return arithmetic.binary(self.arena, binary.operator, left, right, arithmetic.default_max_len);
+    }
+
+    fn isJoin(expression: *const Expression) bool {
+        return expression.* == .arithmetic_binary and expression.arithmetic_binary.operator == .concat;
+    }
+
+    /// Joins all texts of a tree of `||` at once. With one text for each `||`, a deep tree would need the memory for every text on
+    /// the way to the last one.
+    fn joinedValue(self: *const Evaluator, binary: *const Expression.ArithmeticBinary) Error!Value {
+        var texts: std.ArrayList([]const u8) = .empty;
+        _ = try self.addJoined(&texts, binary) orelse return .null;
+        return .{ .text = try std.mem.concat(self.arena, u8, texts.items) };
+    }
+
+    /// Adds the texts that `binary`, a `||`, joins. Returns the length of all of them, or null if the result is NULL. Refuses what
+    /// is too long at the same `||` as if each of them made a text.
+    fn addJoined(self: *const Evaluator, texts: *std.ArrayList([]const u8), binary: *const Expression.ArithmeticBinary) Error!?usize {
+        const left = try self.addOperand(texts, binary.left);
+        const right = try self.addOperand(texts, binary.right);
+        return try arithmetic.joinedLen(left orelse return null, right orelse return null, arithmetic.default_max_len);
+    }
+
+    fn addOperand(self: *const Evaluator, texts: *std.ArrayList([]const u8), operand: *const Expression) Error!?usize {
+        if (isJoin(operand)) return self.addJoined(texts, &operand.arithmetic_binary);
+        return self.addText(texts, try self.value(operand));
+    }
+
+    fn addText(self: *const Evaluator, texts: *std.ArrayList([]const u8), operand: Value) Error!?usize {
+        if (compare.isNull(operand)) return null;
+        const text = try arithmetic.textOf(self.arena, operand);
+        try texts.append(self.arena, text);
+        return text.len;
     }
 
     fn castValue(self: *const Evaluator, cast: *const Expression.Cast) Error!Value {
@@ -945,13 +984,16 @@ pub const Preparer = struct {
         const index = for (aggregates.calls.items, 0..) |*other, i| {
             if (resolve.areSameCalls(call, other.resolved)) break i;
         } else aggregates.calls.items.len;
-        if (index == aggregates.calls.items.len) try aggregates.calls.append(self.arena, .{
-            .function = function,
-            .arguments = try self.expressionsOf(arguments),
-            .is_distinct = call.is_distinct,
-            .collation = collation,
-            .resolved = call,
-        });
+        if (index == aggregates.calls.items.len) {
+            if (index == max_aggregates) return error.TooManyAggregates;
+            try aggregates.calls.append(self.arena, .{
+                .function = function,
+                .arguments = try self.expressionsOf(arguments),
+                .is_distinct = call.is_distinct,
+                .collation = collation,
+                .resolved = call,
+            });
+        }
         const result = try self.combine(.{ .column = try self.placeOf(.{ .aggregate = index }) }, arguments);
         result.is_constant = false;
         result.refusal = null;
@@ -1344,12 +1386,13 @@ fn evaluateDeepTrees() !void {
     // An alias can make a tree twice as deep as the parser does.
     const depth = 2 * @import("sql_expression.zig").max_depth;
     const one: Resolved = .{ .number = "1" };
-    for ([_]enum { sum, @"and", case, in, between, like, call, coalesce, not }{ .sum, .@"and", .case, .in, .between, .like, .call, .coalesce, .not }) |kind| {
+    for ([_]enum { sum, join, @"and", case, in, between, like, call, coalesce, not }{ .sum, .join, .@"and", .case, .in, .between, .like, .call, .coalesce, .not }) |kind| {
         var tree: *const Resolved = &one;
         for (1..depth) |_| {
             const next = try arena.create(Resolved);
             next.* = switch (kind) {
                 .sum => .{ .binary = .{ .operator = .add, .left = tree, .right = &one } },
+                .join => .{ .binary = .{ .operator = .concat, .left = tree, .right = &.{ .text = "" } } },
                 .@"and" => .{ .binary = .{ .operator = .@"and", .left = tree, .right = &.{ .text = "1" } } },
                 .case => .{ .case = .{ .operand = null, .branches = try arena.dupe(Resolved.Case.Branch, &.{.{ .when = tree.*, .then = one }}), .otherwise = null } },
                 .in => .{ .in = .{ .value = &one, .items = try arena.dupe(Resolved, &.{tree.*}) } },
@@ -1368,7 +1411,7 @@ fn evaluateDeepTrees() !void {
             .not => 0,
             else => 1,
         };
-        try testing.expectEqualDeep(Value{ .integer = expected }, try evaluate(arena, &expression, &.{}));
+        try testing.expectEqualDeep(if (kind == .join) Value{ .text = "1" } else Value{ .integer = expected }, try evaluate(arena, &expression, &.{}));
         try testing.expectEqual(expected != 0, try isTrue(arena, &expression, &.{}));
 
         // The second call is compared with the first one, down to the end of both trees.
@@ -1376,6 +1419,47 @@ fn evaluateDeepTrees() !void {
         var results: Preparer = .{ .arena = arena, .aggregates = &aggregates };
         for (0..2) |_| _ = try results.prepare(&.{ .call = .{ .name = .{ .text = "max" }, .arguments = &.{tree.*} } });
         try testing.expectEqual(1, aggregates.calls.items.len);
+    }
+}
+
+test "evaluate: a tree of || joins its texts in order, with the memory for only one result" {
+    try expectValue(.{ .text = "1abc" }, "(i || 'a') || ('b' || 'c')");
+    try expectValue(.{ .text = "11.0ab" }, "i || (r || ('a' || x'62'))");
+    for ([_][]const u8{ "'a' || NULL || 'b'", "'a' || ('b' || NULL)", "NULL || ('a' || 'b') || 'c'" }) |source| try expectValue(.null, source);
+    // The other operands are computed even beside a NULL.
+    try expectRefused(error.IntegerOverflow, .value, &.{"NULL || 'a' || " ++ failing});
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text: Expression = .{ .constant = .{ .text = &@as([1000]u8, @splat('x')) } };
+    for ([_]bool{ true, false }) |is_left| {
+        var tree = &text;
+        for (1..1000) |_| {
+            const next = try arena.create(Expression);
+            next.* = .{ .arithmetic_binary = .{ .operator = .concat, .left = if (is_left) tree else &text, .right = if (is_left) &text else tree } };
+            tree = next;
+        }
+        const buffer = try arena.alloc(u8, 2_000_000);
+        var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+        try testing.expectEqual(1_000_000, (try evaluate(fixed.allocator(), tree, &.{})).text.len);
+    }
+}
+
+test "evaluate: a joined text that is too long is refused where sqlite3 makes it" {
+    // Only the length is looked at, never the bytes.
+    const start: [*]const u8 = "";
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const long: Expression = .{ .constant = .{ .text = start[0..functions.max_length] } };
+    const a: Expression = .{ .constant = .{ .text = "a" } };
+    const empty: Expression = .{ .constant = .null };
+    const too_long: Expression = .{ .arithmetic_binary = .{ .operator = .concat, .left = &long, .right = &a } };
+    const with_null: Expression = .{ .arithmetic_binary = .{ .operator = .concat, .left = &long, .right = &empty } };
+    for ([_]*const Expression{ &a, &empty }) |other| {
+        try testing.expectError(error.TooBig, evaluate(arena.allocator(), &.{ .arithmetic_binary = .{ .operator = .concat, .left = &too_long, .right = other } }, &.{}));
+        try testing.expectError(error.TooBig, evaluate(arena.allocator(), &.{ .arithmetic_binary = .{ .operator = .concat, .left = other, .right = &too_long } }, &.{}));
+        try testing.expectEqualDeep(Value.null, try evaluate(arena.allocator(), &.{ .arithmetic_binary = .{ .operator = .concat, .left = other, .right = &with_null } }, &.{}));
     }
 }
 

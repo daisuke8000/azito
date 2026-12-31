@@ -206,6 +206,7 @@ pub fn reasonOf(err: Error) ![]const u8 {
         error.HexTooBig => "hex literal too big: ",
         error.UnknownCollation => "no such collation sequence: ",
         error.MisusedAggregate => "misuse of aggregate",
+        error.TooManyAggregates => " aggregate terms",
         error.IntegerOverflow => "integer overflow",
         error.InvalidEscape => "ESCAPE expression must be a single character",
         error.PatternTooLong => "LIKE or GLOB pattern too complex",

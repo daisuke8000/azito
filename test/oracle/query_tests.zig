@@ -70,6 +70,7 @@ fn reasonOf(err: Error) ![]const u8 {
         error.DatatypeMismatch => "datatype mismatch",
         error.MisusedHaving => "HAVING clause on a non-aggregate query",
         error.OutOfRange => " BY term out of range - should be between 1 and ",
+        error.TooManyColumns => "too many ",
         error.Unsupported => "",
         else => evaluate_tests.reasonOf(switch (err) {
             inline error.UnknownFunction,
@@ -77,6 +78,7 @@ fn reasonOf(err: Error) ![]const u8 {
             error.HexTooBig,
             error.UnknownCollation,
             error.MisusedAggregate,
+            error.TooManyAggregates,
             error.IntegerOverflow,
             error.InvalidEscape,
             error.PatternTooLong,
@@ -260,6 +262,59 @@ test "query: what sqlite3 refuses is refused for the same reason" {
                 "SELECT 1 WHERE 0 AND " ++ failing,                 "SELECT 1 WHERE NULL AND " ++ failing,                      "SELECT 1 WHERE " ++ failing ++ " AND NULL",
             };
             _ = try compare(arena, space, sqlite3, "known.db", opened.db, &sources, .same);
+        }
+    }.run);
+}
+
+test "query: the most columns, terms, and aggregate functions are those of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions have no limit for the aggregate functions.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "known.db", known_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "known.db");
+            defer opened.deinit();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const max_columns = azito.resolve.max_columns;
+            const max_aggregates = azito.evaluate.max_aggregates;
+            // Each part is there as often as the number says, and each `#` is another number every time.
+            const cases = [_]struct { usize, []const u8, []const u8, []const u8, bool }{
+                .{ max_columns, "SELECT ", "#", "", true },
+                .{ max_columns + 1, "SELECT ", "#", "", false },
+                .{ max_columns / 5, "SELECT ", "smallest.*, 1, 2, 3", " FROM smallest", true },
+                .{ max_columns / 5, "SELECT 1, ", "smallest.*, 1, 2, 3", " FROM smallest", false },
+                .{ max_columns, "SELECT id FROM t ORDER BY ", "id + #", "", true },
+                .{ max_columns + 1, "SELECT id FROM t ORDER BY ", "id + #", "", false },
+                .{ max_columns + 1, "SELECT 1 ORDER BY ", "1", "", false },
+                .{ max_columns, "SELECT 1 FROM t GROUP BY ", "id + #", "", true },
+                .{ max_columns + 1, "SELECT 1 FROM t GROUP BY ", "id + #", "", false },
+                .{ max_aggregates, "SELECT 1 IN (", "sum(#)", ") FROM t", true },
+                .{ max_aggregates + 1, "SELECT 1 IN (", "sum(#)", ") FROM t", false },
+                .{ max_aggregates + 1, "SELECT 1 FROM t GROUP BY id HAVING 1 IN (", "sum(#)", ")", false },
+            };
+            var sources: [cases.len][]const u8 = undefined;
+            var list: [cases.len]statements.Statement = undefined;
+            for (cases, &sources, &list, 0..) |case, *source, *statement, n| {
+                const count, const head, const part, const tail, _ = case;
+                var sql: Io.Writer.Allocating = .init(arena);
+                try sql.writer.writeAll(head);
+                for (0..count) |i| {
+                    if (i > 0) try sql.writer.writeAll(", ");
+                    for (part) |byte| if (byte == '#') try sql.writer.print("{d}", .{i}) else try sql.writer.writeByte(byte);
+                }
+                try sql.writer.writeAll(tail);
+                source.* = sql.written();
+                statement.* = .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer{d} AS {s}", .{ n, source.* }), .columns = 0 };
+            }
+            const answers = try statements.run(arena, space, sqlite3, "known.db", &list, &log.writer);
+            for (cases, sources, answers) |case, source, found| {
+                errdefer std.debug.print("{d} times: {s}...\nsqlite3: {?s}\n", .{ case[0], source[0..@min(source.len, 40)], found.refusal });
+                const outcome = try answer(arena, opened.db, source);
+                try testing.expectEqual(case[4], outcome.refusal == null);
+                if (outcome.refusal) |err| try expectReason(err, found.refusal) else try testing.expectEqual(null, found.refusal);
+            }
         }
     }.run);
 }
