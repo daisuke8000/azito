@@ -48,3 +48,10 @@ Alice
 BOB
 bob
 carol
+$ azito query reserved-0.db "SELECT DISTINCT name FROM people"
+bob
+Alice
+carol
+$ azito query reserved-0.db "SELECT DISTINCT age IS NULL FROM people ORDER BY 1 DESC"
+1
+0

@@ -34,6 +34,8 @@ pub const convert = @import("convert.zig");
 pub const create_table = @import("create_table.zig");
 /// A cursor that walks the tree of a table and reads the content bytes of its rows.
 pub const cursor = @import("cursor.zig");
+/// Finds the rows of a `DISTINCT` that were there before.
+pub const distinct = @import("distinct.zig");
 /// Computes expressions from the values of one row.
 pub const evaluate = @import("evaluate.zig");
 /// The functions that SQL can call by name.
@@ -90,6 +92,7 @@ test {
     _ = @import("cursor.zig");
     _ = @import("database.zig");
     _ = @import("default_value.zig");
+    _ = @import("distinct.zig");
     _ = @import("evaluate.zig");
     _ = @import("filesystem.zig");
     _ = @import("functions.zig");
