@@ -70,3 +70,5 @@ $ azito query reserved-0.db "SELECT age IS NULL, count(*) FROM people GROUP BY 1
 0	2
 $ azito query reserved-0.db "SELECT count(*) FROM empty HAVING count(*) = 0"
 0
+$ azito query reserved-0.db "SELECT group_concat(name), group_concat(DISTINCT name), group_concat(age, ' + ') FROM people"
+bob,Alice,carol,BOB	bob,Alice,carol	30 + 25

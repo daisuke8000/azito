@@ -93,6 +93,8 @@ pub fn expectReason(err: Error, refusal: ?[]const u8) !void {
     errdefer std.debug.print("azito: {t}\n", .{err});
     const found = refusal orelse return error.NotRefused;
     if (std.mem.find(u8, found, reason) != null) return;
+    // sqlite3 has another message for a `DISTINCT` in an aggregate function.
+    if (err == error.WrongArgumentCount and std.mem.find(u8, found, "DISTINCT aggregates must have exactly one argument") != null) return;
     // sqlite3 has another message for these in a `GROUP BY`.
     const is_aggregate = err == error.MisusedAggregate or err == error.MisusedAlias;
     if (!is_aggregate or std.mem.find(u8, found, "aggregate functions are not allowed in the GROUP BY clause") == null) return error.RefusedForAnotherReason;
@@ -300,11 +302,11 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT group_concat(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING group_concat(s)",    "SELECT group_concat(s) FROM t",     "SELECT 1 ORDER BY string_agg(1, 2)",
-                "SELECT 1 FROM t, k",                       "SELECT 1 FROM t JOIN k",                           "SELECT 1 FROM t LEFT JOIN k ON 1",  "SELECT 1 FROM t NATURAL JOIN k",
-                "SELECT (SELECT 1)",                        "SELECT 1 FROM (SELECT 2)",                         "SELECT 1 UNION SELECT 2",           "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",                       "SELECT a FROM computed",                           "SELECT 1 FROM sqlite_schema",       "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
-                "SELECT count(*) OVER () FROM t",           "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t", "SELECT a FROM computed GROUP BY a", "SELECT count(s ORDER BY s) FROM t",
+                "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t", "SELECT 1 ORDER BY string_agg(1, 2)",
+                "SELECT 1 FROM t, k",                           "SELECT 1 FROM t JOIN k",                            "SELECT 1 FROM t LEFT JOIN k ON 1",  "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION SELECT 2",           "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",       "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a", "SELECT count(s ORDER BY s) FROM t",
             };
             for (sources) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
@@ -1556,6 +1558,8 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.grouped_with_rows > seeds.count);
             try testing.expect(seen.having_with_rows > seeds.count);
             try testing.expect(seen.having_shorter > seeds.count);
+            try testing.expect(seen.joined > seeds.count);
+            try testing.expect(seen.joined_distinct > seeds.count / 10);
         }
     }.run);
 }
@@ -1596,6 +1600,10 @@ const SeenAnswers = struct {
     having_with_rows: usize = 0,
     /// How many statements with a `HAVING` have more rows without it.
     having_shorter: usize = 0,
+    /// How many of `with_rows` have a `group_concat`.
+    joined: usize = 0,
+    /// How many of `joined` have one with a `DISTINCT`.
+    joined_distinct: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -1672,6 +1680,10 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         if (query.has_aggregate and outcome.column_count != null) {
             if (outcome.refusal != null) seen.aggregate_refused += 1 else if (outcome.rows.len > 0) seen.aggregated += 1;
         }
+        if (outcome.rows.len > 0 and outcome.refusal == null) {
+            if (std.ascii.findIgnoreCase(query.sql, "group_concat(") != null) seen.joined += 1;
+            if (std.ascii.findIgnoreCase(query.sql, "group_concat(DISTINCT ") != null) seen.joined_distinct += 1;
+        }
         if (query.is_misused and outcome.column_count == null) seen.misused += 1;
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
@@ -1701,7 +1713,7 @@ test "query: a statement that azito does not support fails the comparison of a s
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
             const supported: query_gen.Query = .{ .sql = "SELECT a FROM t", .column_count = 1 };
-            const unsupported: query_gen.Query = .{ .sql = "SELECT group_concat(a) FROM t GROUP BY a", .column_count = 1 };
+            const unsupported: query_gen.Query = .{ .sql = "SELECT json_group_array(a) FROM t GROUP BY a", .column_count = 1 };
             const setup = "CREATE TABLE t(a);\nINSERT INTO t VALUES (1), (1);\n";
             var seen: SeenAnswers = .{};
             var log: Io.Writer.Allocating = .init(arena);
@@ -1712,7 +1724,7 @@ test "query: a statement that azito does not support fails the comparison of a s
             const result = compareScript(arena, space, sqlite3, 77, .{ .setup = setup, .queries = &.{ supported, unsupported } }, &seen, &log.writer);
             try testing.expectError(error.Unsupported, result);
             errdefer std.debug.print("{s}", .{log.written()});
-            for ([_][]const u8{ "seed: 77\n", "sql: SELECT group_concat(a) FROM t GROUP BY a\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
+            for ([_][]const u8{ "seed: 77\n", "sql: SELECT json_group_array(a) FROM t GROUP BY a\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
             try testing.expect(std.mem.find(u8, log.written(), supported.sql) == null);
         }
     }.run);
