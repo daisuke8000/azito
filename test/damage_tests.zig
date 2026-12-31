@@ -1334,7 +1334,8 @@ test "damage: the rows of every table can be kept as they are, however small the
         const file = WatchedLock.wrap(sample.raw);
         const db: *azito.Database = try .open(testing.allocator, file, .{});
         defer db.close();
-        const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 4096 });
+        // Room for what is there before the first row, such as the first step in which a list grows. That depends on the CPU.
+        const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 16 * 1024 });
         defer small.close();
         for (try db.entries()) |entry| {
             if (entry.object != .table) continue;

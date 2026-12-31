@@ -1687,7 +1687,8 @@ test "evaluate: a tree of || joins its texts in order, with the memory for only 
             next.* = .{ .arithmetic_binary = .{ .operator = .concat, .left = if (is_left) tree else &text, .right = if (is_left) &text else tree } };
             tree = next;
         }
-        const buffer = try arena.alloc(u8, 2_000_000);
+        // One text for each `||` would need 500 MB.
+        const buffer = try arena.alloc(u8, 4_000_000);
         var fixed: std.heap.FixedBufferAllocator = .init(buffer);
         var budget: Budget = .{ .gpa = fixed.allocator() };
         var memory: Memory = .init(&budget);
@@ -1768,16 +1769,14 @@ test "evaluate: the values that are computed for one row have a limit together, 
 }
 
 test "evaluate: what is kept from one row to the next has the same limit as the values of the row" {
-    var budget: Budget = .{ .gpa = testing.allocator, .max = 300 };
+    // Nothing here grows in steps, because these depend on the CPU.
+    const held = 60;
+    var budget: Budget = .{ .gpa = testing.allocator, .max = held + 49 };
     const kept = budget.allocator();
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(kept);
-    try list.appendNTimes(kept, 'x', 60);
-    const held = budget.total;
-    try testing.expect(held >= 60 and held <= 260);
+    const copy = try kept.alloc(u8, held);
+    try testing.expectEqual(held, budget.total);
     var memory: Memory = .init(&budget);
     defer memory.deinit();
-    budget.max = held + 49;
     const text: Expression = .{ .constant = .{ .text = &@as([50]u8, @splat('y')) } };
     const upper: Expression = .{ .call = .{ .function = try functions.find("upper", 1), .arguments = (&text)[0..1], .collation = .binary } };
     try testing.expectError(error.TooBig, evaluate(&memory, &upper, &.{}));
@@ -1789,7 +1788,7 @@ test "evaluate: what is kept from one row to the next has the same limit as the 
     // Only the last failure counts.
     try testing.expectEqual(error.OutOfMemory, budget.explain(error.OutOfMemory));
     memory.reset(.free_all);
-    list.clearAndFree(kept);
+    kept.free(copy);
     try testing.expectEqual(0, budget.total);
 }
 

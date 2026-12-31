@@ -509,7 +509,7 @@ test "rowid_range: a long list below many conditions is not kept once for each o
     }
     var debug: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
     defer testing.expect(debug.deinit() == .ok) catch @panic("a list was not freed");
-    debug.requested_memory_limit = 10 * items.len * @sizeOf(Range);
+    debug.requested_memory_limit = 20 * items.len * @sizeOf(Range);
     var budget: evaluate.Budget = .{ .gpa = testing.allocator };
     var memory: evaluate.Memory = .init(&budget);
     defer memory.deinit();

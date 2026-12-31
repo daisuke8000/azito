@@ -1124,7 +1124,7 @@ pub const Rows = struct {
         const cursor = if (self.cursor) |*cursor| cursor else return;
         try needs.read(arena, cursor, values);
         if (!self.keepsRows()) return;
-        for (needs.stored) |stored| self.memory.budget.allow(allowance_per_value + switch (values[stored.place]) {
+        for (needs.stored) |stored| self.memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
             .text, .blob => |content| allowed_copies *| content.len,
             .null, .integer, .real => 0,
         });
