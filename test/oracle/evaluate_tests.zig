@@ -360,6 +360,77 @@ test "evaluate: parts are computed, and refused, where sqlite3 does it" {
     }.run);
 }
 
+test "evaluate: coalesce, ifnull, nullif, min and max have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const one: Value = .{ .integer = 1 };
+            const Known = struct { []const u8, [3]Value };
+            try expectKnown(arena, space, sqlite3, Known, &.{
+                .{ "coalesce(1, " ++ failing ++ ")", @splat(one) },
+                .{ "coalesce(1, " ++ failing_with_column ++ ")", @splat(one) },
+                .{ "ifnull(k, " ++ failing_with_column ++ ")", .{ one, .{ .integer = 2 }, .{ .integer = 3 } } },
+                .{ "coalesce(i, x, 1, " ++ failing_with_column ++ ")", .{ one, .{ .integer = 2 }, one } },
+                .{ "nullif(1, 1.0)", @splat(.null) },
+                .{ "nullif(1, '1')", @splat(one) },
+                .{ "nullif('a' COLLATE NOCASE, 'A')", @splat(.null) },
+                .{ "nullif('ABC', c)", .{ .null, .null, .{ .text = "ABC" } } },
+                .{ "nullif(i, '1')", .{ one, .{ .integer = 2 }, .null } },
+                .{ "max(1, NULL)", @splat(.null) },
+                .{ "min(i, 5)", .{ one, .{ .integer = 2 }, .null } },
+                .{ "max('a', 'B' COLLATE NOCASE)", @splat(.{ .text = "B" }) },
+                .{ "max('a', 'B' COLLATE NOCASE, 'C' COLLATE BINARY)", @splat(.{ .text = "C" }) },
+                // A column without a written collation has BINARY, but the rowid has none.
+                .{ "max(x, 'a', 'B' COLLATE NOCASE)", .{ .{ .text = "a" }, .{ .text = "a" }, .null } },
+                .{ "max(k, 'a', 'B' COLLATE NOCASE)", @splat(.{ .text = "B" }) },
+                .{ "max('B', +c)", .{ .{ .text = "B" }, .{ .text = "B" }, .{ .text = "B" } } },
+                .{ "max('B', c || '')", .{ .{ .text = "abc" }, .{ .text = "B" }, .{ .text = "abd" } } },
+                .{ "typeof(max(1, 1.0))", @splat(.{ .text = "integer" }) },
+                .{ "typeof(max(1.0, 1))", @splat(.{ .text = "real" }) },
+                .{ "typeof(min(1, 1.0))", @splat(.{ .text = "real" }) },
+                .{ "typeof(min(1.0, 1))", @splat(.{ .text = "integer" }) },
+            });
+        }
+    }.run);
+}
+
+test "evaluate: calls of coalesce, ifnull, nullif, min and max are refused as by sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const refused = [_]struct { Error, []const u8 }{
+                .{ error.WrongArgumentCount, "coalesce()" },
+                .{ error.WrongArgumentCount, "coalesce(1)" },
+                .{ error.WrongArgumentCount, "ifnull(1)" },
+                .{ error.WrongArgumentCount, "ifnull(1, 2, 3)" },
+                .{ error.WrongArgumentCount, "nullif(1)" },
+                .{ error.WrongArgumentCount, "max()" },
+                .{ error.WrongArgumentCount, "min(*)" },
+                .{ error.UnknownFunction, "coalesce(1, nope(1))" },
+                .{ error.HexTooBig, "coalesce(1, 0x10000000000000000)" },
+                .{ error.HexTooBig, "max('a' COLLATE nope, 0x10000000000000000)" },
+                .{ error.UnknownCollation, "max('a' COLLATE nope, 'b')" },
+                .{ error.UnknownCollation, "nullif(1, 2 COLLATE nope)" },
+                .{ error.UnknownCollation, "min(1, 'a' COLLATE nope, 'b' COLLATE NOCASE)" },
+                .{ error.IntegerOverflow, "coalesce(NULL, " ++ failing ++ ")" },
+                .{ error.IntegerOverflow, "ifnull(NULL, " ++ failing_with_column ++ ")" },
+                .{ error.IntegerOverflow, "nullif(NULL, " ++ failing_with_column ++ ")" },
+                .{ error.IntegerOverflow, "max(NULL, " ++ failing_with_column ++ ")" },
+            };
+            // Neither looks up the collation that does not exist.
+            const answered = [_][]const u8{ "coalesce(1, 'a' COLLATE nope)", "max(s, 0 COLLATE nope)" };
+            var cases: [refused.len + answered.len]Case = undefined;
+            for (cases[0..refused.len], refused) |*case, one| case.* = .{ .source = one[1], .has_condition = false };
+            for (cases[refused.len..], answered) |*case, source| case.* = .{ .source = source, .has_condition = false };
+            var seen: Seen = .{};
+            const outcomes = try compare(arena, space, sqlite3, well_known, &cases, &seen);
+            for (outcomes[0..refused.len], refused) |outcome, one| {
+                errdefer std.debug.print("source: {s}\n", .{one[1]});
+                try testing.expectEqualDeep(Outcome{ .refused = one[0] }, outcome);
+            }
+            for (outcomes[refused.len..]) |outcome| try testing.expect(outcome == .rows);
+        }
+    }.run);
+}
+
 /// Makes a table with one row, and expressions for it.
 pub const Generator = struct {
     arena: Allocator,
@@ -431,7 +502,7 @@ pub const Generator = struct {
 
     fn expression(self: *Generator, out: *Io.Writer, depth: usize) Io.Writer.Error!void {
         if (depth == 0) return self.leaf(out);
-        switch (self.random.uintLessThan(u8, 24)) {
+        switch (self.random.uintLessThan(u8, 26)) {
             0, 1 => {
                 try out.writeAll(self.pick(&.{ "-", "+", "~", "NOT ", "NOT " }));
                 try self.operand(out, depth);
@@ -503,7 +574,7 @@ pub const Generator = struct {
                     if (self.can_fail or !std.mem.eql(u8, function.name, "abs")) break function;
                 };
                 try out.print("{s}(", .{function.name});
-                for (0..self.random.intRangeAtMost(usize, function.min_arguments, function.max_arguments)) |i| {
+                for (0..self.random.intRangeAtMost(usize, function.min_arguments, @min(function.max_arguments, 4))) |i| {
                     if (i > 0) try out.writeAll(", ");
                     try self.operand(out, depth);
                 }
@@ -523,7 +594,7 @@ pub const Generator = struct {
             .none => {},
             .computed => return out.writeAll(self.pick(self.failures)),
             .unknown_function => return out.writeAll(self.pick(&.{ "nope(1)", "abs(nope(a))", "nope()" })),
-            .argument_count => return out.writeAll(self.pick(&.{ "length()", "abs(1, a)", "abs(round())" })),
+            .argument_count => return out.writeAll(self.pick(&.{ "length()", "abs(1, a)", "abs(round())", "coalesce(a)", "nullif(1)", "max()" })),
             .number => return out.writeAll(self.pick(&.{ "0x10000000000000000", "-0x8000000000000000" })),
             .collation => return out.writeAll(self.pick(&.{ "'a' COLLATE nope", "a COLLATE nope" })),
         };

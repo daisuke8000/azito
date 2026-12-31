@@ -460,7 +460,7 @@ test "query: a function that only sqlite3 has is not supported, rather than unkn
     defer fixture.deinit();
     const db: *Database = try .open(testing.allocator, fixture.file, .{});
     defer db.close();
-    for ([_][]const u8{ "SELECT coalesce(a, 1) FROM t", "SELECT MAX(a, 1) FROM t", "SELECT 1 FROM t WHERE sum()", "SELECT 1 OR char(65)" }) |sql| {
+    for ([_][]const u8{ "SELECT iif(a, 1, 2) FROM t", "SELECT PRINTF(a, 1) FROM t", "SELECT 1 FROM t WHERE sum()", "SELECT 1 OR char(65)" }) |sql| {
         errdefer std.debug.print("sql: {s}\n", .{sql});
         try testing.expectError(error.Unsupported, db.query(sql));
     }

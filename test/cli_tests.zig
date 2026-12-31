@@ -371,7 +371,7 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
         .{ "SELECT 'a' LIKE 'b' ESCAPE 'cc'", "the text after ESCAPE must be a single character" },
         .{ "SELECT name FROM people ORDER BY name", unsupported },
         .{ "SELECT count(*) FROM people", unsupported },
-        .{ "SELECT coalesce(age, 0) FROM people", unsupported },
+        .{ "SELECT iif(age, 1, 0) FROM people", unsupported },
         .{ "SELECT 1 FROM people, empty", unsupported },
         .{ "SELECT 1 FROM sqlite_schema", unsupported },
         .{ "DELETE FROM people", unsupported },
