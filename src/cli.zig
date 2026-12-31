@@ -472,7 +472,7 @@ fn explain(err: Error) []const u8 {
         error.HexTooBig => "a hexadecimal number in the SQL does not fit in 64 bits",
         error.DatatypeMismatch => "the value of LIMIT or OFFSET is not an integer",
         error.IntegerOverflow => "the result of a function does not fit in a 64-bit integer",
-        error.TooBig => "a computed text or blob is too big",
+        error.TooBig => "a computed text or blob, or all that has to be kept in memory for the answer, is too big",
         error.PatternTooLong => "a LIKE or GLOB pattern is too long",
         error.InvalidEscape => "the text after ESCAPE must be a single character",
         error.HotJournal => "an unfinished write is left in the -journal file; open the database with sqlite3 and read from it to undo the write, for example with PRAGMA schema_version",

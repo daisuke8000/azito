@@ -173,8 +173,10 @@ fn compute(
     const results = try arena.alloc(Outcome.Row, rows.len);
     const needed = try arena.alloc(Value, preparer.columns.items.len);
     // The arena frees it.
+    const budget = try arena.create(evaluate.Budget);
+    budget.* = .{ .gpa = arena };
     const memory = try arena.create(evaluate.Memory);
-    memory.* = .init(arena);
+    memory.* = .init(budget);
     for (results, rows) |*result, row| {
         for (needed, preparer.columns.items) |*value, source| value.* = row[
             switch (source) {

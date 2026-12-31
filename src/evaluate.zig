@@ -64,7 +64,7 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
 /// through than columns.
 pub const max_aggregates = resolve.max_columns + 1;
 
-/// The reasons to refuse an expression for the values of a row. `error.TooBig` also stands for more than `max_held`.
+/// The reasons to refuse an expression for the values of a row. `error.TooBig` also stands for more than `Budget.max`.
 pub const Error = functions.CallError || like.Error;
 
 /// What a value of a row is.
@@ -280,9 +280,73 @@ fn ofTruth(value: ?bool) Value {
     return .{ .integer = @intFromBool(value orelse return .null) };
 }
 
-/// The most bytes that the values computed for one row take at any one time, so that a statement cannot use up the memory by
-/// asking for many long texts. It is the length of the longest single value. Values that are only read do not count.
+/// The most bytes that the values of a running statement take at any one time, unless `Budget.max` is another number. So a
+/// statement cannot use up the memory by asking for many long texts, or for a copy of one in every row. It is the length of the
+/// longest single value.
 pub const max_held = functions.max_length;
+
+/// Counts the bytes that a running statement holds: the values that are computed for the current row, and everything that is
+/// kept from one row to the next. Values that are only read for the current row do not count.
+pub const Budget = struct {
+    gpa: Allocator,
+    max: usize = max_held,
+    total: usize = 0,
+    /// Whether an allocation failed because of `max`.
+    is_full: bool = false,
+
+    /// For what is kept from one row to the next. Fails if there would be more than `max`. `explain` tells this from a lack of
+    /// memory. `self` may not be moved while it is used.
+    pub fn allocator(self: *Budget) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    /// Makes room for `len` more bytes.
+    pub fn allow(self: *Budget, len: usize) void {
+        self.max +|= len;
+    }
+
+    /// The reason to give for `err`.
+    pub fn explain(self: *Budget, err: anytype) (@TypeOf(err) || error{TooBig}) {
+        defer self.is_full = false;
+        return if (err == error.OutOfMemory and self.is_full) error.TooBig else err;
+    }
+
+    fn hasRoom(self: *Budget, len: usize) bool {
+        if (len <= self.max - self.total) return true;
+        self.is_full = true;
+        return false;
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(len)) return null;
+        const bytes = self.gpa.rawAlloc(len, alignment, return_address) orelse return null;
+        self.total += len;
+        return bytes;
+    }
+
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(new_len -| memory.len)) return false;
+        if (!self.gpa.rawResize(memory, alignment, new_len, return_address)) return false;
+        self.total = self.total - memory.len + new_len;
+        return true;
+    }
+
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        if (!self.hasRoom(new_len -| memory.len)) return null;
+        const bytes = self.gpa.rawRemap(memory, alignment, new_len, return_address) orelse return null;
+        self.total = self.total - memory.len + new_len;
+        return bytes;
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const self: *Budget = @ptrCast(@alignCast(ptr));
+        self.gpa.rawFree(memory, alignment, return_address);
+        self.total -= memory.len;
+    }
+};
 
 /// Holds the values that are computed for one row.
 ///
@@ -290,74 +354,52 @@ pub const max_held = functions.max_length;
 /// long text is not needed once for each level of a deep expression, or for each item of a list.
 pub const Memory = struct {
     arena: std.heap.ArenaAllocator,
-    /// How many bytes `allocator` gave out here.
+    budget: *Budget,
+    /// How many bytes of `budget` this has.
     held: usize = 0,
-    /// The one that this is inside of, however deep. null if this is the outer one.
-    outer: ?*Memory = null,
-    /// Only in the outer one: how many bytes it and everything inside of it hold together.
-    total: usize = 0,
-    /// Only in the outer one: whether an allocation failed because of `max_held`.
-    is_full: bool = false,
 
-    /// Nothing is allocated yet. Call `deinit` when done with it.
-    pub fn init(gpa: Allocator) Memory {
-        return .{ .arena = .init(gpa) };
+    /// Nothing is allocated yet. `budget` has to stay where it is until `deinit`.
+    pub fn init(budget: *Budget) Memory {
+        return .{ .arena = .init(budget.gpa), .budget = budget };
     }
 
-    /// Memory that ends before `self` does. Neither may be moved until then.
-    pub fn inner(self: *Memory) Memory {
-        return .{ .arena = .init(self.arena.child_allocator), .outer = self.outermost() };
+    /// Memory that ends before `self` does.
+    pub fn inner(self: *const Memory) Memory {
+        return .init(self.budget);
     }
 
     /// Frees everything.
     pub fn deinit(self: *Memory) void {
-        self.outermost().total -= self.held;
+        self.budget.total -= self.held;
         self.arena.deinit();
         self.* = undefined;
     }
 
-    /// Forgets all values. There must be nothing inside of this any more.
+    /// Forgets all values.
     pub fn reset(self: *Memory, mode: std.heap.ArenaAllocator.ResetMode) void {
-        self.outermost().total -= self.held;
+        self.budget.total -= self.held;
         self.held = 0;
         _ = self.arena.reset(mode); // It can still be used even if nothing could be retained.
     }
 
-    /// For what does not count for `max_held`, such as the values that are read from a row.
+    /// For what does not count, such as the values that are read from a row.
     pub fn uncounted(self: *Memory) Allocator {
         return self.arena.allocator();
     }
 
-    /// Fails if there would be more than `max_held`. `explain` tells this from a lack of memory.
+    /// Fails if there is no room in `budget`. `Budget.explain` tells this from a lack of memory.
     fn allocator(self: *Memory) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
-    fn outermost(self: *Memory) *Memory {
-        return self.outer orelse self;
-    }
-
-    fn explain(self: *Memory, err: Error) Error {
-        const outer = self.outermost();
-        defer outer.is_full = false;
-        return if (err == error.OutOfMemory and outer.is_full) error.TooBig else err;
-    }
-
-    fn hasRoom(self: *Memory, len: usize) bool {
-        const outer = self.outermost();
-        if (len <= max_held - outer.total) return true;
-        outer.is_full = true;
-        return false;
-    }
-
     fn count(self: *Memory, len: usize) void {
         self.held += len;
-        self.outermost().total += len;
+        self.budget.total += len;
     }
 
     fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
         const self: *Memory = @ptrCast(@alignCast(ptr));
-        if (!self.hasRoom(len)) return null;
+        if (!self.budget.hasRoom(len)) return null;
         const bytes = self.arena.allocator().rawAlloc(len, alignment, return_address) orelse return null;
         self.count(len);
         return bytes;
@@ -367,7 +409,7 @@ pub const Memory = struct {
     fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
         const self: *Memory = @ptrCast(@alignCast(ptr));
         const added = new_len -| memory.len;
-        if (!self.hasRoom(added)) return false;
+        if (!self.budget.hasRoom(added)) return false;
         if (!self.arena.allocator().rawResize(memory, alignment, new_len, return_address)) return false;
         self.count(added);
         return true;
@@ -385,11 +427,11 @@ pub const Memory = struct {
 
 /// Computes `expression`. `row` has the value of each of `Preparer.columns`, as a reader of the table gets
 /// it: an integer that is stored in a REAL column has to be a real number already. The result points into
-/// `expression`, `row`, `memory`, the value of a variable, or static memory. If the values take more than `max_held`, this
+/// `expression`, `row`, `memory`, the value of a variable, or static memory. If there is no room in the budget of `memory`, this
 /// returns `error.TooBig`.
 pub fn evaluate(memory: *Memory, expression: *const Expression, row: []const Value) Error!Value {
     const evaluator: Evaluator = .{ .memory = memory, .row = row };
-    return evaluator.value(expression) catch |err| memory.explain(err);
+    return evaluator.value(expression) catch |err| memory.budget.explain(err);
 }
 
 /// Whether a `WHERE` with this condition keeps the row. NULL counts as false. Nothing stays in `memory`.
@@ -398,7 +440,7 @@ pub fn evaluate(memory: *Memory, expression: *const Expression, row: []const Val
 /// before the first row, so they can be refused even if another condition is false.
 pub fn isTrue(memory: *Memory, condition: *const Expression, row: []const Value) Error!bool {
     const evaluator: Evaluator = .{ .memory = memory, .row = row };
-    return evaluator.holds(condition, false) catch |err| memory.explain(err);
+    return evaluator.holds(condition, false) catch |err| memory.budget.explain(err);
 }
 
 const Evaluator = struct {
@@ -1259,8 +1301,10 @@ fn evaluateSource(arena: Allocator, source: []const u8, purpose: Purpose) !Value
     const row = try arena.alloc(Value, preparer.columns.items.len);
     for (row, preparer.columns.items) |*value, column| value.* = testValue(column);
     // The arena frees it.
+    const budget = try arena.create(Budget);
+    budget.* = .{ .gpa = arena };
     const memory = try arena.create(Memory);
-    memory.* = .init(arena);
+    memory.* = .init(budget);
     return switch (purpose) {
         .value => evaluate(memory, &expression, row),
         .condition => ofTruth(try isTrue(memory, &expression, row)),
@@ -1502,7 +1546,8 @@ test "evaluate: each column is read once, at its place in the row" {
     const second = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &rowid, .right = &column } });
     try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = 2 }, .rowid }), preparer.columns.items);
     const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
-    var memory: Memory = .init(testing.allocator);
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
     defer memory.deinit();
     try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(&memory, &first, &row));
     try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(&memory, &second, &row));
@@ -1552,7 +1597,8 @@ test "evaluate: a variable has the value that is there when it is computed" {
     const equal = try preparer.prepare(&.{ .binary = .{ .operator = .equal, .left = &first, .right = &second } });
     const is_null = try preparer.prepareCondition(&.{ .unary = .{ .operator = .is_null, .operand = &first } });
     try testing.expect(is_null.is_constant);
-    var memory: Memory = .init(testing.allocator);
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
     defer memory.deinit();
     try testing.expectEqualDeep(Value.null, try evaluate(&memory, &joined, &.{}));
     try testing.expect(try isTrue(&memory, &is_null.expression, &.{}));
@@ -1581,7 +1627,8 @@ fn evaluateDeepTrees() !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var memory: Memory = .init(testing.allocator);
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
     defer memory.deinit();
     // An alias can make a tree twice as deep as the parser does.
     const depth = 2 * @import("sql_expression.zig").max_depth;
@@ -1642,7 +1689,8 @@ test "evaluate: a tree of || joins its texts in order, with the memory for only 
         }
         const buffer = try arena.alloc(u8, 2_000_000);
         var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-        var memory: Memory = .init(fixed.allocator());
+        var budget: Budget = .{ .gpa = fixed.allocator() };
+        var memory: Memory = .init(&budget);
         defer memory.deinit();
         try testing.expectEqual(1_000_000, (try evaluate(&memory, tree, &.{})).text.len);
     }
@@ -1651,7 +1699,8 @@ test "evaluate: a tree of || joins its texts in order, with the memory for only 
 test "evaluate: a joined text that is too long is refused where sqlite3 makes it" {
     // Only the length is looked at, never the bytes.
     const start: [*]const u8 = "";
-    var memory: Memory = .init(testing.allocator);
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
     defer memory.deinit();
     const long: Expression = .{ .constant = .{ .text = start[0..functions.max_length] } };
     const a: Expression = .{ .constant = .{ .text = "a" } };
@@ -1687,7 +1736,8 @@ test "evaluate: a list of constants is computed before the value that is looked 
 }
 
 test "evaluate: the values that are computed for one row have a limit together, and what is freed does not count" {
-    var memory: Memory = .init(testing.allocator);
+    var budget: Budget = .{ .gpa = testing.allocator };
+    var memory: Memory = .init(&budget);
     defer memory.deinit();
     const ten: Expression = .{ .constant = .{ .text = "0123456789" } };
     const lowered: Expression = .{ .call = .{ .function = try functions.find("lower", 1), .arguments = (&ten)[0..1], .collation = .binary } };
@@ -1695,25 +1745,52 @@ test "evaluate: the values that are computed for one row have a limit together, 
     // As if there were already other values.
     const others = max_held - 30;
     memory.held = others;
-    memory.total = others;
+    budget.total = others;
     // The value in between counts only until the result is there.
     for ([_]usize{ 10, 20 }) |held| {
         _ = try evaluate(&memory, &twice, &.{});
-        try testing.expectEqual(others + held, memory.total);
+        try testing.expectEqual(others + held, budget.total);
     }
     try testing.expectError(error.TooBig, evaluate(&memory, &twice, &.{}));
-    try testing.expectEqual(others + 20, memory.total);
+    try testing.expectEqual(others + 20, budget.total);
     _ = try evaluate(&memory, &lowered, &.{});
     try testing.expectError(error.TooBig, evaluate(&memory, &lowered, &.{}));
     try testing.expectError(error.TooBig, isTrue(&memory, &lowered, &.{}));
     memory.reset(.retain_capacity);
-    try testing.expectEqual(0, memory.total);
+    try testing.expectEqual(0, budget.total);
     try testing.expect(try isTrue(&memory, &lowered, &.{}));
-    try testing.expectEqual(0, memory.total);
+    try testing.expectEqual(0, budget.total);
     // This is not about the limit.
-    var none: Memory = .init(testing.failing_allocator);
+    var empty: Budget = .{ .gpa = testing.failing_allocator };
+    var none: Memory = .init(&empty);
     defer none.deinit();
     try testing.expectError(error.OutOfMemory, evaluate(&none, &lowered, &.{}));
+}
+
+test "evaluate: what is kept from one row to the next has the same limit as the values of the row" {
+    var budget: Budget = .{ .gpa = testing.allocator, .max = 300 };
+    const kept = budget.allocator();
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(kept);
+    try list.appendNTimes(kept, 'x', 60);
+    const held = budget.total;
+    try testing.expect(held >= 60 and held <= 260);
+    var memory: Memory = .init(&budget);
+    defer memory.deinit();
+    budget.max = held + 49;
+    const text: Expression = .{ .constant = .{ .text = &@as([50]u8, @splat('y')) } };
+    const upper: Expression = .{ .call = .{ .function = try functions.find("upper", 1), .arguments = (&text)[0..1], .collation = .binary } };
+    try testing.expectError(error.TooBig, evaluate(&memory, &upper, &.{}));
+    budget.allow(50);
+    _ = try evaluate(&memory, &upper, &.{});
+    try testing.expectEqual(held + 50, budget.total);
+    try testing.expectError(error.OutOfMemory, kept.alloc(u8, budget.max - budget.total + 1));
+    try testing.expectEqual(error.TooBig, budget.explain(error.OutOfMemory));
+    // Only the last failure counts.
+    try testing.expectEqual(error.OutOfMemory, budget.explain(error.OutOfMemory));
+    memory.reset(.free_all);
+    list.clearAndFree(kept);
+    try testing.expectEqual(0, budget.total);
 }
 
 test "evaluate: running out of memory is reported" {

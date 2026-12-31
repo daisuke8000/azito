@@ -1089,14 +1089,15 @@ const Bounded = struct {
     sample: Sample,
     db: *azito.Database,
 
-    fn init(self: *Bounded) !void {
+    /// `max_held` is that of `Database.Options`.
+    fn init(self: *Bounded, max_held: usize) !void {
         const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, people_path, testing.allocator, .unlimited);
         defer testing.allocator.free(bytes);
         self.limited = .init;
         self.limited.requested_memory_limit = max_memory;
         try self.sample.init(bytes);
         errdefer self.sample.deinit();
-        self.db = try .open(self.limited.allocator(), WatchedLock.wrap(self.sample.raw), .{});
+        self.db = try .open(self.limited.allocator(), WatchedLock.wrap(self.sample.raw), .{ .max_held = max_held });
     }
 
     fn deinit(self: *Bounded) void {
@@ -1132,7 +1133,7 @@ fn runLongStatements() !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
     var bounded: Bounded = undefined;
-    try bounded.init();
+    try bounded.init(azito.evaluate.max_held);
     defer bounded.deinit();
     const max_len = azito.query.max_len;
     // How many times a part is there, how the statement ends, and what is around the part.
@@ -1205,7 +1206,7 @@ fn runLongTexts() !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
     var bounded: Bounded = undefined;
-    try bounded.init();
+    try bounded.init(azito.evaluate.max_held);
     defer bounded.deinit();
     // Every value that is computed here has this text in it.
     const text = try nested(arena_state.allocator(), "", "x", 100_000, "", "", "");
@@ -1253,6 +1254,112 @@ fn runLongTexts() !void {
     try bounded.expect(null, calls.items);
 }
 
+test "damage: long texts that are kept from one row to the next are refused above a limit" {
+    try withUsualStack(runKeptTexts);
+}
+
+fn runKeptTexts() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bounded: Bounded = undefined;
+    // `Bounded` has room for the rest: what an arena allocates before it is needed, and the trees.
+    try bounded.init(16 * 1024 * 1024);
+    defer bounded.deinit();
+    // The table has four rows. This makes 256 KiB, 4 MiB, and 32 MiB for each of them.
+    const small = try nested(arena, "", "hex(", 17, "'xx'", ")", "");
+    const large = try nested(arena, "", "hex(", 21, "'xx'", ")", "");
+    const too_large = try nested(arena, "", "hex(", 24, "'xx'", ")", "");
+    // The same with a long text in the statement and many places that use it.
+    const text = try nested(arena, "'", "x", 100_000, "", "", "'");
+    const z = try std.mem.concat(arena, u8, &.{ "SELECT ", text, " AS z FROM people " });
+    var columns: std.ArrayList(u8) = .empty;
+    var maxima: std.ArrayList(u8) = .empty;
+    var joined: std.ArrayList(u8) = .empty;
+    var different: std.ArrayList(u8) = .empty;
+    var extremes: std.ArrayList(u8) = .empty;
+    for (0..700) |i| {
+        if (i < 60) try columns.print(arena, ", upper(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(name || 'xxxxxxx'))))))))))))))", .{});
+        try maxima.print(arena, ", max(name||z||{d})", .{i});
+        try joined.print(arena, ", group_concat(z||{d})", .{i});
+        try different.print(arena, ", count(DISTINCT name||z||{d})", .{i});
+        try extremes.print(arena, ", min(z||{d})", .{i});
+    }
+    for ([_]struct { ?anyerror, []const []const u8 }{
+        .{ null, &.{ "SELECT ", small, " FROM people ORDER BY age" } },
+        .{ null, &.{ "SELECT DISTINCT name || ", small, " FROM people" } },
+        .{ null, &.{ "SELECT count(*) FROM people GROUP BY name || ", small } },
+        .{ null, &.{ "SELECT max(", small, "), group_concat(", small, "), count(DISTINCT name || ", small, ") FROM people" } },
+        // Without anything that is kept, only the values of one row count.
+        .{ null, &.{ "SELECT ", large, " FROM people" } },
+        .{ null, &.{ "SELECT name FROM people WHERE ", large, " <> name" } },
+        .{ error.TooBig, &.{ "SELECT ", too_large, " FROM people" } },
+
+        .{ error.TooBig, &.{ "SELECT ", large, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT name FROM people ORDER BY name || ", large } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT name || ", large, " FROM people" } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT name || ", large, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT count(*) FROM people GROUP BY name || ", large } },
+        .{ error.TooBig, &.{ "SELECT group_concat(", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT max(", large, "), min(", large, "), max(name || ", large, "), min(name || ", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT count(DISTINCT name || ", large, ") FROM people" } },
+        .{ error.TooBig, &.{ "SELECT name, max(", large, ") FROM people GROUP BY name || rowid" } },
+        // With a limit, only the rows that are given are kept.
+        .{ null, &.{ "SELECT ", large, " FROM people ORDER BY age LIMIT 1" } },
+
+        .{ null, &.{ "SELECT 1", columns.items, " FROM people" } },
+        .{ error.TooBig, &.{ "SELECT 1", columns.items, " FROM people ORDER BY age" } },
+        .{ error.TooBig, &.{ "SELECT DISTINCT 1", columns.items, " FROM people" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", maxima.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", joined.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY 1 + 1 HAVING 1 IN (1", different.items, ")" } },
+        .{ error.TooBig, &.{ z, "GROUP BY rowid + 0 HAVING 1 IN (1", extremes.items, ")" } },
+    }) |case| {
+        try bounded.expect(case[0], try std.mem.concat(arena, u8, case[1]));
+        // Nothing of it is left, so the next statement has the whole limit again.
+        try bounded.expect(null, "SELECT DISTINCT name, count(*) FROM people GROUP BY name ORDER BY age");
+    }
+}
+
+test "damage: the rows of every table can be kept as they are, however small the limit is" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rows: usize = 0;
+    for (try fixtures_tests.listFixtures(arena)) |fixture| {
+        errdefer std.debug.print("{s}.db\n", .{fixture.name});
+        var sample: Sample = undefined;
+        try sample.init(try fixture.read(arena, "db"));
+        defer sample.deinit();
+        const file = WatchedLock.wrap(sample.raw);
+        const db: *azito.Database = try .open(testing.allocator, file, .{});
+        defer db.close();
+        const small: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 4096 });
+        defer small.close();
+        for (try db.entries()) |entry| {
+            if (entry.object != .table) continue;
+            const columns = (try db.table(entry.name)).columns();
+            for ([_][]const u8{
+                "SELECT * FROM \"{t}\" ORDER BY \"{z}\" DESC, \"{a}\"",
+                "SELECT DISTINCT * FROM \"{t}\"",
+                "SELECT DISTINCT * FROM \"{t}\" ORDER BY \"{z}\"",
+                "SELECT \"{a}\", \"{z}\", count(*) FROM \"{t}\" GROUP BY \"{a}\", \"{z}\"",
+                "SELECT max(\"{z}\"), min(\"{a}\"), group_concat(\"{z}\"), count(DISTINCT \"{z}\") FROM \"{t}\"",
+            }) |form| {
+                var sql: []const u8 = form;
+                for ([_][]const u8{ "{t}", "{a}", "{z}" }, [_][]const u8{ entry.name, columns[0].name, columns[columns.len - 1].name }) |mark, name| {
+                    sql = try std.mem.replaceOwned(u8, arena, sql, mark, name);
+                }
+                errdefer std.debug.print("{s}\n", .{sql});
+                const expected: Answer = try .of(db, sql);
+                rows += expected.rows;
+                try testing.expectEqualDeep(expected, try Answer.of(small, sql));
+            }
+        }
+    }
+    try testing.expect(rows > 1000);
+}
+
 test "damage: the deepest statements are answered with a usual stack, and deeper ones are refused" {
     try withUsualStack(runDeepStatements);
 }
@@ -1262,7 +1369,7 @@ fn runDeepStatements() !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var bounded: Bounded = undefined;
-    try bounded.init();
+    try bounded.init(azito.evaluate.max_held);
     defer bounded.deinit();
     const max_depth = azito.sql_expression.max_depth;
     // Each of them adds 1 to the depth.

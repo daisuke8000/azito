@@ -444,7 +444,8 @@ const Finder = struct {
 };
 
 fn expectRanges(expected: []const Range, set: Set) !void {
-    var memory: evaluate.Memory = .init(testing.allocator);
+    var budget: evaluate.Budget = .{ .gpa = testing.allocator };
+    var memory: evaluate.Memory = .init(&budget);
     defer memory.deinit();
     const ranges = try set.ranges(testing.allocator, &memory);
     defer testing.allocator.free(ranges);
@@ -509,7 +510,8 @@ test "rowid_range: a long list below many conditions is not kept once for each o
     var debug: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
     defer testing.expect(debug.deinit() == .ok) catch @panic("a list was not freed");
     debug.requested_memory_limit = 10 * items.len * @sizeOf(Range);
-    var memory: evaluate.Memory = .init(testing.allocator);
+    var budget: evaluate.Budget = .{ .gpa = testing.allocator };
+    var memory: evaluate.Memory = .init(&budget);
     defer memory.deinit();
     const ranges = try set.ranges(debug.allocator(), &memory);
     defer debug.allocator().free(ranges);
