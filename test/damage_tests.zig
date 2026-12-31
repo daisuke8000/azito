@@ -1445,3 +1445,41 @@ fn runDeepStatements() !void {
         try bounded.expect(error.TooDeep, try nested(arena, "SELECT 1 LIMIT ", form[0], max_depth - 1, "1", form[1], ""));
     }
 }
+
+test "damage: long and deep joins are refused with a usual stack and limited memory" {
+    try withUsualStack(runJoins);
+}
+
+fn runJoins() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const from = "SELECT 1 FROM ";
+    const deepest = azito.sql_expression.max_depth - 1;
+    // How many times a part is there, how the statement ends, and what is around the part.
+    for ([_]struct { usize, ?anyerror, []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        .{ 100_000, error.Unsupported, from, "a,", "a", "", "" },
+        .{ 20_000, error.Unsupported, from ++ "a", " NATURAL LEFT JOIN a", "", "", "" },
+        .{ 20_000, error.Unsupported, from ++ "a", " JOIN a ON 1", "", "", "" },
+        .{ 100_000, error.Unsupported, from ++ "a JOIN b USING (", "k,", "k", "", ")" },
+        .{ 100_000, error.Syntax, from ++ "a ", "LEFT ", "JOIN b", "", "" },
+        // Parentheses that change nothing, and those that never end.
+        .{ 100_000, null, from, "(", "people", ")", "" },
+        .{ 100_000, error.Unsupported, from ++ "a, ", "(", "b, c", ")", "" },
+        .{ 300_000, error.Syntax, from, "(", "", "", "" },
+        .{ 50_000, error.Syntax, from, "a JOIN (", "", "", "" },
+        .{ 50_000, error.Syntax, from, "(", "a", ") b", " c d" },
+        // One join in another.
+        .{ deepest, error.Unsupported, from, "a JOIN (", "b, c", ")", "" },
+        .{ deepest + 1, error.TooDeep, from, "a JOIN (", "b, c", ")", "" },
+        .{ 30_000, error.TooDeep, from, "a JOIN (", "b, c", ")", "" },
+        .{ deepest, error.Unsupported, from, "(", "b, c", ") d JOIN e", "" },
+        .{ 30_000, error.TooDeep, from, "(", "b, c", ") d JOIN e", "" },
+    }) |case| {
+        const count, const expected, const head, const before, const middle, const after, const tail = case;
+        _ = arena_state.reset(.free_all);
+        try bounded.expect(expected, try nested(arena_state.allocator(), head, before, count, middle, after, tail));
+    }
+}

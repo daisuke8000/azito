@@ -1,14 +1,14 @@
-//! Reads `SELECT` statements on at most one table into trees, with the same grammar as sqlite3 3.55,
-//! and writes a tree back as text.
+//! Reads `SELECT` statements into trees, with the same grammar as sqlite3 3.55, and writes a tree back
+//! as text.
 //!
 //! No value is computed, and no name is looked up. So what sqlite3 refuses only after it has read the
 //! grammar is read here: a table or column that does not exist, a `*` without a table, a `HAVING` on
-//! rows without a group, or an `ORDER BY 3` with two columns.
+//! rows without a group, an `ORDER BY 3` with two columns, or a join of more than 64 tables. Only an
+//! `ON` or `USING` after a `NATURAL JOIN` is refused here, because the tree has no place for it.
 //!
-//! These are refused with `error.Unsupported`: every other statement, `WITH`, `VALUES`, joins,
-//! subqueries, anything in parentheses after `FROM`, table-valued functions, `UNION`, `EXCEPT`,
-//! `INTERSECT`, `WINDOW`, and what `sql_expression` refuses so. What comes after such a part is not
-//! read, so a mistake there is not found.
+//! These are refused with `error.Unsupported`: every other statement, `WITH`, `VALUES`, subqueries,
+//! table-valued functions, `UNION`, `EXCEPT`, `INTERSECT`, `WINDOW`, and what `sql_expression` refuses
+//! so. What comes after such a part is not read, so a mistake there is not found.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -31,8 +31,8 @@ pub const Select = struct {
     is_distinct: bool = false,
     /// There is at least one.
     columns: []const Column,
-    /// null if there is no `FROM`.
-    table: ?Table = null,
+    /// What the rows come from, joined from left to right. Empty if there is no `FROM`.
+    from: []const Source = &.{},
     where: ?Expression = null,
     /// Empty if there is no `GROUP BY`.
     group_by: []const Expression = &.{},
@@ -57,12 +57,54 @@ pub const Select = struct {
         },
     };
 
-    /// The table that the rows come from.
+    /// One item of a `FROM`, and how it is joined with everything before it in the same list.
+    pub const Source = struct {
+        /// The first one of a list has nothing before it, so it is always `.inner` there.
+        join: Join = .inner,
+        object: Object,
+        alias: ?[]const u8 = null,
+        /// The first one of a list has none.
+        condition: Condition = .none,
+
+        /// What gives the rows of the item.
+        pub const Object = union(enum) {
+            table: Table,
+            /// Two or more in parentheses, which are joined with each other first. Parentheses that change
+            /// nothing are not kept: those around the first items of a list, unless a name follows them,
+            /// and those around a single item. As in sqlite3, such an item has only the name that follows
+            /// the parentheses, so in `a, (b AS c)` it is `b` again.
+            group: []const Source,
+        };
+    };
+
+    /// Which rows a join gives besides the pairs that meet its condition.
+    pub const Join = enum {
+        /// `,`, `JOIN`, or `INNER JOIN`.
+        inner,
+        /// `CROSS JOIN`. It has the rows of `inner`, but sqlite3 always reads the left side first.
+        cross,
+        left,
+        right,
+        /// `FULL JOIN`, or both `LEFT` and `RIGHT`.
+        full,
+    };
+
+    /// Which rows of the two sides of a join belong together.
+    pub const Condition = union(enum) {
+        /// All of them.
+        none,
+        /// Those with the same values in all columns whose name is on both sides.
+        natural,
+        on: Expression,
+        /// Those with the same values in these columns. There is at least one.
+        using: []const []const u8,
+    };
+
+    /// A table of a `FROM`.
     pub const Table = struct {
         /// null if no database is given.
         schema: ?[]const u8 = null,
         name: []const u8,
-        alias: ?[]const u8 = null,
         index: IndexChoice = .any,
     };
 
@@ -107,19 +149,9 @@ pub const Select = struct {
                 },
             }
         }
-        if (self.table) |table| {
+        if (self.from.len > 0) {
             try out.writeAll(" FROM ");
-            if (table.schema) |schema| {
-                try writeName(out, schema);
-                try out.writeByte('.');
-            }
-            try writeName(out, table.name);
-            if (table.alias) |alias| try writeAfter(out, " AS ", alias);
-            switch (table.index) {
-                .any => {},
-                .none => try out.writeAll(" NOT INDEXED"),
-                .only => |index| try writeAfter(out, " INDEXED BY ", index),
-            }
+            try writeSources(out, self.from);
         }
         if (self.where) |*where| try out.print(" WHERE {f}", .{where});
         for (self.group_by, 0..) |*term, i| try out.print("{s}{f}", .{ if (i == 0) " GROUP BY " else ", ", term });
@@ -134,6 +166,50 @@ pub const Select = struct {
         }
     }
 };
+
+/// Calls itself for a group, which the parser keeps from being deeper than `max_depth`.
+fn writeSources(out: *Io.Writer, sources: []const Select.Source) Io.Writer.Error!void {
+    for (sources, 0..) |*source, i| {
+        if (i > 0) {
+            if (source.condition == .natural) try out.writeAll(" NATURAL");
+            try out.writeAll(switch (source.join) {
+                .inner => " JOIN ",
+                .cross => " CROSS JOIN ",
+                .left => " LEFT JOIN ",
+                .right => " RIGHT JOIN ",
+                .full => " FULL JOIN ",
+            });
+        }
+        switch (source.object) {
+            .table => |*table| {
+                if (table.schema) |schema| {
+                    try writeName(out, schema);
+                    try out.writeByte('.');
+                }
+                try writeName(out, table.name);
+            },
+            .group => |group| {
+                try out.writeByte('(');
+                try writeSources(out, group);
+                try out.writeByte(')');
+            },
+        }
+        if (source.alias) |alias| try writeAfter(out, " AS ", alias);
+        if (source.object == .table) switch (source.object.table.index) {
+            .any => {},
+            .none => try out.writeAll(" NOT INDEXED"),
+            .only => |index| try writeAfter(out, " INDEXED BY ", index),
+        };
+        switch (source.condition) {
+            .none, .natural => {},
+            .on => |*condition| try out.print(" ON {f}", .{condition}),
+            .using => |names| {
+                for (names, 0..) |name, n| try writeAfter(out, if (n == 0) " USING (" else ", ", name);
+                try out.writeByte(')');
+            },
+        }
+    }
+}
 
 fn writeName(out: *Io.Writer, name: []const u8) Io.Writer.Error!void {
     try writeQuoted(out, '"', name);
@@ -188,6 +264,14 @@ const Parser = struct {
         "INSERT", "PRAGMA",  "REINDEX", "RELEASE", "REPLACE", "ROLLBACK", "SAVEPOINT", "UPDATE", "VACUUM", "WITH", "VALUES",
     };
 
+    const JoinWord = enum { cross, full, inner, left, natural, outer, right };
+
+    /// The words that can come before a `JOIN`.
+    const join_words = std.static_string_map.StaticStringMapWithEql(JoinWord, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+        .{ "CROSS", .cross }, .{ "FULL", .full },   .{ "INNER", .inner }, .{ "LEFT", .left }, .{ "NATURAL", .natural },
+        .{ "OUTER", .outer }, .{ "RIGHT", .right },
+    });
+
     /// Reads one statement and the `;` after it. Returns null if there is none.
     fn statement(self: *Parser) Error!?Select {
         const tokens = &self.tokens;
@@ -210,7 +294,7 @@ const Parser = struct {
         if (!is_distinct) _ = tokens.takeWord("ALL");
         var result: Select = .{ .is_distinct = is_distinct, .columns = try self.list(Select.Column, column) };
 
-        if (tokens.takeWord("FROM")) result.table = try self.table();
+        if (tokens.takeWord("FROM")) result.from = try self.sources();
         if (tokens.takeWord("WHERE")) result.where = try self.expression();
         if (tokens.takeWord("GROUP")) {
             try tokens.expectWord("BY");
@@ -252,16 +336,53 @@ const Parser = struct {
         return star.tag == .star and !self.isAtAny(&.{ "CAST", "RAISE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP" });
     }
 
-    /// Reads what follows `FROM`.
-    fn table(self: *Parser) Error!Select.Table {
+    /// The items of a `FROM`, or of a pair of parentheses in it, up to the current token.
+    const SourceList = struct {
+        items: std.ArrayList(Select.Source) = .empty,
+        /// How the next item is joined with these.
+        next: Operator = .{},
+        /// 1 more than that of the deepest group in it.
+        depth: usize = 1,
+    };
+
+    /// What is written between two items.
+    const Operator = struct {
+        join: Select.Join = .inner,
+        is_natural: bool = false,
+    };
+
+    /// Reads what follows `FROM`. A text can have any number of parentheses, so this does not call itself.
+    fn sources(self: *Parser) Error![]const Select.Source {
         const tokens = &self.tokens;
-        // A subquery, a join, or a table.
-        if (tokens.isTag(.left_paren)) return error.Unsupported;
+        const arena = tokens.arena;
+        // The lists around the parentheses that are open.
+        var outer: std.ArrayList(SourceList) = .empty;
+        var current: SourceList = .{};
+        while (true) {
+            if (tokens.takeTag(.left_paren)) {
+                if (tokens.isSubquery()) return error.Unsupported;
+                try outer.append(arena, current);
+                current = .{};
+                continue;
+            }
+            try self.addTable(&current);
+            current.next = while (true) {
+                if (try self.operator()) |next| break next;
+                var around = outer.pop() orelse return current.items.toOwnedSlice(arena);
+                try tokens.expect(.right_paren);
+                try self.addGroup(&around, &current);
+                current = around;
+            };
+        }
+    }
+
+    fn addTable(self: *Parser, to: *SourceList) Error!void {
+        const tokens = &self.tokens;
         var result: Select.Table = .{ .name = try self.takeName() };
         if (tokens.takeTag(.dot)) result = .{ .schema = result.name, .name = try self.takeName() };
         // The arguments of a table-valued function.
         if (tokens.isTag(.left_paren)) return error.Unsupported;
-        result.alias = try self.alias();
+        const other_name = try self.alias();
         if (tokens.takeWord("INDEXED")) {
             try tokens.expectWord("BY");
             result.index = .{ .only = try self.takeName() };
@@ -269,9 +390,73 @@ const Parser = struct {
             try tokens.expectWord("INDEXED");
             result.index = .none;
         }
-        const is_join = tokens.isTag(.comma) or
-            self.isAtAny(&.{ "JOIN", "CROSS", "FULL", "INNER", "LEFT", "NATURAL", "OUTER", "RIGHT" });
-        return if (is_join) error.Unsupported else result;
+        try self.addSource(to, .{ .table = result }, other_name);
+    }
+
+    /// Adds what is in a pair of parentheses, of which the `)` was just read.
+    fn addGroup(self: *Parser, to: *SourceList, group: *SourceList) Error!void {
+        const other_name = try self.alias();
+        if (to.items.items.len == 0 and other_name == null) {
+            // If an `ON` or `USING` follows, it is refused as something that cannot come here.
+            to.* = group.*;
+            return;
+        }
+        const is_single = group.items.items.len == 1;
+        to.depth = @max(to.depth, if (is_single) group.depth else group.depth + 1);
+        // sqlite3 has the same limit, because it takes each group for a subquery.
+        if (to.depth > max_depth) return error.TooDeep;
+        const object: Select.Source.Object = if (is_single) group.items.items[0].object else .{ .group = try group.items.toOwnedSlice(self.tokens.arena) };
+        try self.addSource(to, object, other_name);
+    }
+
+    /// Reads the condition of an item, and adds the item.
+    fn addSource(self: *Parser, to: *SourceList, object: Select.Source.Object, other_name: ?[]const u8) Error!void {
+        const tokens = &self.tokens;
+        var condition: Select.Condition = if (to.next.is_natural) .natural else .none;
+        // Without a join there is nothing to compare, and a `NATURAL` one has its condition already.
+        if (to.items.items.len > 0 and condition == .none) {
+            if (tokens.takeWord("ON")) {
+                condition = .{ .on = try self.expression() };
+            } else if (tokens.takeWord("USING")) {
+                try tokens.expect(.left_paren);
+                condition = .{ .using = try self.list([]const u8, takeName) };
+                try tokens.expect(.right_paren);
+            }
+        }
+        try to.items.append(tokens.arena, .{ .join = to.next.join, .object = object, .alias = other_name, .condition = condition });
+    }
+
+    /// Reads what is between two items. Returns null if no other item follows.
+    fn operator(self: *Parser) Error!?Operator {
+        const tokens = &self.tokens;
+        if (tokens.takeTag(.comma) or tokens.takeWord("JOIN")) return .{};
+        const first = tokens.current orelse return null;
+        if (!join_words.has(tokens.slice(first))) return null;
+
+        // Up to three of these words can come in any order, and also more than once.
+        var words: std.EnumSet(JoinWord) = .empty;
+        var is_known = true;
+        var last = first;
+        for (0..3) |_| {
+            if (!tokens.isAtName()) break;
+            last = tokens.current.?;
+            if (join_words.get(tokens.slice(last))) |word| words.insert(word) else is_known = false;
+            tokens.advance();
+        }
+        try tokens.expectWord("JOIN");
+        // As in sqlite3, a mistake in what comes next is found before one in these words.
+        if (!tokens.isAtName() and !tokens.isTag(.left_paren)) return error.Syntax;
+        const is_inner = words.contains(.inner) or words.contains(.cross);
+        const is_left = words.contains(.left) or words.contains(.full);
+        const is_right = words.contains(.right) or words.contains(.full);
+        const is_outer = is_left or is_right;
+        if (!is_known or (is_inner and (is_outer or words.contains(.outer))) or (words.contains(.outer) and !is_outer)) {
+            return tokens.refuse(.{ .tag = .word, .start = first.start, .end = last.end });
+        }
+        return .{
+            .join = if (is_left and is_right) .full else if (is_left) .left else if (is_right) .right else if (words.contains(.cross)) .cross else .inner,
+            .is_natural = words.contains(.natural),
+        };
     }
 
     /// Reads the other name of a column or table, if there is one.
@@ -357,6 +542,19 @@ fn expectTree(expected: []const u8, source: []const u8) !void {
     try testing.expectEqualDeep(select, try readOnly(arena.allocator(), written));
 }
 
+/// Checks what follows the `FROM` of `source` in the text of its tree, without the quotes, and that the text
+/// reads back as the same tree.
+fn expectSources(expected: []const u8, source: []const u8) !void {
+    errdefer std.debug.print("source: {s}\n", .{source});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const select = try readOnly(arena.allocator(), source);
+    const written = try std.fmt.allocPrint(arena.allocator(), "{f}", .{&select});
+    const without_quotes = try std.mem.replaceOwned(u8, arena.allocator(), written, "\"", "");
+    try testing.expectEqualStrings(expected, std.mem.cutPrefix(u8, without_quotes, "SELECT 1 FROM ").?);
+    try testing.expectEqualDeep(select, try readOnly(arena.allocator(), written));
+}
+
 /// Reads the only statement of `source`.
 fn readOnly(arena: Allocator, source: []const u8) !Select {
     var reader: Reader = .init(arena, source);
@@ -406,6 +604,119 @@ test "sql_select: the table" {
         .{ "SELECT a FROM t like LIMIT 1", "SELECT a FROM \"t\" AS \"like\" LIMIT 1" },
         .{ "SELECT a FROM t window WHERE 1", "SELECT a FROM \"t\" AS \"window\" WHERE 1" },
     }) |case| try expectTree(case[1], case[0]);
+}
+
+test "sql_select: joined tables" {
+    for ([_][2][]const u8{
+        .{ "SELECT 1 FROM a, b", "a JOIN b" },
+        .{ "SELECT 1 FROM a join b", "a JOIN b" },
+        .{ "SELECT 1 FROM a, b ON a.k = b.k", "a JOIN b ON (a.k = b.k)" },
+        .{ "SELECT 1 FROM a, b USING(k)", "a JOIN b USING (k)" },
+        .{ "SELECT 1 FROM a INNER JOIN b USING (k, 'x', [y])", "a JOIN b USING (k, x, y)" },
+        .{ "SELECT 1 FROM a CROSS JOIN b ON 1, c", "a CROSS JOIN b ON 1 JOIN c" },
+        .{ "SELECT 1 FROM a LEFT JOIN b ON x LEFT OUTER JOIN c ON y", "a LEFT JOIN b ON x LEFT JOIN c ON y" },
+        .{ "SELECT 1 FROM a RIGHT JOIN b ON 1 Right Outer JOIN c", "a RIGHT JOIN b ON 1 RIGHT JOIN c" },
+        .{ "SELECT 1 FROM a FULL JOIN b FULL OUTER JOIN c USING (k)", "a FULL JOIN b FULL JOIN c USING (k)" },
+        .{ "SELECT 1 FROM a NATURAL JOIN b NATURAL LEFT JOIN c", "a NATURAL JOIN b NATURAL LEFT JOIN c" },
+        // The words can come in any order, and more than once.
+        .{ "SELECT 1 FROM a OUTER LEFT JOIN b LEFT RIGHT JOIN c", "a LEFT JOIN b FULL JOIN c" },
+        .{ "SELECT 1 FROM a INNER CROSS JOIN b LEFT LEFT LEFT JOIN c", "a CROSS JOIN b LEFT JOIN c" },
+        .{ "SELECT 1 FROM a OUTER RIGHT NATURAL JOIN b INNER NATURAL INNER JOIN c", "a NATURAL RIGHT JOIN b NATURAL JOIN c" },
+        // The same words can be names.
+        .{ "SELECT 1 FROM left LEFT JOIN right AS inner JOIN cross", "left LEFT JOIN right AS inner JOIN cross" },
+        .{ "SELECT 1 FROM a JOIN b ON left LEFT JOIN c", "a JOIN b ON left LEFT JOIN c" },
+        .{ "SELECT 1 FROM main.a x NOT INDEXED, b AS y INDEXED BY i ON 1 WHERE 2", "main.a AS x NOT INDEXED JOIN b AS y INDEXED BY i ON 1 WHERE 2" },
+        .{ "SELECT 1 FROM a offset, b window ON 1 LIMIT 2", "a AS offset JOIN b AS window ON 1 LIMIT 2" },
+    }) |case| try expectSources(case[1], case[0]);
+}
+
+test "sql_select: joins in parentheses" {
+    for ([_][2][]const u8{
+        .{ "SELECT 1 FROM a JOIN (b JOIN c ON x) ON y", "a JOIN (b JOIN c ON x) ON y" },
+        .{ "SELECT 1 FROM a LEFT JOIN (b, c) d USING (k), e", "a LEFT JOIN (b JOIN c) AS d USING (k) JOIN e" },
+        .{ "SELECT 1 FROM a NATURAL JOIN (b JOIN (c JOIN d) AS e)", "a NATURAL JOIN (b JOIN (c JOIN d) AS e)" },
+        // At the start of a list they change nothing, unless there is a name for all of it.
+        .{ "SELECT 1 FROM (a JOIN b ON x) LEFT JOIN c", "a JOIN b ON x LEFT JOIN c" },
+        .{ "SELECT 1 FROM (((a, b)), c)", "a JOIN b JOIN c" },
+        .{ "SELECT 1 FROM (a, b) AS c JOIN d", "(a JOIN b) AS c JOIN d" },
+        .{ "SELECT 1 FROM ((a, b) c)", "(a JOIN b) AS c" },
+        .{ "SELECT 1 FROM ((a, b) c) d", "(a JOIN b) AS d" },
+        .{ "SELECT 1 FROM a, ((b, c), d)", "a JOIN (b JOIN c JOIN d)" },
+        // Around a single item, they only take away its name if it is not the first one.
+        .{ "SELECT 1 FROM (a)", "a" },
+        .{ "SELECT 1 FROM ((main.a AS b NOT INDEXED))", "main.a AS b NOT INDEXED" },
+        .{ "SELECT 1 FROM ((a) b) c", "a AS c" },
+        .{ "SELECT 1 FROM a, (b AS c), (d e) f ON 1", "a JOIN b JOIN d AS f ON 1" },
+        .{ "SELECT 1 FROM a, ((b, c) AS d)", "a JOIN (b JOIN c)" },
+        .{ "SELECT 1 FROM a LEFT JOIN (b x INDEXED BY i) USING (k)", "a LEFT JOIN b INDEXED BY i USING (k)" },
+        .{ "SELECT 1 FROM (a) over, (b) filter", "a AS over JOIN b AS filter" },
+    }) |case| try expectSources(case[1], case[0]);
+}
+
+test "sql_select: a mistake in a join is refused with its place" {
+    for ([_][3][]const u8{
+        .{ "SELECT 1 FROM ", ",", " a" },
+        .{ "SELECT 1 FROM a,", "", "" },
+        .{ "SELECT 1 FROM a JOIN ", "WHERE", " 1" },
+        .{ "SELECT 1 FROM a LEFT b", "", "" },
+        .{ "SELECT 1 FROM a LEFT b ", "WHERE", " 1" },
+        .{ "SELECT 1 FROM a LEFT OUTER RIGHT ", "LEFT", " JOIN b" },
+        .{ "SELECT 1 FROM a x ", "y", " JOIN b" },
+        // These words cannot come together.
+        .{ "SELECT 1 FROM a ", "OUTER", " JOIN b" },
+        .{ "SELECT 1 FROM a ", "INNER OUTER", " JOIN b" },
+        .{ "SELECT 1 FROM a ", "NATURAL /**/ outer", " JOIN b" },
+        .{ "SELECT 1 FROM a ", "LEFT CROSS", " JOIN b" },
+        .{ "SELECT 1 FROM a ", "FULL x INNER", " JOIN (b)" },
+        .{ "SELECT 1 FROM a ", "NATURAL \"LEFT\"", " JOIN b" },
+        // But a mistake right after them is found first.
+        .{ "SELECT 1 FROM a OUTER JOIN ", "1", "" },
+        .{ "SELECT 1 FROM a OUTER JOIN", "", "" },
+        // Without a join there is nothing to compare, and a `NATURAL` one has its condition already.
+        .{ "SELECT 1 FROM a, (b ", "ON", " 1)" },
+        .{ "SELECT 1 FROM (a, b) ", "ON", " 1" },
+        .{ "SELECT 1 FROM (a, b) AS c ", "USING", " (k)" },
+        .{ "SELECT 1 FROM a NATURAL JOIN b ", "ON", " 1" },
+        .{ "SELECT 1 FROM a NATURAL LEFT JOIN (b, c) d ", "USING", " (k)" },
+        .{ "SELECT 1 FROM a JOIN b ON 1 ", "ON", " 1" },
+        .{ "SELECT 1 FROM a JOIN b ON 1 ", "USING", " (k)" },
+        .{ "SELECT 1 FROM a JOIN b ON", "", "" },
+        .{ "SELECT 1 FROM a JOIN b USING ", "k", "" },
+        .{ "SELECT 1 FROM a JOIN b USING (", ")", "" },
+        .{ "SELECT 1 FROM a JOIN b USING (b", ".", "k)" },
+        .{ "SELECT 1 FROM a JOIN b USING (k", "", "" },
+        .{ "SELECT 1 FROM (", ")", "" },
+        .{ "SELECT 1 FROM (a", "", "" },
+        .{ "SELECT 1 FROM (a, b", ";", ")" },
+        .{ "SELECT 1 FROM (a ", "WHERE", " 1)" },
+        .{ "SELECT 1 FROM a, b", ")", "" },
+        .{ "SELECT 1 FROM (a) ", "NOT", " INDEXED" },
+        .{ "SELECT 1 FROM (a, b) ", "over", " (c)" },
+    }) |case| try expectRefusal(error.Syntax, case[0], case[1], case[2]);
+    try expectRefusal(error.Unreadable, "SELECT 1 FROM a LEFT ", "^", " JOIN b");
+    try expectRefusal(error.Unreadable, "SELECT 1 FROM a OUTER JOIN ", "'b", "");
+}
+
+test "sql_select: joins in parentheses cannot be deeper than subqueries can be in sqlite3" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{ .{ "a JOIN (", ")" }, .{ "(", " JOIN a) AS b" } }) |form| {
+        errdefer std.debug.print("{s}{s}\n", .{ form[0], form[1] });
+        const before = try std.mem.concat(arena, u8, &@as([max_depth][]const u8, @splat(form[0])));
+        const after = try std.mem.concat(arena, u8, &@as([max_depth][]const u8, @splat(form[1])));
+        const deepest = try std.mem.concat(arena, u8, &.{ "SELECT 1 FROM ", before[form[0].len..], "a, a", after[form[1].len..] });
+        const select = try readOnly(arena, deepest);
+        const written = try std.fmt.allocPrint(arena, "{f}", .{&select});
+        try testing.expectEqualDeep(select, try readOnly(arena, written));
+        const too_deep = try std.mem.concat(arena, u8, &.{ "SELECT 1 FROM ", before, "a, a", after });
+        try testing.expectError(error.TooDeep, readOnly(arena, too_deep));
+    }
+    // Parentheses that change nothing do not count.
+    const open: [100_000]u8 = @splat('(');
+    const close: [open.len]u8 = @splat(')');
+    const select = try readOnly(arena, try std.mem.concat(arena, u8, &.{ "SELECT 1 FROM a, ", &open, "b", &close, ", ", &open, "c, d", &close }));
+    try testing.expectEqualStrings("SELECT 1 FROM \"a\" JOIN \"b\" JOIN (\"c\" JOIN \"d\")", try std.fmt.allocPrint(arena, "{f}", .{&select}));
 }
 
 test "sql_select: groups, order and limit" {
@@ -526,15 +837,10 @@ test "sql_select: text that cannot be split is refused with its place" {
 
 test "sql_select: what is not read yet is refused as such" {
     for ([_][]const u8{
-        "SELECT 1 FROM t, u",               "SELECT 1 FROM t JOIN u",           "SELECT 1 FROM t AS a LEFT JOIN u ON 1",
-        "SELECT 1 FROM t NATURAL JOIN u",   "SELECT 1 FROM t cross JOIN u",     "SELECT 1 FROM t NOT INDEXED JOIN u",
-        "SELECT 1 FROM (SELECT 2)",         "SELECT 1 FROM (t)",                "SELECT 1 FROM main.f(2)",
-        "SELECT (SELECT 1)",                "SELECT 1 WHERE EXISTS (SELECT 1)", "SELECT 1 FROM t WHERE a IN (SELECT 2)",
-        "WITH a AS (SELECT 1) SELECT 2",    "SELECT 1 UNION SELECT 2",          "SELECT 1 FROM t UNION ALL SELECT 2",
-        "SELECT 1 WHERE 1 EXCEPT SELECT 2", "SELECT 1 INTERSECT SELECT 2",      "SELECT count(*) OVER () FROM t",
-        "SELECT count(*) OVER w FROM t",    "SELECT 1 WINDOW w AS ()",          "SELECT 1 FROM t WINDOW w AS (ORDER BY a)",
-        "SELECT @a",                        "VALUES (1)",                       "INSERT INTO t VALUES (1)",
-        "CREATE TABLE t(a)",                "EXPLAIN SELECT 1",                 "pragma user_version",
+        "SELECT 1 FROM (SELECT 2)",         "SELECT 1 FROM ((VALUES (1)))",     "SELECT 1 FROM main.f(2)",               "SELECT 1 FROM t, (with a AS (SELECT 1) SELECT 2)", "SELECT 1 FROM t JOIN f(2)", "SELECT 1 FROM t JOIN u ON (SELECT 1)",
+        "SELECT (SELECT 1)",                "SELECT 1 WHERE EXISTS (SELECT 1)", "SELECT 1 FROM t WHERE a IN (SELECT 2)", "WITH a AS (SELECT 1) SELECT 2",                    "SELECT 1 UNION SELECT 2",   "SELECT 1 FROM t UNION ALL SELECT 2",
+        "SELECT 1 WHERE 1 EXCEPT SELECT 2", "SELECT 1 INTERSECT SELECT 2",      "SELECT count(*) OVER () FROM t",        "SELECT count(*) OVER w FROM t",                    "SELECT 1 WINDOW w AS ()",   "SELECT 1 FROM t WINDOW w AS (ORDER BY a)",
+        "SELECT @a",                        "VALUES (1)",                       "INSERT INTO t VALUES (1)",              "CREATE TABLE t(a)",                                "EXPLAIN SELECT 1",          "pragma user_version",
     }) |source| {
         errdefer std.debug.print("source: {s}\n", .{source});
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -573,6 +879,30 @@ test "sql_select: running out of memory is reported without a leak" {
         var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
         var failing: testing.FailingAllocator = .init(fixed.allocator(), .{ .fail_index = count });
         const result = readOnly(failing.allocator(), "SELECT \"a\".*, 1 \"b\" FROM \"t\" \"u\" INDEXED BY \"i\" GROUP BY 1 + 2 ORDER BY 3 LIMIT 4");
+        if (!failing.has_induced_failure) {
+            _ = try result;
+            break;
+        }
+        try testing.expectError(error.OutOfMemory, result);
+    }
+    try testing.expect(count > 10);
+}
+
+test "sql_select: running out of memory in a join is reported without a leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            _ = try readOnly(arena.allocator(), "SELECT 1 FROM ((a) JOIN b USING (c, d)) \"e\" LEFT JOIN (f, g ON 1 + 2) h ON 3");
+        }
+    }.run, .{});
+    // Without an arena in between, every single allocation of the parser fails once.
+    var buffer: [64 * 1024]u8 = undefined;
+    var count: usize = 0;
+    while (true) : (count += 1) {
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        var failing: testing.FailingAllocator = .init(fixed.allocator(), .{ .fail_index = count });
+        const result = readOnly(failing.allocator(), "SELECT 1 FROM (a JOIN b USING (c)) \"d\", (e, f ON 1 + 2) ON 3");
         if (!failing.has_induced_failure) {
             _ = try result;
             break;
