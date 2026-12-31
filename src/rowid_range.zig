@@ -1,0 +1,479 @@
+//! Finds which rowids the conditions of a `WHERE` let through, so that only the rows with these are read.
+//!
+//! A condition limits the rowid if it compares the rowid with something that needs no value of the row: with
+//! `=`, `IS`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. An `OR` does if both sides do, and an `AND` if one does. As
+//! in sqlite3, a `COLLATE` around the rowid does not matter, but a `+` before it makes it another expression.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Comparison = @import("evaluate.zig").Comparison;
+const compareValues = @import("evaluate.zig").compareValues;
+const convert = @import("convert.zig");
+const Definition = @import("create_table.zig").Definition;
+const evaluate = @import("evaluate.zig");
+const Expression = @import("evaluate.zig").Expression;
+const isNull = @import("compare.zig").isNull;
+const resolve = @import("resolve.zig");
+const Resolved = resolve.Expression;
+const Value = @import("record.zig").Value;
+const testing = std.testing;
+
+const min_rowid = std.math.minInt(i64);
+const max_rowid = std.math.maxInt(i64);
+
+/// The rowids from `first` to `last`, which is not smaller. Both belong to it.
+pub const Range = struct {
+    first: i64,
+    last: i64,
+
+    /// Whether `rowid` is in the range.
+    pub fn contains(self: Range, rowid: i64) bool {
+        return rowid >= self.first and rowid <= self.last;
+    }
+};
+
+/// Every rowid.
+pub const everything: []const Range = &.{.{ .first = min_rowid, .last = max_rowid }};
+
+/// Whether the expression is the rowid, with at most a `COLLATE` around it.
+pub fn isRowid(expression: *const Resolved) bool {
+    const inner = resolve.withoutCollate(expression);
+    return inner.* == .name and inner.name == .rowid;
+}
+
+/// What one condition says about the rowid. A `BETWEEN` has one of these for each of its two ends.
+pub const Search = struct {
+    /// Which of the conditions it is from.
+    condition: usize,
+    /// Whether the condition says nothing else. Then it is true for every row that all its searches let through.
+    is_exact: bool,
+    set: Set,
+    timing: Timing = .with_rows,
+
+    fn kind(self: *const Search) Set.Kind {
+        const found = self.set.kind();
+        // `rowid = 1 OR (rowid = 2 AND a)` is no list for sqlite3.
+        return if (found == .list and !self.is_exact) .other else found;
+    }
+
+    /// When sqlite3 computes the values that the rowid is compared with. This matters only if one is refused.
+    pub const Timing = enum {
+        /// Before it looks for the first row.
+        before_rows,
+        /// Before it looks for the first row too, but only as far as it takes to tell whether the condition is true
+        /// for the one rowid that there can be. `knownValue` gives that.
+        for_known_value,
+        /// Once it has found a first row, whatever the other conditions say about that one.
+        at_first_row,
+        /// For each row, like any other condition.
+        with_rows,
+    };
+};
+
+/// Adds what `condition` says about the rowid to `searches`, if it says something. It has to be one that can be
+/// prepared. `index` is its place among the conditions.
+pub fn addSearches(arena: Allocator, definition: ?*const Definition, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
+    const finder: Finder = .{ .arena = arena, .definition = definition };
+    const inner = resolve.withoutCollate(condition);
+    if (inner.* != .between) {
+        const found = try finder.find(inner) orelse return;
+        return searches.append(arena, .{ .condition = index, .is_exact = found.is_exact, .set = found.set });
+    }
+    const lower, const upper = try finder.ends(&inner.between);
+    for ([_]?Set{ lower, upper }) |end| if (end) |set| {
+        try searches.append(arena, .{ .condition = index, .is_exact = lower != null and upper != null, .set = set });
+    };
+}
+
+/// Sets the `timing` of all searches of a statement. If `is_backward`, the table is read from its last row.
+///
+/// If there is a `rowid = 1`, sqlite3 puts the 1 in the place of the rowid in the other conditions. Then no column is
+/// left in them, so it computes them before the first row, in order, until one is false. If there are several, it takes
+/// the last one. It does not do so for `rowid IS 1`.
+///
+/// Otherwise it looks for the rows with one condition: the first `IS`, or else the first list. If there is neither, it
+/// takes the first for each end of a range, and computes the value for the far end later. It computes the others for
+/// the rows that it finds.
+pub fn setTimings(searches: []Search, is_backward: bool) void {
+    if (lastEqual(searches)) |last| {
+        for (searches, 0..) |*search, i| {
+            search.timing = if (i == last) .before_rows else if (search.is_exact) .for_known_value else .with_rows;
+        }
+        return;
+    }
+    if (firstOf(searches, .is) orelse firstOf(searches, .list)) |search| {
+        search.timing = .before_rows;
+        return;
+    }
+    if (firstOf(searches, if (is_backward) .to else .from)) |search| search.timing = .before_rows;
+    if (firstOf(searches, if (is_backward) .from else .to)) |search| search.timing = .at_first_row;
+}
+
+/// What a condition `rowid = value` tells about the other conditions.
+pub const Known = struct {
+    /// Which of the conditions it is.
+    condition: usize,
+    /// As a column with numbers has it. If it is not an integer, there is no row at all.
+    value: Value,
+};
+
+/// Computes the last `rowid = value`. Returns null if there is none.
+pub fn knownValue(arena: Allocator, searches: []const Search) evaluate.Error!?Known {
+    const search = &searches[lastEqual(searches) orelse return null];
+    const value = switch (search.set) {
+        .comparison => |*comparison| &comparison.value,
+        .in => |items| &items[0],
+        .both, .either => unreachable, // These are of another kind.
+    };
+    return .{ .condition = search.condition, .value = try convert.applyAffinity(arena, try evaluate.evaluate(arena, value, &.{}), .numeric) };
+}
+
+fn lastEqual(searches: []const Search) ?usize {
+    var i = searches.len;
+    while (i > 0) {
+        i -= 1;
+        if (searches[i].kind() == .equal) return i;
+    }
+    return null;
+}
+
+fn firstOf(searches: []Search, kind: Set.Kind) ?*Search {
+    for (searches) |*search| if (search.kind() == kind) return search;
+    return null;
+}
+
+/// Rowids that depend on values that are computed only when the statement runs.
+pub const Set = union(enum) {
+    comparison: Compared,
+    /// Those that are equal to one of these.
+    in: []const Expression,
+    both: *const [2]Set,
+    either: *const [2]Set,
+
+    /// `rowid operator value`
+    const Compared = struct { operator: Comparison, value: Expression };
+
+    const Kind = enum {
+        equal,
+        is,
+        /// An `IN`, or an `OR` that sqlite3 turns into one.
+        list,
+        from,
+        to,
+        /// Any other `OR`. The value on its right side is not needed for a row for which the left side is true.
+        other,
+    };
+
+    fn kind(self: Set) Kind {
+        return switch (self) {
+            .comparison => |comparison| switch (comparison.operator) {
+                .equal => .equal,
+                .is => .is,
+                .greater, .greater_equal => .from,
+                .less, .less_equal => .to,
+                .not_equal, .is_not => unreachable, // `Finder` makes no set for these.
+            },
+            // For sqlite3, `rowid IN (1)` is the same as `rowid = 1`.
+            .in => |items| if (items.len == 1) .equal else .list,
+            .both => .other,
+            .either => |sides| if (sides[0].isEqualities() and sides[1].isEqualities()) .list else .other,
+        };
+    }
+
+    /// Whether this is `rowid = value`, or some of them with an `OR` in between.
+    fn isEqualities(self: Set) bool {
+        return switch (self) {
+            .either => |sides| sides[0].isEqualities() and sides[1].isEqualities(),
+            .comparison, .in => self.kind() == .equal,
+            .both => false,
+        };
+    }
+
+    /// Computes the values and returns the rowids in ascending order. There is at least one other rowid between any
+    /// two ranges.
+    pub fn ranges(self: Set, arena: Allocator) evaluate.Error![]const Range {
+        switch (self) {
+            .comparison => |*comparison| {
+                const range = try compared(arena, comparison.operator, try evaluate.evaluate(arena, &comparison.value, &.{}));
+                return if (range) |found| arena.dupe(Range, &.{found}) else &.{};
+            },
+            .in => |items| {
+                var found: std.ArrayList(Range) = try .initCapacity(arena, items.len);
+                for (items) |*item| {
+                    if (try compared(arena, .equal, try evaluate.evaluate(arena, item, &.{}))) |range| found.appendAssumeCapacity(range);
+                }
+                return merge(found.items);
+            },
+            .both => |sides| return intersect(arena, try sides[0].ranges(arena), try sides[1].ranges(arena)),
+            .either => |sides| {
+                const left = try sides[0].ranges(arena);
+                return merge(try std.mem.concat(arena, Range, &.{ left, try sides[1].ranges(arena) }));
+            },
+        }
+    }
+};
+
+/// The rowids for which `rowid operator value` is true. They always follow each other. Returns null if there are none.
+///
+/// The rowid is an INTEGER column, so text that is all number counts as that number. Any other text and every blob come
+/// after all numbers.
+fn compared(arena: Allocator, operator: Comparison, value: Value) Allocator.Error!?Range {
+    // The rowid is never NULL, so this holds for `IS` too.
+    if (isNull(value)) return null;
+    const number = try convert.applyAffinity(arena, value, .numeric);
+    // null if there is no such rowid.
+    const at_least: ?i64 = firstAtLeast(number);
+    const at_most: ?i64 = lastAtMost(number);
+    const first: i64, const last: i64 = switch (operator) {
+        .equal, .is => .{ at_least orelse return null, at_most orelse return null },
+        .greater_equal => .{ at_least orelse return null, max_rowid },
+        .less_equal => .{ min_rowid, at_most orelse return null },
+        .greater => .{ if (at_most) |below| std.math.add(i64, below, 1) catch return null else min_rowid, max_rowid },
+        .less => .{ min_rowid, if (at_least) |above| std.math.sub(i64, above, 1) catch return null else max_rowid },
+        .not_equal, .is_not => unreachable, // `Finder` makes no set for these.
+    };
+    return if (first <= last) .{ .first = first, .last = last } else null;
+}
+
+fn firstAtLeast(number: Value) ?i64 {
+    return switch (number) {
+        .null => unreachable,
+        .integer => |integer| integer,
+        .real => |real| if (real >= 0x1p63) null else if (real < -0x1p63) min_rowid else @ceil(real),
+        .text, .blob => null,
+    };
+}
+
+fn lastAtMost(number: Value) ?i64 {
+    return switch (number) {
+        .null => unreachable,
+        .integer => |integer| integer,
+        .real => |real| if (real >= 0x1p63) max_rowid else if (real < -0x1p63) null else @floor(real),
+        .text, .blob => max_rowid,
+    };
+}
+
+/// Sorts `ranges`, and joins those with no other rowid between them.
+fn merge(ranges: []Range) []const Range {
+    if (ranges.len == 0) return ranges;
+    std.mem.sortUnstable(Range, ranges, {}, struct {
+        fn isBefore(_: void, a: Range, b: Range) bool {
+            return a.first < b.first;
+        }
+    }.isBefore);
+    var len: usize = 1;
+    for (ranges[1..]) |range| {
+        const previous = &ranges[len - 1];
+        if (range.first <= previous.last +| 1) {
+            previous.last = @max(previous.last, range.last);
+        } else {
+            ranges[len] = range;
+            len += 1;
+        }
+    }
+    return ranges[0..len];
+}
+
+/// The rowids that are in both. `a` and `b` are in the form that `Set.ranges` returns, and so is the result.
+pub fn intersect(arena: Allocator, a: []const Range, b: []const Range) Allocator.Error![]const Range {
+    var shared: std.ArrayList(Range) = .empty;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        const first = @max(a[i].first, b[j].first);
+        const last = @min(a[i].last, b[j].last);
+        if (first <= last) try shared.append(arena, .{ .first = first, .last = last });
+        if (a[i].last < b[j].last) i += 1 else j += 1;
+    }
+    return shared.items;
+}
+
+const Finder = struct {
+    arena: Allocator,
+    definition: ?*const Definition,
+
+    const Found = struct {
+        /// Has every rowid for which the condition can be true.
+        set: Set,
+        /// Whether the condition is true for all of them.
+        is_exact: bool,
+    };
+
+    /// Returns null if the condition says nothing about the rowid. A tree can be deep and this calls itself, so the
+    /// work for the leaves is left to others.
+    fn find(self: Finder, condition: *const Resolved) Allocator.Error!?Found {
+        const inner = resolve.withoutCollate(condition);
+        switch (inner.*) {
+            .binary => |*binary| switch (binary.operator) {
+                .@"and" => return self.join(.both, try self.find(binary.left), try self.find(binary.right)),
+                .@"or" => return self.join(.either, try self.find(binary.left), try self.find(binary.right)),
+                else => return exact(try self.comparison(binary)),
+            },
+            .between => |*between| {
+                const lower, const upper = try self.ends(between);
+                return self.join(.both, exact(lower), exact(upper));
+            },
+            .in => |*in| return exact(try self.list(in)),
+            else => return null,
+        }
+    }
+
+    fn exact(set: ?Set) ?Found {
+        return .{ .set = set orelse return null, .is_exact = true };
+    }
+
+    fn join(self: Finder, operator: enum { both, either }, left: ?Found, right: ?Found) Allocator.Error!?Found {
+        if (left == null or right == null) {
+            if (operator == .either) return null;
+            const only = left orelse right orelse return null;
+            return .{ .set = only.set, .is_exact = false };
+        }
+        const sides = try self.arena.create([2]Set);
+        sides.* = .{ left.?.set, right.?.set };
+        return .{
+            .set = switch (operator) {
+                .both => .{ .both = sides },
+                .either => .{ .either = sides },
+            },
+            .is_exact = left.?.is_exact and right.?.is_exact,
+        };
+    }
+
+    fn comparison(self: Finder, binary: *const Resolved.Binary) Allocator.Error!?Set {
+        const operator: Comparison = switch (binary.operator) {
+            .equal => .equal,
+            // `rowid IS TRUE` asks whether the rowid is not 0.
+            .is => if (evaluate.writtenTruth(binary.right) == null) .is else return null,
+            .less => .less,
+            .less_equal => .less_equal,
+            .greater => .greater,
+            .greater_equal => .greater_equal,
+            else => return null,
+        };
+        if (isRowid(binary.left)) return self.compareWith(operator, binary.right);
+        if (isRowid(binary.right)) return self.compareWith(switch (operator) {
+            .less => .greater,
+            .less_equal => .greater_equal,
+            .greater => .less,
+            .greater_equal => .less_equal,
+            else => operator,
+        }, binary.left);
+        return null;
+    }
+
+    fn compareWith(self: Finder, operator: Comparison, other: *const Resolved) Allocator.Error!?Set {
+        return .{ .comparison = .{ .operator = operator, .value = try self.constant(other) orelse return null } };
+    }
+
+    /// The sets for the lower and the upper end.
+    fn ends(self: Finder, between: *const Resolved.Between) Allocator.Error![2]?Set {
+        if (!isRowid(between.value)) return .{ null, null };
+        return .{ try self.compareWith(.greater_equal, between.lower), try self.compareWith(.less_equal, between.upper) };
+    }
+
+    fn list(self: Finder, in: *const Resolved.In) Allocator.Error!?Set {
+        if (!isRowid(in.value)) return null;
+        const items = try self.arena.alloc(Expression, in.items.len);
+        for (items, in.items) |*item, *resolved| item.* = try self.constant(resolved) orelse return null;
+        return .{ .in = items };
+    }
+
+    /// Returns null if the expression needs a value of the row.
+    fn constant(self: Finder, resolved: *const Resolved) Allocator.Error!?Expression {
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definition = self.definition };
+        const expression = preparer.prepare(resolved) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            // The whole condition was not refused, so this is in a part of it whose value does not matter.
+            else => return null,
+        };
+        return if (preparer.columns.items.len == 0) expression else null;
+    }
+};
+
+fn expectRanges(expected: []const Range, set: Set) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualDeep(expected, try set.ranges(arena.allocator()));
+}
+
+test "rowid_range: a range has the rowids for which the comparison is true" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const values = [_]Value{
+        .null,                              .{ .integer = 0 },              .{ .integer = 3 },                 .{ .integer = min_rowid }, .{ .integer = max_rowid },
+        .{ .real = -0.0 },                  .{ .real = 2.0 },               .{ .real = 1.5 },                  .{ .real = -1.5 },         .{ .real = 5e-324 },
+        .{ .real = -0x1p63 },               .{ .real = 0x1p63 },            .{ .real = -0x1.8p63 },            .{ .real = 1e300 },        .{ .real = std.math.inf(f64) },
+        .{ .real = -std.math.inf(f64) },    .{ .real = std.math.nan(f64) }, .{ .real = 0x1.fffffffffffffp62 }, .{ .text = "1" },          .{ .text = " 2.0 " },
+        .{ .text = "1.5" },                 .{ .text = "1x" },              .{ .text = "" },                   .{ .text = "a" },          .{ .text = "-9223372036854775808" },
+        .{ .text = "9223372036854775808" }, .{ .blob = "" },                .{ .blob = "1" },
+    };
+    const rowids = [_]i64{ min_rowid, min_rowid + 1, -3, -2, -1, 0, 1, 2, 3, 4, 0x1.fffffffffffffp62 - 1, 0x1.fffffffffffffp62, 0x1.fffffffffffffp62 + 1, max_rowid - 1, max_rowid };
+    for (values) |value| for ([_]Comparison{ .equal, .is, .less, .less_equal, .greater, .greater_equal }) |operator| {
+        const range = try compared(arena, operator, value);
+        for (rowids) |rowid| {
+            errdefer std.debug.print("{d} {t} {any}: {any}\n", .{ rowid, operator, value, range });
+            const is_true = try compareValues(arena, operator, .{ .integer = rowid }, value, .{ .conversion = .numeric }) orelse false;
+            try testing.expectEqual(is_true, if (range) |found| found.contains(rowid) else false);
+        }
+    };
+}
+
+test "rowid_range: sets are sorted, joined, and cut" {
+    const one: Set = .{ .in = &.{ .{ .constant = .{ .integer = 9 } }, .{ .constant = .{ .integer = 2 } }, .{ .constant = .null }, .{ .constant = .{ .integer = 1 } }, .{ .constant = .{ .real = 9 } } } };
+    try expectRanges(&.{ .{ .first = 1, .last = 2 }, .{ .first = 9, .last = 9 } }, one);
+    const from: Set = .{ .comparison = .{ .operator = .greater, .value = .{ .constant = .{ .integer = 1 } } } };
+    const to: Set = .{ .comparison = .{ .operator = .less_equal, .value = .{ .constant = .{ .integer = 5 } } } };
+    try expectRanges(&.{ .{ .first = 2, .last = 2 }, .{ .first = 9, .last = 9 } }, .{ .both = &.{ one, from } });
+    try expectRanges(&.{ .{ .first = 2, .last = 2 }, .{ .first = 9, .last = 9 } }, .{ .both = &.{ from, one } });
+    try expectRanges(&.{ .{ .first = min_rowid, .last = 5 }, .{ .first = 9, .last = 9 } }, .{ .either = &.{ one, to } });
+    try expectRanges(everything, .{ .either = &.{ from, to } });
+    try expectRanges(&.{.{ .first = 2, .last = 5 }}, .{ .both = &.{ from, to } });
+    try expectRanges(&.{}, .{ .both = &.{ .{ .in = &.{} }, to } });
+    try expectRanges(&.{}, .{ .in = &.{} });
+    // Nothing overflows next to the largest rowid.
+    const edges: Set = .{ .in = &.{ .{ .constant = .{ .integer = max_rowid } }, .{ .constant = .{ .integer = max_rowid - 1 } }, .{ .constant = .{ .integer = min_rowid } } } };
+    try expectRanges(&.{ .{ .first = min_rowid, .last = min_rowid }, .{ .first = max_rowid - 1, .last = max_rowid } }, edges);
+    try expectRanges(&.{ .{ .first = min_rowid, .last = 5 }, .{ .first = max_rowid - 1, .last = max_rowid } }, .{ .either = &.{ edges, to } });
+}
+
+test "rowid_range: the timing follows the condition that sqlite3 looks for rows with" {
+    const value: Expression = .{ .constant = .{ .integer = 1 } };
+    const equal: Set = .{ .comparison = .{ .operator = .equal, .value = value } };
+    const list: Set = .{ .in = &.{ value, value } };
+    const from: Set = .{ .comparison = .{ .operator = .greater, .value = value } };
+    const to: Set = .{ .comparison = .{ .operator = .less, .value = value } };
+    const is: Set = .{ .comparison = .{ .operator = .is, .value = value } };
+    const equalities: Set = .{ .either = &.{ equal, .{ .either = &.{ equal, .{ .in = &.{value} } } } } };
+    const ranges: Set = .{ .either = &.{ equal, from } };
+    for ([_]struct { []const Set, bool, []const Search.Timing }{
+        .{ &.{ from, list, equal, equal }, false, &.{ .for_known_value, .for_known_value, .for_known_value, .before_rows } },
+        .{ &.{ from, .{ .in = &.{value} } }, false, &.{ .for_known_value, .before_rows } },
+        .{ &.{ ranges, equalities, is, equal }, false, &.{ .for_known_value, .for_known_value, .for_known_value, .before_rows } },
+        .{ &.{ from, list, is, is }, false, &.{ .with_rows, .with_rows, .before_rows, .with_rows } },
+        .{ &.{ from, list, list }, false, &.{ .with_rows, .before_rows, .with_rows } },
+        .{ &.{ from, equalities }, false, &.{ .with_rows, .before_rows } },
+        .{ &.{ ranges, to, from }, false, &.{ .with_rows, .at_first_row, .before_rows } },
+        .{ &.{ .{ .either = &.{ equal, is } }, .{ .either = &.{ equal, list } } }, false, &.{ .with_rows, .with_rows } },
+        .{ &.{ to, from, from, to }, false, &.{ .at_first_row, .before_rows, .with_rows, .with_rows } },
+        .{ &.{ to, from, from, to }, true, &.{ .before_rows, .at_first_row, .with_rows, .with_rows } },
+        .{ &.{to}, false, &.{.at_first_row} },
+        .{ &.{}, false, &.{} },
+    }) |case| {
+        var searches: [4]Search = undefined;
+        const used = searches[0..case[0].len];
+        for (used, case[0]) |*search, set| search.* = .{ .condition = 0, .is_exact = true, .set = set };
+        setTimings(used, case[1]);
+        for (used, case[2]) |search, timing| try testing.expectEqual(timing, search.timing);
+    }
+}
+
+test "rowid_range: an OR with an AND that needs more than the rowid is no list" {
+    const value: Expression = .{ .constant = .{ .integer = 1 } };
+    const equal: Set = .{ .comparison = .{ .operator = .equal, .value = value } };
+    for ([_]bool{ true, false }, [_]Search.Timing{ .before_rows, .with_rows }) |is_exact, timing| {
+        var searches = [_]Search{.{ .condition = 0, .is_exact = is_exact, .set = .{ .either = &.{ equal, equal } } }};
+        setTimings(&searches, false);
+        try testing.expectEqual(timing, searches[0].timing);
+    }
+}

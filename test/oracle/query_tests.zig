@@ -397,7 +397,8 @@ test "query: with a LIMIT, a big table is read only as far as needed" {
                 .{ "SELECT id FROM t WHERE a = 6 LIMIT 2", false },
                 .{ "SELECT id FROM t LIMIT 0", false },
                 .{ "SELECT id FROM t LIMIT 1 OFFSET 2990", true },
-                .{ "SELECT id FROM t WHERE id > 2990 LIMIT 1", true },
+                // With the `+`, the condition does not limit the rowid.
+                .{ "SELECT id FROM t WHERE +id > 2990 LIMIT 1", true },
                 // The blob of a row that is skipped is not read.
                 .{ "SELECT body FROM t LIMIT 1", true },
                 .{ "SELECT body FROM t LIMIT 1 OFFSET 1", false },
@@ -417,6 +418,306 @@ test "query: with a LIMIT, a big table is read only as far as needed" {
                 errdefer std.debug.print("reads: {d}\n", .{reads});
                 try testing.expect(if (case[1]) reads > 1000 else reads < 20);
                 _ = try compare(arena, space, sqlite3, "big.db", opened.db, &.{case[0]}, .same);
+            }
+        }
+    }.run);
+}
+
+const rowid_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+    \\INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (5, 50);
+    \\CREATE TABLE edges(a);
+    \\INSERT INTO edges(rowid, a) VALUES (-9223372036854775808, 1), (-1, 2), (0, 3), (9007199254740993, 4), (9223372036854775807, 5);
+    \\CREATE TABLE empty(id INTEGER PRIMARY KEY, a);
+;
+
+test "query: conditions on the rowid have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "rowid.db", rowid_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "rowid.db");
+            defer opened.deinit();
+            const all: []const i64 = &.{ 1, 2, 3, 5 };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, []const i64 }{
+                .{ "= '1'", &.{1} },
+                .{ "= 1.0", &.{1} },
+                .{ "= '1.0'", &.{1} },
+                .{ "= ' 1 '", &.{1} },
+                .{ "= 1.5", &.{} },
+                .{ "= '1x'", &.{} },
+                .{ "= x'31'", &.{} },
+                .{ "= NULL", &.{} },
+                .{ "= 4", &.{} },
+                .{ "= true", &.{1} },
+                .{ "= CAST('2' AS TEXT)", &.{2} },
+                .{ "IS 2.0", &.{2} },
+                .{ "IS NULL", &.{} },
+                .{ "IS TRUE", all },
+                .{ "IS NOT 1", &.{ 2, 3, 5 } },
+                .{ "> 1.5", &.{ 2, 3, 5 } },
+                .{ ">= 1.5", &.{ 2, 3, 5 } },
+                .{ "< 2.5", &.{ 1, 2 } },
+                .{ "<= '2.5'", &.{ 1, 2 } },
+                .{ "> -0.5", all },
+                .{ "> 'a'", &.{} },
+                .{ ">= x''", &.{} },
+                .{ "< 'a'", all },
+                .{ "< x''", all },
+                .{ "< NULL", &.{} },
+                .{ "< 9223372036854775808", all },
+                .{ "> 9223372036854775807", &.{} },
+                .{ "< -9223372036854775808", &.{} },
+                .{ "> -9e999", all },
+                .{ "< -9e999", &.{} },
+                .{ "BETWEEN '2' AND 3.5", &.{ 2, 3 } },
+                .{ "BETWEEN 3 AND 2", &.{} },
+                .{ "BETWEEN 2 AND NULL", &.{} },
+                .{ "NOT BETWEEN 2 AND 3", &.{ 1, 5 } },
+                .{ "IN (1, '2', 3.0, 'x', NULL)", &.{ 1, 2, 3 } },
+                .{ "IN (5, 1, 5, 4)", &.{ 1, 5 } },
+                .{ "IN ('2')", &.{2} },
+                .{ "IN ()", &.{} },
+                .{ "NOT IN (1, 2)", &.{ 3, 5 } },
+                .{ "= 1 OR id = '5'", &.{ 1, 5 } },
+                .{ "> 1 AND id < 5 AND id > 2", &.{3} },
+                .{ "= 3 AND a = 30", &.{3} },
+                .{ "= 3 AND a = 31", &.{} },
+                .{ "= a / 10 AND id > 2", &.{ 3, 5 } },
+            }) |case| for ([_][]const u8{ "rowid", "id", "z", "id COLLATE nocase" }) |name| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id, a, id AS z FROM t WHERE {s} {s}", .{ name, case[0] });
+                try expectIds(arena, opened.db, case[1], sql);
+                try sources.append(arena, sql);
+                try sources.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY id DESC", .{sql}));
+                try sources.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY id DESC LIMIT 1 OFFSET 1", .{sql}));
+                try sources.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY a % 3, id", .{sql}));
+            };
+            for ([_]struct { []const u8, []const i64 }{
+                .{ "+id = '1'", &.{} },
+                .{ "+id = 1", &.{1} },
+                .{ "'1' = id", &.{1} },
+                .{ "2.5 > id", &.{ 1, 2 } },
+                .{ "'a' > id", all },
+                .{ "3 <= id", &.{ 3, 5 } },
+                .{ "(id < 3) COLLATE nocase", &.{ 1, 2 } },
+                .{ "(id = 1 OR a = 50) AND id IN (1, 2, 5)", &.{ 1, 5 } },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id FROM t WHERE {s}", .{case[0]});
+                try expectIds(arena, opened.db, case[1], sql);
+                try sources.append(arena, sql);
+            }
+            // The rowids at both ends, and those that a real number cannot hold.
+            const values = [_][]const u8{ "-9223372036854775808", "-9223372036854775807", "-1", "-0.0", "0.5", "9007199254740992.0", "9007199254740993", "9223372036854775806", "9223372036854775807", "9223372036854775807.0", "-9223372036854775808.0", "'9223372036854775807'", "'-9223372036854775809'" };
+            for (values) |value| for ([_][]const u8{ "=", "<", "<=", ">", ">=" }) |operator| for ([_][]const u8{ "", " DESC" }) |direction| {
+                try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT rowid, a FROM edges WHERE rowid {s} {s} ORDER BY rowid{s}", .{ operator, value, direction }));
+            };
+            try testing.expect(try compare(arena, space, sqlite3, "rowid.db", opened.db, sources.items, .same) > 1000);
+        }
+    }.run);
+}
+
+/// Checks the first column of the rows.
+fn expectIds(arena: Allocator, db: *azito.Database, expected: []const i64, sql: []const u8) !void {
+    errdefer std.debug.print("sql: {s}\n", .{sql});
+    const outcome = try answer(arena, db, sql);
+    try testing.expectEqual(null, outcome.refusal);
+    try testing.expectEqual(expected.len, outcome.rows.len);
+    for (expected, outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+}
+
+test "query: a statement with a condition on the rowid is refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "rowid.db", rowid_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "rowid.db");
+            defer opened.deinit();
+            const failing = limit_failing;
+            // Refused for the row 3 only.
+            const at_three = "abs(CASE WHEN id=3 THEN -9223372036854775807-1 ELSE id END) > 0";
+            for ([_]struct { []const u8, []const i64, ?Error }{
+                // The other conditions are not computed for the rows that are left out.
+                .{ "t WHERE " ++ at_three ++ " AND id < 3", &.{ 1, 2 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND id BETWEEN 1 AND 2", &.{ 1, 2 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND id = 5", &.{5}, null },
+                .{ "t WHERE " ++ at_three ++ " AND id IN (1, 5) ORDER BY id DESC", &.{ 5, 1 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND (id = 1 OR id = 5)", &.{ 1, 5 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND (id < 2 OR id > 3)", &.{ 1, 5 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND (id = 1 OR (id = 2 AND a = 20))", &.{ 1, 2 }, null },
+                .{ "t WHERE " ++ at_three ++ " AND id > 3 ORDER BY id DESC", &.{5}, null },
+                .{ "t WHERE " ++ at_three ++ " AND id = NULL", &.{}, null },
+                .{ "t WHERE " ++ at_three ++ " AND id <= 3", &.{ 1, 2 }, error.IntegerOverflow },
+                .{ "t WHERE " ++ at_three ++ " AND +id < 3", &.{ 1, 2 }, error.IntegerOverflow },
+                .{ "t WHERE " ++ at_three ++ " AND id <> 3", &.{ 1, 2 }, error.IntegerOverflow },
+                // The value that finds the first row is computed even if there are no rows.
+                .{ "empty WHERE id = " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "empty WHERE id IN (1, " ++ failing ++ ")", &.{}, error.IntegerOverflow },
+                .{ "empty WHERE id = 1 OR id = " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "empty WHERE id > " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "empty WHERE id BETWEEN " ++ failing ++ " AND 0", &.{}, error.IntegerOverflow },
+                .{ "empty WHERE id < " ++ failing ++ " ORDER BY id DESC", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 9 AND id = " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 9 AND id > " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id IN (1, " ++ failing ++ ") AND id = 9", &.{}, error.IntegerOverflow },
+                // That for the other end needs a first row.
+                .{ "empty WHERE id < " ++ failing, &.{}, null },
+                .{ "empty WHERE id > " ++ failing ++ " ORDER BY id DESC", &.{}, null },
+                .{ "t WHERE a = 9 AND id < " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id > 9 AND id < " ++ failing, &.{}, null },
+                .{ "t WHERE id BETWEEN 9 AND " ++ failing, &.{}, null },
+                .{ "t WHERE a = 9 AND id BETWEEN 2 AND " ++ failing, &.{}, error.IntegerOverflow },
+                // The others are computed for the rows that are found.
+                .{ "t WHERE id > 9 AND id > " ++ failing, &.{}, null },
+                .{ "t WHERE id > " ++ failing ++ " AND id > 9", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id > 2 AND id > " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id IN (7, 8) AND id IN (9, " ++ failing ++ ")", &.{}, null },
+                .{ "t WHERE 0 AND id = " ++ failing, &.{}, null },
+                .{ "t WHERE id = " ++ failing ++ " LIMIT 0", &.{}, null },
+                // Of an OR, only the values that a row needs are computed, unless it is a list of equal signs.
+                .{ "empty WHERE id < " ++ failing ++ " OR id > 5", &.{}, null },
+                .{ "empty WHERE id < " ++ failing ++ " OR id > 5 ORDER BY id DESC", &.{}, null },
+                .{ "empty WHERE id = 1 OR id < " ++ failing, &.{}, null },
+                .{ "empty WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id DESC", &.{}, null },
+                .{ "empty WHERE id IN (1) OR id = 2 OR id = " ++ failing ++ " ORDER BY id DESC", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id = " ++ failing ++ " LIMIT 1", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " LIMIT 1", &.{1}, null },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id", &.{ 1, 2, 3, 5 }, null },
+                .{ "t WHERE id > 0 OR id > " ++ failing ++ " ORDER BY id DESC", &.{ 5, 3, 2, 1 }, null },
+                .{ "t WHERE id = 1 OR id > " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id > " ++ failing ++ " ORDER BY id DESC", &.{}, error.IntegerOverflow },
+                .{ "t WHERE id = 5 OR id > " ++ failing ++ " ORDER BY id DESC", &.{5}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id IS " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id IN (2, " ++ failing ++ ") LIMIT 1", &.{1}, null },
+                .{ "t WHERE id = 1 OR (id = " ++ failing ++ " AND a = 1)", &.{1}, error.IntegerOverflow },
+                .{ "t WHERE id = 1 OR id BETWEEN 2 AND " ++ failing, &.{1}, error.IntegerOverflow },
+                .{ "t WHERE (id > 0 OR id > " ++ failing ++ ") AND id > 1", &.{ 2, 3, 5 }, null },
+                .{ "t WHERE (id > 0 OR id > " ++ failing ++ ") AND id IN (1, 2) ORDER BY id DESC", &.{ 2, 1 }, null },
+                // Next to an IS, the others are computed for the row that is found.
+                .{ "t WHERE id IS 9 AND id > " ++ failing, &.{}, null },
+                .{ "t WHERE id IS 1 AND id > " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "t WHERE id IN (8, " ++ failing ++ ") AND id IS 9", &.{}, null },
+            }) |case| {
+                // These are compared as statements alone, with the rows before the one that is refused.
+                const sql = try std.fmt.allocPrint(arena, "SELECT id FROM {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                const outcome = try answer(arena, opened.db, sql);
+                const expected = try statements.run(arena, space, sqlite3, "rowid.db", &.{.{ .sql = sql, .columns = 1 }}, &log.writer);
+                try testing.expectEqualDeep(expected[0].rows, outcome.rows);
+                if (outcome.refusal) |err| try expectReason(err, expected[0].refusal) else try testing.expectEqual(null, expected[0].refusal);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1].len, outcome.rows.len);
+                for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+            }
+        }
+    }.run);
+}
+
+test "query: next to an equal rowid, the other conditions are refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "rowid.db", rowid_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "rowid.db");
+            defer opened.deinit();
+            const others = [_][]const u8{
+                "id = {F}",            "id IS {F}",           "id > {F}",             "id < {F}",             "id IN (1, {F})",                  "id IN ({F}, 1)",
+                "id IN (1, 9, {F})",   "id IN ({F})",         "id BETWEEN 5 AND {F}", "id BETWEEN {F} AND 5", "id = 1 OR id = {F}",              "id = {F} OR id = 1",
+                "id = 1 OR id > {F}",  "id > 5 OR id < {F}",  "id < 5 OR id IS {F}",  "id > 2 OR id > {F}",   "id = 9 OR id IN (8, {F})",        "id = 1 OR id BETWEEN 5 AND {F}",
+                "id > 5 AND id > {F}", "id > {F} AND id > 5", "id = 1 AND id < {F}",  "id IS 1 AND id < {F}", "(id = 1 AND id > {F}) OR id = 9", "id = 9 AND id > {F}",
+                "id < {F} AND id = 9", "id = {F} AND id = 8", "id = 8 AND id = {F}",
+            };
+            var list: std.ArrayList(statements.Statement) = .empty;
+            for ([_][]const u8{ "1", "9", "'1'", "1.5", "'a'", "NULL" }) |value| for (others) |form| for ([_][]const u8{ "t", "empty" }) |table| {
+                const other = try std.mem.replaceOwned(u8, arena, form, "{F}", limit_failing);
+                for ([_][2][]const u8{ .{ try std.fmt.allocPrint(arena, "id = {s}", .{value}), try std.fmt.allocPrint(arena, "({s})", .{other}) }, .{ try std.fmt.allocPrint(arena, "({s})", .{other}), try std.fmt.allocPrint(arena, "id = {s}", .{value}) } }) |sides| {
+                    try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT id FROM {s} WHERE {s} AND {s}", .{ table, sides[0], sides[1] }), .columns = 1 });
+                }
+            };
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const answers = try statements.run(arena, space, sqlite3, "rowid.db", list.items, &log.writer);
+            var refused: usize = 0;
+            var different: usize = 0;
+            for (list.items, answers) |statement, expected| {
+                const outcome = try answer(arena, opened.db, statement.sql);
+                expectSameOrder(arena, expected.rows, expected.refusal, outcome) catch {
+                    std.debug.print("sql: {s}\nsqlite3: {any} {?s}\nazito: {any}\n", .{ statement.sql, expected.rows, expected.refusal, outcome });
+                    different += 1;
+                };
+                refused += @intFromBool(outcome.refusal != null);
+            }
+            try testing.expectEqual(0, different);
+            // The comparison means little if all are refused, or none.
+            try testing.expect(refused > 100);
+            try testing.expect(list.items.len - refused > 100);
+        }
+    }.run);
+}
+
+test "query: a condition on the rowid reads only the pages from the root to the rows" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            for ([_]usize{ 1_000, 30_000 }, [_]usize{ 2, 3 }) |row_count, expected_depth| {
+                const database = try std.fmt.allocPrint(arena, "deep-{d}.db", .{row_count});
+                // Only the even rowids, so that the odd ones are missing. There are at most 9 rows on a page.
+                try create(arena, space, sqlite3, database, try std.fmt.allocPrint(arena,
+                    \\PRAGMA page_size = 1024;
+                    \\CREATE TABLE t(id INTEGER PRIMARY KEY, body);
+                    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {d}) INSERT INTO t SELECT i * 2, zeroblob(100) FROM n;
+                , .{row_count}));
+                var opened: Opened = undefined;
+                try opened.init(space, database);
+                defer opened.deinit();
+                const depth = depth: {
+                    var cursor = try (try opened.db.table("t")).cursor();
+                    defer cursor.deinit();
+                    try testing.expect(try cursor.first());
+                    break :depth cursor.tree.rows.path.depth;
+                };
+                try testing.expectEqual(expected_depth, depth);
+                for ([_]struct { []const u8, usize, usize }{
+                    // The most pages to read, and the rows.
+                    .{ "id = 2", depth, 1 },
+                    .{ "id = 1000", depth, 1 },
+                    .{ "id = '1000' AND length(body) = 100", depth, 1 },
+                    .{ "body IS NULL AND rowid IS 1000.0", depth, 0 },
+                    .{ "id = 1000 ORDER BY body", depth, 1 },
+                    .{ "id = 1000 ORDER BY id DESC", depth, 1 },
+                    .{ "id = 1000 OR id = 1500", 2 * depth, 2 },
+                    .{ "id IN (1000, 1998, 6)", 3 * depth, 3 },
+                    // The search for a rowid that is missing can go on to the next page.
+                    .{ "id = 1001", 2 * depth, 0 },
+                    .{ "id = 999999999", depth, 0 },
+                    .{ "id BETWEEN 1000 AND 1018", depth + 4, 10 },
+                    .{ "id > 1000 AND id <= 1020 ORDER BY id DESC", depth + 4, 10 },
+                    .{ "id > 100 LIMIT 5", depth + 2, 5 },
+                    .{ "id < 1.5", depth, 0 },
+                    .{ "id = 1.5", 0, 0 },
+                }) |case| {
+                    const sql = try std.fmt.allocPrint(arena, "SELECT id FROM t WHERE {s}", .{case[0]});
+                    errdefer std.debug.print("sql: {s}\n", .{sql});
+                    var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+                    const file = try counted.wrap(try opened.files.openReadOnly());
+                    defer file.close();
+                    const db: *azito.Database = try .open(testing.allocator, file, .{});
+                    defer db.close();
+                    const before = counted.count;
+                    const outcome = try answer(arena, db, sql);
+                    // One more for the header of the file.
+                    const pages = counted.count - before - 1;
+                    errdefer std.debug.print("{d} rows, depth {d}: {d} pages\n", .{ row_count, depth, pages });
+                    try testing.expectEqual(null, outcome.refusal);
+                    try testing.expectEqual(case[2], outcome.rows.len);
+                    try testing.expect(pages <= case[1]);
+                    _ = try compare(arena, space, sqlite3, database, opened.db, &.{sql}, .same);
+                }
             }
         }
     }.run);
@@ -1057,6 +1358,17 @@ test "query: a database that stays open sees what sqlite3 changed before each st
 }
 
 test "query: random statements have the answers of sqlite3" {
+    try compareRandomSeeds(.none);
+}
+
+test "query: random statements with a condition on the rowid have the answers of sqlite3" {
+    try compareRandomSeeds(.one);
+}
+
+/// How many conditions of a random statement limit the rowid.
+const RowidConditions = enum { none, one };
+
+fn compareRandomSeeds(comptime rowid_conditions: RowidConditions) !void {
     try forEach(struct {
         fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
             // Older versions are lazy in other places, and read some numbers in another way.
@@ -1067,13 +1379,14 @@ test "query: random statements have the answers of sqlite3" {
                 var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer arena_state.deinit();
                 var prng: std.Random.DefaultPrng = .init(seed);
-                try compareRandom(arena_state.allocator(), space, sqlite3, prng.random(), &seen);
+                try compareRandom(arena_state.allocator(), space, sqlite3, prng.random(), rowid_conditions, &seen);
             }
             // The comparison means little if some kinds of results never come up.
             errdefer std.debug.print("{any}\n", .{seen});
             for ([_]usize{ seen.rows, seen.dropped, seen.refused_at_start, seen.refused_later }) |count| try testing.expect(count > 5 * seeds.count);
-            // About 1 in 30,000 statements.
-            try testing.expect(seen.excluded <= seeds.count / 25);
+            // About 1 in 30,000 statements. With `rowid = 1`, sqlite3 can put the 1 in the place of the rowid in another condition. Then it computes
+            // that one before the first row. This makes it about 1 in 1,000.
+            try testing.expect(seen.excluded <= if (rowid_conditions == .none) seeds.count / 25 else seeds.count / 3);
         }
     }.run);
 }
@@ -1089,7 +1402,7 @@ const Seen = struct {
     excluded: usize = 0,
 };
 
-fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, random: std.Random, seen: *Seen) !void {
+fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, random: std.Random, rowid_conditions: RowidConditions, seen: *Seen) !void {
     var generator: Generator = .{ .arena = arena, .random = random };
     var table = try generator.table();
     const rows = try arena.alloc([]const azito.record.Value, random.uintAtMost(usize, 4));
@@ -1128,7 +1441,14 @@ fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, ra
         const columns = try std.fmt.allocPrint(arena, "({s}), ({s})", .{ try generator.source(), try generator.source() });
         var rest: Io.Writer.Allocating = .init(arena);
         try rest.writer.writeAll("FROM t");
-        for (0..random.uintAtMost(usize, 3)) |i| {
+        const condition_count = random.uintAtMost(usize, 3) + @intFromBool(rowid_conditions == .one);
+        // sqlite3 uses only one condition for each end of a range of rowids, so there is no second one here.
+        const rowid_place = if (rowid_conditions == .one) random.uintLessThan(usize, condition_count) else null;
+        for (0..condition_count) |i| {
+            if (i == rowid_place) {
+                try rest.writer.print(" {s} {s}", .{ if (i == 0) "WHERE" else "AND", try rowidCondition(arena, random, generator.trouble == .computed) });
+                continue;
+            }
             // With a `+`, sqlite3 does not use the rowid to skip rows. It would not compute the other conditions for those.
             var condition: []const u8 = try std.fmt.allocPrint(arena, "({s})", .{try generator.source()});
             for ([_][2][]const u8{ .{ "(k)", "(+k)" }, .{ "(rowid)", "(+rowid)" } }) |change| condition = try std.mem.replaceOwned(u8, arena, condition, change[0], change[1]);
@@ -1167,6 +1487,24 @@ fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, ra
     }
 }
 
+/// Makes a condition that limits the rowid. If `can_fail`, a value in it can be refused when it is computed.
+fn rowidCondition(arena: Allocator, random: std.Random, can_fail: bool) ![]const u8 {
+    const values = [_][]const u8{ "1", "2", "3", "4", "'2'", "' 3.0 '", "1.0", "2.5", "'1x'", "'a'", "''", "x'31'", "NULL", "1 + 1", "-1", "9223372036854775808", "-9e999", "true" };
+    var texts: [3][]const u8 = undefined;
+    for (&texts) |*text| text.* = if (can_fail and random.uintLessThan(u8, 6) == 0) limit_failing else values[random.uintLessThan(usize, values.len)];
+    const comparisons = [_][]const u8{ "=", "=", "IS", "<", "<=", ">", ">=" };
+    const comparison = comparisons[random.uintLessThan(usize, comparisons.len)];
+    const names = [_][]const u8{ "k", "rowid", "t._rowid_", "(k)", "k COLLATE nocase" };
+    const name = names[random.uintLessThan(usize, names.len)];
+    return switch (random.uintLessThan(u8, 6)) {
+        0, 1 => std.fmt.allocPrint(arena, "{s} {s} {s}", .{ name, comparison, texts[0] }),
+        2 => std.fmt.allocPrint(arena, "{s} {s} {s}", .{ texts[0], comparison, name }),
+        3 => std.fmt.allocPrint(arena, "{s} BETWEEN {s} AND {s}", .{ name, texts[0], texts[1] }),
+        4 => std.fmt.allocPrint(arena, "{s} IN ({s}, {s}, {s})", .{ name, texts[0], texts[1], texts[2] }),
+        else => std.fmt.allocPrint(arena, "(rowid = {s} OR {s} = k)", .{ texts[0], texts[1] }),
+    };
+}
+
 test "query: the statements of every seed have the answers of sqlite3" {
     try forEach(struct {
         fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
@@ -1194,6 +1532,8 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.ordered_and_limited > seeds.count);
             try testing.expect(seen.distinct_with_rows > 2 * seeds.count);
             try testing.expect(seen.distinct_shorter > seeds.count);
+            try testing.expect(seen.rowid_with_rows > seeds.count);
+            try testing.expect(seen.rowid_shorter > seeds.count);
         }
     }.run);
 }
@@ -1216,6 +1556,10 @@ const SeenAnswers = struct {
     distinct_with_rows: usize = 0,
     /// How many of `distinct_with_rows` have fewer rows than without the `DISTINCT`.
     distinct_shorter: usize = 0,
+    /// How many of `with_rows` have a condition that limits the rowid.
+    rowid_with_rows: usize = 0,
+    /// How many of `rowid_with_rows` have fewer rows than without that condition.
+    rowid_shorter: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -1275,6 +1619,11 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             const without = try std.mem.replaceOwned(u8, arena, query.sql, "SELECT DISTINCT ", "SELECT ");
             if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.distinct_shorter += 1;
         }
+        if (query.rowid_condition) |condition| if (outcome.rows.len > 0 and outcome.refusal == null) {
+            seen.rowid_with_rows += 1;
+            const without = try std.mem.replaceOwned(u8, arena, query.sql, condition, "1");
+            if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.rowid_shorter += 1;
+        };
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
         };

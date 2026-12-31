@@ -436,6 +436,15 @@ fn either(a: ?bool, b: ?bool) ?bool {
     return if (a == null or b == null) null else false;
 }
 
+/// The value of the word `true` or `false`, if the expression is one with at most a `COLLATE` around it. An
+/// alias can stand for the word, but not for one with a `COLLATE`.
+pub fn writtenTruth(resolved: *const Resolved) ?bool {
+    var inner = resolved;
+    while (inner.* == .collate) inner = inner.collate.operand;
+    inner = resolve.withoutAlias(inner);
+    return if (inner.* == .name and inner.name == .boolean) inner.name.boolean else null;
+}
+
 /// Turns the expressions of a statement into ones that can be computed from the same row.
 pub const Preparer = struct {
     /// Owns the expressions. They also point into the trees that they were made from.
@@ -742,15 +751,6 @@ pub const Preparer = struct {
             .arrow, .long_arrow => return error.Unsupported,
         };
         return self.combine(.{ .arithmetic_binary = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
-    }
-
-    /// The value of the word `true` or `false`, if the expression is one with at most a `COLLATE` around it. An
-    /// alias can stand for the word, but not for one with a `COLLATE`.
-    fn writtenTruth(resolved: *const Resolved) ?bool {
-        var inner = resolved;
-        while (inner.* == .collate) inner = inner.collate.operand;
-        inner = resolve.withoutAlias(inner);
-        return if (inner.* == .name and inner.name == .boolean) inner.name.boolean else null;
     }
 
     fn logic(self: *Preparer, operator: @FieldType(Expression.Logic, "operator"), left: *const Part, right: *const Part) PrepareError!*Part {

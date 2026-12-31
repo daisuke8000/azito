@@ -5,6 +5,10 @@
 //! each row, only the values that the expressions need are read. If those are all at the start of
 //! the row, the overflow pages of a long value after them are not read either.
 //!
+//! If the `WHERE` lets only some rowids through, as in `rowid = 5`, `rowid IN (1, 9)`, or `rowid > 7`, each range of
+//! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
+//! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
+//!
 //! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
 //! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
 //! are not computed for a row that is already known not to be one of them. If the first term is the
@@ -24,7 +28,7 @@
 //! tables that `Database.table` refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`,
 //! and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in another order.
 //!
-//! No index is used, and this can be seen in four ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in four ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -35,8 +39,14 @@
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
 //!   its first row.
-//! * With an index or the rowid, sqlite3 can skip rows without computing anything from them. Here a
-//!   condition before the one that uses the index is computed for those rows too, and can be refused.
+//! * With an index, sqlite3 can skip rows without computing anything from them. Here a condition before the
+//!   one that uses the index is computed for those rows too, and can be refused. The other way round, sqlite3
+//!   uses only one condition for each end of a range of rowids, and here all of them count. So of
+//!   `rowid < 5 AND rowid < 3`, only sqlite3 computes the other conditions for the row 3. For an `OR` that has
+//!   more than `rowid = value` in it, sqlite3 can read the whole table, or look for the rows of one side after the
+//!   other. Then it computes the values of each side, even if no row needs them, and those of the conditions beside
+//!   the `OR` only for the rows that it finds. Here the values in the `OR` are computed only for a row that needs
+//!   them.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
@@ -63,6 +73,7 @@ const header_reader = @import("header.zig");
 const missingValue = @import("default_value.zig").missingValue;
 const record = @import("record.zig");
 const resolve = @import("resolve.zig");
+const rowid_range = @import("rowid_range.zig");
 const sort = @import("sort.zig");
 const sql_select = @import("sql_select.zig");
 const Storage = @import("storage.zig").Storage;
@@ -87,6 +98,8 @@ pub const Statement = struct {
     constant_conditions: []const Expression,
     /// The other conditions between the outer `AND`s of the `WHERE`.
     row_conditions: []const Expression,
+    /// What `row_conditions` say about the rowid. Empty if they do not limit it.
+    searches: []const rowid_range.Search,
     /// What the rows are sorted by. Empty if they are given in the order in which they are read.
     keys: []const Expression,
     /// How to compare each of `keys`.
@@ -140,9 +153,15 @@ pub const Statement = struct {
         if (query.where) |*where| try splitCondition(arena, &conditions, where);
         var constant_conditions: std.ArrayList(Expression) = .empty;
         var row_conditions: std.ArrayList(Expression) = .empty;
+        var searches: std.ArrayList(rowid_range.Search) = .empty;
         for (conditions.items) |condition| {
             const prepared = try preparer.prepareCondition(condition);
-            try (if (prepared.is_constant) &constant_conditions else &row_conditions).append(arena, prepared.expression);
+            if (prepared.is_constant) {
+                try constant_conditions.append(arena, prepared.expression);
+                continue;
+            }
+            try rowid_range.addSearches(arena, definition, &searches, condition, row_conditions.items.len);
+            try row_conditions.append(arena, prepared.expression);
         }
         const condition_value_count = preparer.columns.items.len;
 
@@ -156,7 +175,7 @@ pub const Statement = struct {
         };
         const distinct_value_count = preparer.columns.items.len;
 
-        const starts_with_rowid = query.order_by.len > 0 and isRowid(&query.order_by[0].expression);
+        const starts_with_rowid = query.order_by.len > 0 and rowid_range.isRowid(&query.order_by[0].expression);
         // Without a table, there is only one row.
         const is_sorted = query.order_by.len > 0 and query.table != null and !starts_with_rowid;
         // A term that is not computed can still have a mistake, but no value is read for it.
@@ -178,6 +197,9 @@ pub const Statement = struct {
             .offset = if (limit.offset) |*offset| try preparer.prepare(offset) else null,
         } else null;
 
+        const is_backward = starts_with_rowid and query.order_by[0].is_descending;
+        rowid_range.setTimings(searches.items, is_backward);
+
         const sources = preparer.columns.items;
         const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
         const key_needs: Needs = try .init(arena, definition, sources, distinct_value_count, key_value_count);
@@ -188,9 +210,10 @@ pub const Statement = struct {
             .table = if (query.table) |table| table.entry else null,
             .constant_conditions = constant_conditions.items,
             .row_conditions = row_conditions.items,
+            .searches = searches.items,
             .keys = if (is_sorted) keys else &.{},
             .key_terms = if (is_sorted) key_terms else &.{},
-            .is_backward = starts_with_rowid and query.order_by[0].is_descending,
+            .is_backward = is_backward,
             .columns = columns,
             .distinct_collations = distinct_collations,
             .value_count = sources.len,
@@ -205,12 +228,6 @@ pub const Statement = struct {
     pub fn deinit(self: *Statement) void {
         self.arena.deinit();
         self.* = undefined;
-    }
-
-    /// As in sqlite3, a `COLLATE` does not matter, but a `+` makes it another expression.
-    fn isRowid(expression: *const resolve.Expression) bool {
-        const inner = resolve.withoutCollate(expression);
-        return inner.* == .name and inner.name == .rowid;
     }
 
     /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
@@ -296,6 +313,45 @@ const Needs = struct {
     }
 };
 
+/// Moves a cursor through the rows whose rowids are in some ranges, and reads no page for others than it needs to
+/// find these.
+const Walk = struct {
+    /// Those that are not finished. The current one is the first, or the last if the table is read backward.
+    ranges: []const Range,
+    is_backward: bool,
+    /// Whether the cursor is at a row of the current range.
+    is_inside: bool = false,
+
+    const Range = rowid_range.Range;
+
+    /// Returns false when there are no more rows.
+    fn next(self: *Walk, cursor: *Cursor) Cursor.Error!bool {
+        while (self.ranges.len > 0) {
+            const range = self.ranges[if (self.is_backward) self.ranges.len - 1 else 0];
+            const found = if (self.is_inside) try self.step(cursor, range) else try self.enter(cursor, range);
+            self.is_inside = found and range.contains(cursor.rowid().?);
+            if (self.is_inside) return true;
+            self.ranges = if (self.is_backward) self.ranges[0 .. self.ranges.len - 1] else self.ranges[1..];
+        }
+        return false;
+    }
+
+    fn enter(self: *const Walk, cursor: *Cursor, range: Range) Cursor.Error!bool {
+        if (!self.is_backward) return try cursor.seek(range.first) != .none;
+        return switch (try cursor.seek(range.last)) {
+            .exact => true,
+            .greater => cursor.previous(),
+            .none => cursor.last(),
+        };
+    }
+
+    fn step(self: *const Walk, cursor: *Cursor, range: Range) Cursor.Error!bool {
+        // The next row can be on another page, and is not needed.
+        if (cursor.rowid().? == if (self.is_backward) range.first else range.last) return false;
+        return if (self.is_backward) cursor.previous() else cursor.next();
+    }
+};
+
 /// The rows that a statement gives. `Database.query` makes it.
 ///
 /// Like a `Cursor`, this holds the lock on the file until `deinit`, even after the last row. A
@@ -311,6 +367,12 @@ pub const Rows = struct {
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
     seen: ?distinct.Set = null,
     state: State = .start,
+    /// Where the rows are, if the conditions limit the rowid. It is there from the first `next` on.
+    walk: ?Walk = null,
+    /// Those of `row_conditions` that are not known to be true for all rows of `walk`.
+    conditions: []const Expression = &.{},
+    /// The reason to refuse the statement if `walk` finds a row.
+    first_row_error: ?evaluate.Error = null,
     /// How many more rows to give. null if there is no limit.
     remaining: ?u64 = null,
     /// How many more rows to skip, of those for which the `WHERE` is true and that a `DISTINCT` keeps.
@@ -376,6 +438,7 @@ pub const Rows = struct {
                 if (self.statement.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
                 if (!try areTrue(arena, self.statement.constant_conditions, &.{})) return null;
+                try self.startWalk(arena);
                 if (self.statement.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
                 if (self.statement.keys.len > 0) try self.sortRows();
             },
@@ -444,11 +507,59 @@ pub const Rows = struct {
         };
     }
 
+    /// Computes which rowids the conditions let through, if they limit them. `arena` is that of `self`, and holds what is
+    /// needed only here.
+    fn startWalk(self: *Rows, arena: Allocator) Error!void {
+        const statement = &self.statement;
+        self.conditions = statement.row_conditions;
+        if (statement.searches.len == 0) return;
+        const is_decided = try arena.alloc(bool, statement.row_conditions.len);
+        @memset(is_decided, false);
+        for (statement.searches) |*search| is_decided[search.condition] = search.is_exact;
+        var ranges = rowid_range.everything;
+        for (statement.searches) |*search| {
+            if (search.timing == .before_rows) ranges = try rowid_range.intersect(arena, ranges, try search.set.ranges(arena));
+        }
+        if (try rowid_range.knownValue(arena, statement.searches)) |known| {
+            // These need no other value of the row.
+            const values = try arena.alloc(record.Value, statement.value_count);
+            values[statement.condition_needs.rowid_place.?] = known.value;
+            for (statement.row_conditions, is_decided, 0..) |*condition, is_exact, i| {
+                if (i == known.condition or !is_exact or try evaluate.isTrue(arena, condition, values)) continue;
+                ranges = &.{};
+                break;
+            }
+        }
+        for (statement.searches) |*search| {
+            if (search.timing != .at_first_row and search.timing != .with_rows) continue;
+            const found = search.set.ranges(arena) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                if (search.timing == .at_first_row) self.first_row_error = err;
+                // It is computed again for each row, as the other conditions are.
+                is_decided[search.condition] = false;
+                continue;
+            };
+            ranges = try rowid_range.intersect(arena, ranges, found);
+        }
+        // These are needed until the last row, unlike what is in `arena`.
+        const kept = statement.arena.allocator();
+        var conditions: std.ArrayList(Expression) = .empty;
+        for (statement.row_conditions, is_decided) |condition, is_known| if (!is_known) try conditions.append(kept, condition);
+        self.conditions = conditions.items;
+        self.walk = .{ .ranges = try kept.dupe(rowid_range.Range, ranges), .is_backward = statement.is_backward };
+        // A list can be long, so do not hold what it took to compute it.
+        _ = self.arena.reset(.free_all);
+    }
+
     /// Moves to the next row to read. Without a table, there is one row that has no values.
-    fn advance(self: *Rows) Cursor.Error!bool {
+    fn advance(self: *Rows) Error!bool {
         const is_first = self.state == .start;
         self.state = .row;
         const cursor = if (self.cursor) |*cursor| cursor else return is_first;
+        if (self.walk) |*walk| {
+            if (!try walk.next(cursor)) return false;
+            return self.first_row_error orelse true;
+        }
         if (self.statement.is_backward) return if (is_first) cursor.last() else cursor.previous();
         return if (is_first) cursor.first() else cursor.next();
     }
@@ -485,7 +596,7 @@ pub const Rows = struct {
         const arena = self.arena.allocator();
         const values = try arena.alloc(record.Value, self.statement.value_count);
         try self.readNeeds(&self.statement.condition_needs, values);
-        return if (try areTrue(arena, self.statement.row_conditions, values)) values else null;
+        return if (try areTrue(arena, self.conditions, values)) values else null;
     }
 
     fn readNeeds(self: *Rows, needs: *const Needs, values: []record.Value) Cursor.Error!void {
@@ -781,6 +892,138 @@ test "query: LIMIT stops before a later mistake, and OFFSET does not compute the
     // The condition is computed for a skipped row too.
     try expectFailure(error.IntegerOverflow, db, "SELECT a FROM t WHERE abs(a) = 0 LIMIT 1");
     try expectFailure(error.IntegerOverflow, db, "SELECT a FROM t WHERE abs(a) LIMIT 1 OFFSET 1");
+}
+
+test "query: only the rows whose rowids the conditions let through are read" {
+    var fixture: Fixture = undefined;
+    // 1, 2, a row that is damaged, 4, and 5.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a)",
+        .node = .{ .rows = &.{ "\x03\x00\x09", "\x03\x00\x01\x02", "\x7f", "\x03\x00\x01\x04", "\x03\x00\x01\x05" } },
+    }, .{ .sql = "CREATE TABLE u(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, []const i64 }{
+        .{ "id = 2", &.{2} },
+        .{ "'2' = rowid COLLATE nocase AND a", &.{2} },
+        .{ "id = 2 AND a = 3", &.{} },
+        .{ "id = 6", &.{} },
+        .{ "id = 2.5", &.{} },
+        .{ "id IS 2", &.{2} },
+        .{ "id < 3 AND a", &.{ 1, 2 } },
+        .{ "a AND 3 > z", &.{ 1, 2 } },
+        .{ "a AND id > 3.5 ORDER BY id DESC", &.{ 5, 4 } },
+        .{ "a AND id <= 2 ORDER BY id DESC", &.{ 2, 1 } },
+        .{ "a AND id >= 4 AND id < 5", &.{4} },
+        .{ "a AND id > 0 AND id > 3 AND id > 1", &.{ 4, 5 } },
+        .{ "a AND id BETWEEN 1 + 1 AND '2'", &.{2} },
+        .{ "a AND id BETWEEN 4 AND a", &.{ 4, 5 } },
+        .{ "a AND id IN (5, 9, '1', NULL, 5.0, 'x', 1)", &.{ 1, 5 } },
+        .{ "a AND id IN (5, 9, 1, 2) ORDER BY id DESC", &.{ 5, 2, 1 } },
+        .{ "a AND id IN (5, 9, 1, 2) ORDER BY id DESC LIMIT 1 OFFSET 1", &.{2} },
+        .{ "a AND id IN (5, 9, 1, 2) ORDER BY -a", &.{ 5, 2, 1 } },
+        .{ "a AND (id > 4 OR id = 1 OR (id = 2 AND a = 3))", &.{ 1, 5 } },
+        .{ "a AND (id > 4 OR id = 1) AND id <> 1", &.{5} },
+        .{ "a AND (id < 3 OR id > 3) ORDER BY id DESC", &.{ 5, 4, 2, 1 } },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        var expected: [5][2]Value = undefined;
+        var rows: [5][]const Value = undefined;
+        for (case[1], 0..) |id, i| {
+            expected[i] = .{ .{ .integer = id }, .{ .integer = id } };
+            rows[i] = &expected[i];
+        }
+        try expectRows(rows[0..case[1].len], db, try std.fmt.bufPrint(&sql, "SELECT id AS z, a FROM t WHERE {s}", .{case[0]}));
+    }
+    // These say too little about the rowid, or nothing.
+    for ([_][]const u8{ "a", "id = 3 AND a", "+id = 1 AND a", "id <> 3 OR a", "id = 1 OR a", "a = 1 OR id = 1", "id = a", "id IS TRUE AND a", "id IN (1, a)", "NOT (id >= 3) AND a", "id IN (2, 3) AND a" }) |condition| {
+        var sql: [128]u8 = undefined;
+        var rows = try db.query(try std.fmt.bufPrint(&sql, "SELECT a FROM t WHERE {s}", .{condition}));
+        defer rows.deinit();
+        errdefer std.debug.print("condition: {s}\n", .{condition});
+        const result = while (rows.next()) |row| {
+            if (row == null) break {};
+        } else |err| err;
+        try testing.expectError(error.Corrupt, result);
+    }
+    // No page of the table is needed.
+    for ([_][]const u8{ "rowid = NULL", "rowid = 1.5", "rowid > 'a'", "rowid IN (NULL, 'x')", "rowid > 5 AND rowid < 5" }) |condition| {
+        var sql: [128]u8 = undefined;
+        try expectRows(&.{}, db, try std.fmt.bufPrint(&sql, "SELECT a FROM u WHERE {s}", .{condition}));
+    }
+    try expectFailure(error.Corrupt, db, "SELECT a FROM u WHERE rowid = 1");
+}
+
+test "query: a value that the rowid is compared with is computed when sqlite3 needs it" {
+    var fixture: Fixture = undefined;
+    // 1 and 0.
+    try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } }, .{ .sql = "CREATE TABLE u(a)" } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // To find the first row.
+    for ([_][]const u8{
+        "u WHERE rowid = " ++ failing,               "u WHERE rowid = 9 AND rowid > " ++ failing,             "u WHERE rowid IN (1, " ++ failing ++ ")",
+        "u WHERE rowid > " ++ failing,               "u WHERE rowid < " ++ failing ++ " ORDER BY rowid DESC", "u WHERE rowid BETWEEN " ++ failing ++ " AND 0",
+        // Once there is a first row, even if it is left out.
+        "t WHERE a = 0 AND rowid < " ++ failing,     "t WHERE a = 5 AND rowid BETWEEN 2 AND " ++ failing,     "t WHERE a = 5 AND rowid > " ++ failing ++ " ORDER BY rowid DESC",
+        // For the rows that the other conditions keep.
+        "t WHERE rowid > 1 AND rowid > " ++ failing,
+    }) |rest| {
+        var sql: [128]u8 = undefined;
+        try expectFailure(error.IntegerOverflow, db, try std.fmt.bufPrint(&sql, "SELECT 1 FROM {s}", .{rest}));
+    }
+    for ([_][]const u8{
+        "u WHERE rowid < " ++ failing,                                  "t WHERE rowid > 9 AND rowid < " ++ failing,                   "t WHERE rowid BETWEEN 9 AND " ++ failing,
+        "t WHERE rowid > 9 AND rowid > " ++ failing,                    "t WHERE rowid IN (7, 8) AND rowid IN (9, " ++ failing ++ ")", "t WHERE 0.0 AND rowid = " ++ failing,
+        "t WHERE a = 5 AND rowid > 1 AND rowid > " ++ failing,          "t WHERE rowid = " ++ failing ++ " LIMIT 0",
+            // An `OR` that is no list is computed for each row.
+                          "u WHERE rowid < " ++ failing ++ " OR rowid > 5",
+        "u WHERE rowid = 1 OR rowid < " ++ failing,
+            // With the 9 in the place of the rowid, the value is not needed.
+                            "t WHERE rowid = 9 AND rowid IN (9, " ++ failing ++ ")",       "t WHERE (rowid > 5 OR rowid > " ++ failing ++ ") AND rowid = 9",
+        "t WHERE rowid BETWEEN 10 AND " ++ failing ++ " AND rowid = 9", "t WHERE rowid IS 9 AND rowid > " ++ failing,
+    }) |rest| {
+        var sql: [128]u8 = undefined;
+        try expectRows(&.{}, db, try std.fmt.bufPrint(&sql, "SELECT 1 FROM {s}", .{rest}));
+    }
+}
+
+test "query: an OR of conditions on the rowid stops at the side that is true" {
+    var fixture: Fixture = undefined;
+    // 1 and 0.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: []const Value = &.{.{ .integer = 1 }};
+    const two: []const Value = &.{.{ .integer = 2 }};
+    try expectRows(&.{ one, two }, db, "SELECT rowid FROM t WHERE rowid > 0 OR rowid > " ++ failing);
+    try expectRows(&.{ two, one }, db, "SELECT rowid FROM t WHERE rowid > 0 OR rowid > " ++ failing ++ " ORDER BY rowid DESC");
+    try expectRows(&.{one}, db, "SELECT rowid FROM t WHERE rowid = 1 OR rowid > " ++ failing ++ " LIMIT 1");
+    try expectRows(&.{one}, db, "SELECT rowid FROM t WHERE rowid = 1 AND (rowid = 1 OR rowid = " ++ failing ++ ")");
+    // The row before the one that is refused is given.
+    var rows = try db.query("SELECT rowid FROM t WHERE rowid = 1 OR rowid > " ++ failing);
+    defer rows.deinit();
+    try testing.expectEqualDeep(@as(?[]const Value, one), try rows.next());
+    for (0..2) |_| try testing.expectError(error.IntegerOverflow, rows.next());
+}
+
+fn readRanges(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    var rows = try db.query("SELECT rowid FROM t WHERE (rowid IN (1, '3' || '', 4) OR rowid > 9) AND rowid BETWEEN 2 AND '3' || '' AND a");
+    defer rows.deinit();
+    try testing.expectEqualDeep(@as(?[]const Value, &.{.{ .integer = 3 }}), try rows.next());
+    for (0..2) |_| try testing.expectEqual(null, try rows.next());
+}
+
+test "query: running out of memory in a condition on the rowid is reported without a leak" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x09", "\x02\x09" } } }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readRanges, .{fixture.file});
 }
 
 test "query: ORDER BY sorts by expressions, names, and numbers of columns" {

@@ -17,6 +17,8 @@
 //! Rows that are the same for a `DISTINCT` can still look different, such as 1 and 1.0. sqlite3 gives the one that it reads first, so the table has to
 //! be read in the same order. Such a statement has a `NOT INDEXED` and a `+` before each condition too, and sqlite3 cannot get the order of its
 //! `ORDER BY` by reading a `WITHOUT ROWID` table from its end.
+//!
+//! Some statements have one more condition, which lets only one rowid, some, or a range of them through.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -39,6 +41,8 @@ pub const Query = struct {
     /// Whether the statement has an `ORDER BY` that leaves only one possible order.
     is_ordered: bool = false,
     is_distinct: bool = false,
+    /// The condition that sqlite3 can use to look for the rows by their rowids.
+    rowid_condition: ?[]const u8 = null,
 };
 
 pub const Script = struct {
@@ -92,6 +96,11 @@ const limits = [_][]const u8{ "1", "2", "3", "5", "10", "0", "-1", "'2'", "4.0",
 const offsets = [_][]const u8{ "0", "1", "2", "4", "7", "-5", "'1'", "2.0", "3 - 1", "false", "-0.0", "+'3'", "9223372036854775807" };
 /// sqlite3 refuses these when it computes them.
 const bad_limits = [_][]const u8{ "1.5", "NULL", "'x'", "''", "x'31'", "'2x'", "9e999", "1 / 0", "9223372036854775808" };
+/// What the rowid is compared with, besides the numbers of rows that can be there.
+const rowid_values = [_][]const u8{
+    "NULL",  "'5'",  "' 7.0 '", "3.0", "4.5",                 "-0.5",                 "'x'",                 "'8x'",   "''",    "x'31'",  "x''",
+    "2 + 9", "true", "-1",      "0",   "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9e999", "9e999", "'2'||1",
+};
 const order_collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE RTRIM", " COLLATE binary" };
 const directions = [_][]const u8{ "", "", " ASC", " DESC", " DESC", " NULLS FIRST", " NULLS LAST", " ASC NULLS LAST", " DESC NULLS FIRST", " DESC NULLS LAST" };
 /// sqlite3 refuses these, wherever they are in an `ORDER BY`.
@@ -299,14 +308,20 @@ const Builder = struct {
             try names.appendSlice(self.arena, aliases.items);
             self.expressions.columns = names.items;
         }
-        const condition_count = self.below(4);
+        const rowid_condition: ?[]const u8 = if (from.has_rowid and self.chance(1, 2)) try self.rowidCondition() else null;
+        // With many conditions, hardly any row is left.
+        const condition_count = self.below(if (rowid_condition == null) 4 else 2);
         for (0..condition_count) |i| {
             try out.writeAll(if (i == 0) " WHERE " else " AND ");
             if (is_pinned) try out.writeAll("+(");
             try self.condition(out, names.items, from.literals);
             if (is_pinned) try out.writeAll(")");
         }
-        if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
+        if (rowid_condition) |text| {
+            try out.writeAll(if (condition_count == 0) " WHERE " else " AND ");
+            if (is_pinned) try out.print("+({s})", .{text}) else try out.writeAll(text);
+        }
+        if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0 and rowid_condition == null) "WHERE" else "AND"});
         if (is_distinct and is_ordered and mistake != .order and self.chance(1, 3)) {
             // This leaves only one order too, because no two rows are the same.
             for (0..column_count) |i| try out.print("{s}{d}{s}", .{ if (i == 0) " ORDER BY " else ", ", i + 1, if (from.has_rowid and self.chance(1, 2)) self.pick(&directions) else "" });
@@ -324,7 +339,7 @@ const Builder = struct {
             for (from.key, 0..) |column, i| try out.print("{s}{s}{s}", .{ if (i == 0) "" else ", ", column, self.pick(&directions) });
         }
         if (has_limit) try self.limit(out, mistake == .limit);
-        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_distinct = is_distinct };
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_distinct = is_distinct, .rowid_condition = rowid_condition };
     }
 
     /// Makes what comes before a `COLLATE` in a term of an `ORDER BY`.
@@ -372,6 +387,31 @@ const Builder = struct {
             },
             else => try out.print("({s})", .{try self.expressions.source()}),
         }
+    }
+
+    /// Makes a condition in one of the forms that limit the rowid.
+    fn rowidCondition(self: *Builder) ![]const u8 {
+        const name = self.pick(&.{ "rowid", "rowid", "oid", "(_rowid_)", "rowid COLLATE nocase" });
+        const comparison = self.pick(&.{ "=", "==", "IS", "<", "<=", ">", ">=" });
+        return switch (self.below(7)) {
+            0, 1 => self.format("{s} {s} {s}", .{ name, comparison, try self.rowidValue() }),
+            2 => self.format("{s} {s} {s}", .{ try self.rowidValue(), comparison, name }),
+            3 => self.format("{s} BETWEEN {s} AND {s}", .{ name, try self.rowidValue(), try self.rowidValue() }),
+            4 => self.format("({s} > {s} AND {s} <= {s})", .{ name, try self.rowidValue(), name, try self.rowidValue() }),
+            5 => self.format("({s} = {s} OR {s} {s} {s})", .{ name, try self.rowidValue(), name, comparison, try self.rowidValue() }),
+            else => in: {
+                var out: Io.Writer.Allocating = .init(self.arena);
+                try out.writer.print("{s} IN (", .{name});
+                for (0..1 + self.below(8)) |i| try out.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", try self.rowidValue() });
+                try out.writer.writeAll(")");
+                break :in out.written();
+            },
+        };
+    }
+
+    fn rowidValue(self: *Builder) ![]const u8 {
+        // There are at most 30 rows, and an `INTEGER PRIMARY KEY` is mostly at most 40.
+        return if (self.chance(1, 3)) self.pick(&rowid_values) else self.format("{d}", .{self.random.intRangeAtMost(i64, 1, 40)});
     }
 
     /// Makes a statement that sorts by a name for a column with a `COLLATE`. Where that name is in the term decides which collation counts.
