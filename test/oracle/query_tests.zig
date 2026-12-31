@@ -365,7 +365,8 @@ test "query: LIMIT and OFFSET have the answers of sqlite3" {
             // `compare` accepts a statement that azito does not support.
             for (sources.items) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
-                try testing.expect((try answer(arena, opened.db, sql)).refusal != @as(?Error, error.Unsupported));
+                const refusal = (try answer(arena, opened.db, sql)).refusal;
+                try testing.expect(if (refusal) |err| err != error.Unsupported else true);
             }
             try testing.expect(try compare(arena, space, sqlite3, "limited.db", opened.db, sources.items, .same) > 60);
 

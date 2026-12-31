@@ -99,31 +99,49 @@ pub fn withoutCollate(expression: *const Expression) *const Expression {
 pub fn isSame(first: *const Expression, second: *const Expression) bool {
     const a = withoutAlias(first);
     const b = withoutAlias(second);
-    const tag: std.meta.Tag(Expression) = a.*;
-    if (b.* != tag) return false;
-    return switch (a.*) {
-        .null => true,
-        .number => |digits| std.mem.eql(u8, digits, b.number),
-        .text => |text| std.mem.eql(u8, text, b.text),
-        .blob => |bytes| std.mem.eql(u8, bytes, b.blob),
-        .name => |reference| std.meta.eql(reference, b.name),
-        .variable => |number| number == b.variable,
-        .unary => |unary| unary.operator == b.unary.operator and isSame(unary.operand, b.unary.operand),
-        .binary => |binary| binary.operator == b.binary.operator and isSame(binary.left, b.binary.left) and isSame(binary.right, b.binary.right),
-        .match => |match| match.operator == b.match.operator and isSame(match.pattern, b.match.pattern) and
-            isSame(match.value, b.match.value) and areSameOrNull(match.escape, b.match.escape),
-        .between => |between| isSame(between.value, b.between.value) and isSame(between.lower, b.between.lower) and isSame(between.upper, b.between.upper),
-        .in => |in| isSame(in.value, b.in.value) and areSame(in.items, b.in.items),
-        .case => |case| {
-            if (case.branches.len != b.case.branches.len or !areSameOrNull(case.operand, b.case.operand)) return false;
-            for (case.branches, b.case.branches) |*x, *y| if (!isSame(&x.when, &y.when) or !isSame(&x.then, &y.then)) return false;
-            return areSameOrNull(case.otherwise, b.case.otherwise);
-        },
-        .collate => |collate| eqlName(collate.collation, b.collate.collation) and isSame(collate.operand, b.collate.operand),
-        .cast => |cast| std.mem.eql(u8, cast.type_name, b.cast.type_name) and isSame(cast.operand, b.cast.operand),
-        // sqlite3 forgets whether there was a `*` or no argument.
-        .call => |call| eqlName(call.name.text, b.call.name.text) and call.is_distinct == b.call.is_distinct and areSame(call.arguments, b.call.arguments),
-    };
+    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+    // A tree can be deep and this calls itself, so it must not need much of the stack. Nothing is copied out of the trees, and what
+    // has many parts has a function of its own.
+    switch (a.*) {
+        .null => return true,
+        .number => |*digits| return std.mem.eql(u8, digits.*, b.number),
+        .text => |*text| return std.mem.eql(u8, text.*, b.text),
+        .blob => |*bytes| return std.mem.eql(u8, bytes.*, b.blob),
+        .name => |*reference| return std.meta.eql(reference.*, b.name),
+        .variable => |*number| return number.* == b.variable,
+        .unary => |*unary| return unary.operator == b.unary.operator and isSame(unary.operand, b.unary.operand),
+        .binary => |*binary| return areSameBinaries(binary, &b.binary),
+        .match => |*match| return areSameMatches(match, &b.match),
+        .between => |*between| return areSameBetweens(between, &b.between),
+        .in => |*in| return isSame(in.value, b.in.value) and areSame(in.items, b.in.items),
+        .case => |*case| return areSameCases(case, &b.case),
+        .collate => |*collate| return eqlName(collate.collation, b.collate.collation) and isSame(collate.operand, b.collate.operand),
+        .cast => |*cast| return std.mem.eql(u8, cast.type_name, b.cast.type_name) and isSame(cast.operand, b.cast.operand),
+        .call => |*call| return areSameCalls(call, &b.call),
+    }
+}
+
+fn areSameBinaries(a: *const Expression.Binary, b: *const Expression.Binary) bool {
+    return a.operator == b.operator and isSame(a.left, b.left) and isSame(a.right, b.right);
+}
+
+fn areSameMatches(a: *const Expression.Match, b: *const Expression.Match) bool {
+    return a.operator == b.operator and isSame(a.pattern, b.pattern) and isSame(a.value, b.value) and areSameOrNull(a.escape, b.escape);
+}
+
+fn areSameBetweens(a: *const Expression.Between, b: *const Expression.Between) bool {
+    return isSame(a.value, b.value) and isSame(a.lower, b.lower) and isSame(a.upper, b.upper);
+}
+
+fn areSameCases(a: *const Expression.Case, b: *const Expression.Case) bool {
+    if (a.branches.len != b.branches.len or !areSameOrNull(a.operand, b.operand)) return false;
+    for (a.branches, b.branches) |*x, *y| if (!isSame(&x.when, &y.when) or !isSame(&x.then, &y.then)) return false;
+    return areSameOrNull(a.otherwise, b.otherwise);
+}
+
+/// sqlite3 forgets whether there was a `*` or no argument.
+pub fn areSameCalls(a: *const Expression.Call, b: *const Expression.Call) bool {
+    return eqlName(a.name.text, b.name.text) and a.is_distinct == b.is_distinct and areSame(a.arguments, b.arguments);
 }
 
 fn areSameOrNull(a: ?*const Expression, b: ?*const Expression) bool {

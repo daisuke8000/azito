@@ -540,7 +540,10 @@ pub const Preparer = struct {
         const collation = prepared.collationWith(null, prepared);
         if (prepared.refusal) |err| return err;
         // sqlite3 does not see that a term without a column changes nothing, so it notices an aggregate function in there.
-        const is_noticed = refusal == @as(?Part.Refusal, error.MisusedAggregate) and prepared.is_constant and self.definition != null;
+        // The error is compared without its optional. Zig 0.17.1 can take two different optional errors for the same one in a debug
+        // build for x86_64.
+        const is_misused = if (refusal) |err| err == error.MisusedAggregate else false;
+        const is_noticed = is_misused and prepared.is_constant and self.definition != null;
         if (refusal) |err| if (is_computed or is_noticed) return err;
         return .{ .expression = prepared.expression, .collation = collation };
     }
@@ -938,7 +941,7 @@ pub const Preparer = struct {
         const collation = if (call.is_distinct or function.isExtreme()) collationOf(arguments, holder) else .binary;
         aggregates.refusal = holder.refusal orelse aggregates.refusal;
         const index = for (aggregates.calls.items, 0..) |*other, i| {
-            if (resolve.isSame(&.{ .call = call.* }, &.{ .call = other.resolved.* })) break i;
+            if (resolve.areSameCalls(call, other.resolved)) break i;
         } else aggregates.calls.items.len;
         if (index == aggregates.calls.items.len) try aggregates.calls.append(self.arena, .{
             .function = function,
@@ -1365,6 +1368,12 @@ fn evaluateDeepTrees() !void {
         };
         try testing.expectEqualDeep(Value{ .integer = expected }, try evaluate(arena, &expression, &.{}));
         try testing.expectEqual(expected != 0, try isTrue(arena, &expression, &.{}));
+
+        // The second call is compared with the first one, down to the end of both trees.
+        var aggregates: Aggregates = .{ .arguments = &preparer };
+        var results: Preparer = .{ .arena = arena, .aggregates = &aggregates };
+        for (0..2) |_| _ = try results.prepare(&.{ .call = .{ .name = .{ .text = "max" }, .arguments = &.{tree.*} } });
+        try testing.expectEqual(1, aggregates.calls.items.len);
     }
 }
 
