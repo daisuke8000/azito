@@ -597,8 +597,9 @@ test "functions: seeded calls with numbers and quotes are answered or refused as
 test "functions: every function that sqlite3 is built with is there or known to be missing" {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
-            // The names that are not words belong to operators.
-            const result = try sqlite3.run(space, ":memory:", &.{"SELECT DISTINCT name FROM pragma_function_list WHERE builtin AND name NOT LIKE '->%';"}, .{});
+            // The names that are not words belong to operators. Some builds have `unknown`, which stands in for any function that
+            // does not exist.
+            const result = try sqlite3.run(space, ":memory:", &.{"SELECT DISTINCT name FROM pragma_function_list WHERE builtin AND name NOT LIKE '->%' AND name <> 'unknown';"}, .{});
             defer result.deinit(space.gpa);
             try testing.expectEqualStrings("", result.stderr);
             try testing.expect(result.term.success());

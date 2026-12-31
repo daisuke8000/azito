@@ -418,9 +418,11 @@ test "cli: --help and the usage tell the form of query" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
     const form = "azito query <file> \"<SQL>\"";
-    try testing.expect(std.mem.find(u8, try output(arena, .cwd(), &.{"--help"}), form) != null);
-    const wrong = try runAzito(arena, .cwd(), &.{ "query", "a.db" });
+    try testing.expect(std.mem.find(u8, try output(arena, dir, &.{"--help"}), form) != null);
+    const wrong = try runAzito(arena, dir, &.{ "query", "a.db" });
     try testing.expectEqualStrings("", wrong.stdout);
     try testing.expect(std.mem.startsWith(u8, wrong.stderr, "usage: azito "));
     try testing.expect(std.mem.find(u8, wrong.stderr, form) != null);
