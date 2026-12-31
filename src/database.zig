@@ -419,16 +419,15 @@ pub const Statement = struct {
             self.plan = plan;
             self.schema_count = database.schemas.items.len;
         }
-        const cursor = if (self.plan.table) |entry| (try database.choose(entry)).startCursor() else null;
+        const cursor = if (self.plan.source.table) |entry| (try database.choose(entry)).startCursor() else null;
         self.is_running = true;
         self.budget = .{ .gpa = gpa, .max = database.max_held };
         return .{
             .statement = self,
             .owns_statement = false,
             .plan = &self.plan,
-            .cursor = cursor,
+            .source = .init(gpa, &self.plan.source, cursor, self.plan.keepsRows()),
             .memory = .init(&self.budget),
-            .walk_arena = .init(gpa),
         };
     }
 
