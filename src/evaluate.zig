@@ -13,7 +13,7 @@
 //! * Where only the truth matters, as in `WHERE` and in a `CASE` without an operand, `AND`, `OR`, and
 //!   `BETWEEN` stop as soon as they are decided. Where their value is used, they compute both sides.
 //! * `AND` with a side that is written as 0 or `false`, and `OR` with one that is written as another
-//!   number or `true`, compute nothing.
+//!   number or `true`, compute nothing. A variable is not written as a number, whatever its value is.
 //! * `IN` stops at the first match, but a list of more than two constants is always computed.
 //! * `coalesce` and `ifnull` stop at the first argument that is not NULL. Other functions compute all.
 //!
@@ -68,6 +68,8 @@ pub const Source = union(enum) {
 /// An expression that can be computed. `Preparer` makes it.
 pub const Expression = union(enum) {
     constant: Value,
+    /// Where the value of a variable is. It can be another one each time the expression is computed.
+    variable: *const Value,
     /// The place of the value in the row.
     column: usize,
     arithmetic_unary: ArithmeticUnary,
@@ -243,7 +245,7 @@ fn ofTruth(value: ?bool) Value {
 
 /// Computes `expression`. `row` has the value of each of `Preparer.columns`, as a reader of the table gets
 /// it: an integer that is stored in a REAL column has to be a real number already. The result points into
-/// `expression`, `row`, `arena`, or static memory.
+/// `expression`, `row`, `arena`, the value of a variable, or static memory.
 pub fn evaluate(arena: Allocator, expression: *const Expression, row: []const Value) Error!Value {
     const evaluator: Evaluator = .{ .arena = arena, .row = row };
     return evaluator.value(expression);
@@ -267,6 +269,7 @@ const Evaluator = struct {
     fn value(self: *const Evaluator, expression: *const Expression) Error!Value {
         switch (expression.*) {
             .constant => |*constant| return constant.*,
+            .variable => |variable| return variable.*,
             .column => |place| return self.row[place],
             .arithmetic_unary => |*unary| return self.unaryValue(unary),
             .arithmetic_binary => |*binary| return self.binaryValue(binary),
@@ -451,6 +454,9 @@ pub const Preparer = struct {
     arena: Allocator,
     /// The table that the names were found in. null if there is no `FROM`.
     definition: ?*const Definition = null,
+    /// The value of each variable, in the order of the numbers. The expressions point to these. There have to be as
+    /// many as the highest number of a variable.
+    variables: []const Value = &.{},
     /// What a row has to hold for `evaluate`, in order. Each `prepare` adds what it needs.
     columns: std.ArrayList(Source) = .empty,
     /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
@@ -589,6 +595,8 @@ pub const Preparer = struct {
             .text => |text| return self.literal(.{ .text = text }),
             .blob => |bytes| return self.literal(.{ .blob = bytes }),
             .name => |reference| return self.referencePart(reference),
+            // As for sqlite3, no column is in it, but whether it is NULL is not known.
+            .variable => |index| return self.combine(.{ .variable = &self.variables[index - 1] }, &.{}),
             .unary => |*unary| return self.unaryPart(unary),
             .binary => |*binary| return self.binaryPart(binary),
             .match => |*match| return self.matchPart(match),
@@ -1182,6 +1190,29 @@ test "evaluate: each column is read once, at its place in the row" {
     const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
     try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(arena, &first, &row));
     try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(arena, &second, &row));
+}
+
+test "evaluate: a variable has the value that is there when it is computed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var variables = [_]Value{ .null, .{ .text = "1" } };
+    var preparer: Preparer = .{ .arena = arena, .variables = &variables };
+    const first: Resolved = .{ .variable = 1 };
+    const second: Resolved = .{ .variable = 2 };
+    const joined = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &first, .right = &second } });
+    const equal = try preparer.prepare(&.{ .binary = .{ .operator = .equal, .left = &first, .right = &second } });
+    const is_null = try preparer.prepareCondition(&.{ .unary = .{ .operator = .is_null, .operand = &first } });
+    try testing.expect(is_null.is_constant);
+    try testing.expectEqualDeep(Value.null, try evaluate(arena, &joined, &.{}));
+    try testing.expect(try isTrue(arena, &is_null.expression, &.{}));
+    variables[0] = .{ .integer = 1 };
+    try testing.expectEqualDeep(Value{ .text = "11" }, try evaluate(arena, &joined, &.{}));
+    try testing.expect(!try isTrue(arena, &is_null.expression, &.{}));
+    // It has no type, so nothing is converted.
+    try testing.expectEqualDeep(Value{ .integer = 0 }, try evaluate(arena, &equal, &.{}));
+    variables[0] = .{ .text = "1" };
+    try testing.expectEqualDeep(Value{ .integer = 1 }, try evaluate(arena, &equal, &.{}));
 }
 
 test "evaluate: the deepest trees do not use up the stack" {

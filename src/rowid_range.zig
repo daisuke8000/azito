@@ -71,9 +71,9 @@ pub const Search = struct {
 };
 
 /// Adds what `condition` says about the rowid to `searches`, if it says something. It has to be one that can be
-/// prepared. `index` is its place among the conditions.
-pub fn addSearches(arena: Allocator, definition: ?*const Definition, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
-    const finder: Finder = .{ .arena = arena, .definition = definition };
+/// prepared, with the same `definition` and `variables`. `index` is its place among the conditions.
+pub fn addSearches(arena: Allocator, definition: ?*const Definition, variables: []const Value, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
+    const finder: Finder = .{ .arena = arena, .definition = definition, .variables = variables };
     const inner = resolve.withoutCollate(condition);
     if (inner.* != .between) {
         const found = try finder.find(inner) orelse return;
@@ -291,6 +291,7 @@ pub fn intersect(arena: Allocator, a: []const Range, b: []const Range) Allocator
 const Finder = struct {
     arena: Allocator,
     definition: ?*const Definition,
+    variables: []const Value,
 
     const Found = struct {
         /// Has every rowid for which the condition can be true.
@@ -380,7 +381,7 @@ const Finder = struct {
 
     /// Returns null if the expression needs a value of the row.
     fn constant(self: Finder, resolved: *const Resolved) Allocator.Error!?Expression {
-        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definition = self.definition };
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definition = self.definition, .variables = self.variables };
         const expression = preparer.prepare(resolved) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // The whole condition was not refused, so this is in a part of it whose value does not matter.

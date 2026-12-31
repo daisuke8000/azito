@@ -273,3 +273,28 @@ test "statements: a sqlite3 that fails gives no answers" {
         }
     }.run);
 }
+
+test "statements: the values of variables are those of one statement only" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const sql = "SELECT ?, :a";
+            const answers = try statements.run(arena, space, sqlite3, ":memory:", &.{
+                .{ .sql = sql, .columns = 2 },
+                .{ .sql = sql, .columns = 2, .parameters = &.{ .{ .name = "?1", .value = .{ .text = "it's\r\n\x00" } }, .{ .name = ":a", .value = .{ .real = 0.1 } } } },
+                .{ .sql = sql, .columns = 2, .parameters = &.{.{ .name = ":a", .value = .{ .blob = "\xff" } }} },
+                .{ .sql = "SELECT nope", .columns = 1, .parameters = &.{.{ .name = "?1", .value = .null }} },
+                .{ .sql = sql, .columns = 2 },
+            }, &log.writer);
+            const none: []const Value = &.{ .null, .null };
+            for ([_]?[]const Value{ none, &.{ .{ .text = "it's\r\n\x00" }, real(0.1) }, &.{ .null, .{ .blob = "\xff" } }, null, none }, answers) |expected, answer| {
+                try testing.expectEqual(expected == null, answer.refusal != null);
+                try testing.expectEqualDeep(if (expected) |row| @as([]const []const Value, &.{row}) else &.{}, answer.rows);
+            }
+        }
+    }.run);
+}

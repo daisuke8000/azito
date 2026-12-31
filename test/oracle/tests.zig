@@ -47,6 +47,7 @@ test {
     _ = @import("statements_tests.zig");
     _ = @import("table_form_tests.zig");
     _ = @import("tree_page_tests.zig");
+    _ = @import("variables_tests.zig");
 }
 
 test "oracle: a complete sqlite3 passes and every feature is in the table" {

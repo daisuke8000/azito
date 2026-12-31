@@ -47,7 +47,8 @@ const Reading = union(enum) {
     fn of(arena: Allocator, source: []const u8) !Reading {
         var reader: sql_select.Reader = .init(arena, source);
         const select = reader.next() catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
+            // No source here has such a number.
+            error.OutOfMemory, error.VariableOutOfRange => |e| return e,
             error.TooDeep => return .too_deep,
             error.Unsupported => return .unsupported,
             error.Syntax, error.Unreadable => {

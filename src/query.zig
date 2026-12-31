@@ -1,5 +1,5 @@
 //! Runs `SELECT` statements on one table, or on no table, and gives the rows one by one with the
-//! answers of sqlite3 3.55. `Database.query` starts here.
+//! answers of sqlite3 3.55. `Database.query` and `Database.prepare` start here.
 //!
 //! The table is read from its first row to its last, with the same cursor as in `database.zig`. Of
 //! each row, only the values that the expressions need are read. If those are all at the start of
@@ -23,6 +23,11 @@
 //! If nothing is sorted, nothing is read or computed after the last row that a `LIMIT` lets through, so a
 //! mistake or damage after that row is not noticed. For the rows that an `OFFSET` skips, only the
 //! conditions are computed, unless there is a `DISTINCT`.
+//!
+//! A variable counts as a constant whose value is known only when the statement runs. sqlite3 answers a few statements
+//! in another way if a number is written in the place of the variable, and this does the same. `ORDER BY ?1` sorts by
+//! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
+//! and not -0.0 if the value is 0.0.
 //!
 //! These are refused with `error.Unsupported`: `GROUP BY`, `HAVING`, aggregate functions, `INDEXED BY`,
 //! tables that `Database.table` refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`,
@@ -76,20 +81,36 @@ const resolve = @import("resolve.zig");
 const rowid_range = @import("rowid_range.zig");
 const sort = @import("sort.zig");
 const sql_select = @import("sql_select.zig");
+const Statement = @import("database.zig").Statement;
 const Storage = @import("storage.zig").Storage;
 const tree_fixture = @import("tree_fixture.zig");
 const Value = @import("database.zig").Value;
 const testing = std.testing;
 
-/// The reasons to refuse a statement before any row is read. sqlite3 refuses it even if there are no
-/// rows.
-pub const PrepareError = sql_select.Error || resolve.Error || evaluate.PrepareError || error{
+/// The reasons to refuse the text of a statement.
+pub const ReadError = sql_select.Error || error{
     /// There is no statement in the text, or there is more than one.
     NotOneStatement,
 };
 
-/// A statement whose expressions can be computed. It knows nothing about the pages of the file.
-pub const Statement = struct {
+/// The reasons to refuse a statement before any row is read. sqlite3 refuses it even if there are no
+/// rows.
+pub const PrepareError = ReadError || PlanError;
+
+/// The reasons to refuse a statement for the tables that there are.
+pub const PlanError = resolve.Error || evaluate.PrepareError;
+
+/// Reads the only statement of `sql`. The result is owned by `arena` and does not point into `sql`.
+pub fn read(arena: Allocator, sql: []const u8) ReadError!sql_select.Select {
+    var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
+    const select = try reader.next() orelse return error.NotOneStatement;
+    if (try reader.next() != null) return error.NotOneStatement;
+    return select;
+}
+
+/// How to answer a statement on certain tables. Its expressions can be computed. It knows nothing about the pages of
+/// the file. It can be used any number of times, and does not change.
+pub const Plan = struct {
     /// Owns everything here.
     arena: std.heap.ArenaAllocator,
     /// null if there is no `FROM`.
@@ -127,20 +148,17 @@ pub const Statement = struct {
         offset: ?Expression,
     };
 
-    /// Reads the only statement of `sql`, and finds its table and columns in `entries`, which are all
-    /// rows of `sqlite_schema`. The result points into `entries`, but not into `sql`. Call `deinit`
-    /// when done with it.
-    pub fn prepare(gpa: Allocator, sql: []const u8, entries: []const Entry) PrepareError!Statement {
+    /// Finds the table and columns of `select` in `entries`, which are all rows of `sqlite_schema`.
+    /// `variables` has the value of each variable of `select`, and these can change later. The result points into
+    /// all three. Call `deinit` when done with it.
+    pub fn init(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value) PlanError!Plan {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
-        const select = try reader.next() orelse return error.NotOneStatement;
-        if (try reader.next() != null) return error.NotOneStatement;
         if (select.group_by.len > 0 or select.having != null) return error.Unsupported;
 
-        const query = try resolve.resolve(arena, &select, entries);
+        const query = try resolve.resolve(arena, select, entries);
         const definition = if (query.table) |table| table.definition else null;
         if (query.table) |table| {
             if (table.definition.hasGenerated()) return error.Unsupported;
@@ -148,7 +166,7 @@ pub const Statement = struct {
             if (table.index == .only) return error.Unsupported;
         }
 
-        var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition };
+        var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
         var conditions: std.ArrayList(*const resolve.Expression) = .empty;
         if (query.where) |*where| try splitCondition(arena, &conditions, where);
         var constant_conditions: std.ArrayList(Expression) = .empty;
@@ -160,7 +178,7 @@ pub const Statement = struct {
                 try constant_conditions.append(arena, prepared.expression);
                 continue;
             }
-            try rowid_range.addSearches(arena, definition, &searches, condition, row_conditions.items.len);
+            try rowid_range.addSearches(arena, definition, variables, &searches, condition, row_conditions.items.len);
             try row_conditions.append(arena, prepared.expression);
         }
         const condition_value_count = preparer.columns.items.len;
@@ -179,7 +197,7 @@ pub const Statement = struct {
         // Without a table, there is only one row.
         const is_sorted = query.order_by.len > 0 and query.table != null and !starts_with_rowid;
         // A term that is not computed can still have a mistake, but no value is read for it.
-        var unused: evaluate.Preparer = .{ .arena = arena, .definition = definition };
+        var unused: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
         const keys = try arena.alloc(Expression, query.order_by.len);
         const key_terms = try arena.alloc(sort.Term, query.order_by.len);
         for (keys, key_terms, query.order_by) |*key, *term, *resolved| {
@@ -225,7 +243,7 @@ pub const Statement = struct {
     }
 
     /// Frees all memory.
-    pub fn deinit(self: *Statement) void {
+    pub fn deinit(self: *Plan) void {
         self.arena.deinit();
         self.* = undefined;
     }
@@ -352,16 +370,22 @@ const Walk = struct {
     }
 };
 
-/// The rows that a statement gives. `Database.query` makes it.
+/// The rows that a statement gives. `Database.query` and `Statement.query` make it.
 ///
 /// Like a `Cursor`, this holds the lock on the file until `deinit`, even after the last row. A
 /// statement without a table reads nothing from the file and holds no lock.
 pub const Rows = struct {
-    statement: Statement,
+    statement: *Statement,
+    /// Whether `statement` is freed together with this.
+    owns_statement: bool,
+    /// That of `statement`.
+    plan: *const Plan,
     /// null if there is no `FROM`.
     cursor: ?Cursor,
     /// Owns the values of the current row, and what was needed to compute them.
     arena: std.heap.ArenaAllocator,
+    /// Owns what is needed until the last row: `walk` and `conditions`.
+    walk_arena: std.heap.ArenaAllocator,
     /// Holds the rows if they are sorted. It is there from the first `next` on.
     sorter: ?sort.Sorter = null,
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
@@ -399,19 +423,22 @@ pub const Rows = struct {
     };
 
     /// Frees the memory and returns the borrowed pages. If no cursor and no other `Rows` is left, this
-    /// also releases the lock. Call it before `Database.close`.
+    /// also releases the lock. After this, a statement from `Database.prepare` can run again. Call it before
+    /// `Statement.deinit` and `Database.close`.
     pub fn deinit(self: *Rows) void {
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.sorter) |*sorter| sorter.deinit();
         if (self.seen) |*seen| seen.deinit();
         self.arena.deinit();
-        self.statement.deinit();
+        self.walk_arena.deinit();
+        self.statement.is_running = false;
+        if (self.owns_statement) self.statement.deinit();
         self.* = undefined;
     }
 
     /// The number of values in each row.
     pub fn columnCount(self: *const Rows) usize {
-        return self.statement.columns.len;
+        return self.plan.columns.len;
     }
 
     /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns. With a
@@ -435,12 +462,12 @@ pub const Rows = struct {
             .start => {
                 const arena = self.arena.allocator();
                 // sqlite3 computes the limit first. If that is 0, it computes nothing else.
-                if (self.statement.limit) |*limit| try self.startLimit(arena, limit);
+                if (self.plan.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
-                if (!try areTrue(arena, self.statement.constant_conditions, &.{})) return null;
+                if (!try areTrue(arena, self.plan.constant_conditions, &.{})) return null;
                 try self.startWalk(arena);
-                if (self.statement.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
-                if (self.statement.keys.len > 0) try self.sortRows();
+                if (self.plan.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
+                if (self.plan.keys.len > 0) try self.sortRows();
             },
             .row => if (self.remaining == 0) return null,
             .end => return null,
@@ -463,16 +490,16 @@ pub const Rows = struct {
 
     /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
     fn sortRows(self: *Rows) Error!void {
-        const statement = &self.statement;
+        const plan = self.plan;
         // Both come from an `i64`, so the sum fits. More rows than a `usize` can count are never held.
         const limit = if (self.remaining) |count| std.math.cast(usize, count + self.to_skip) else null;
-        self.sorter = .init(self.arena.child_allocator, statement.key_terms, limit);
+        self.sorter = .init(self.arena.child_allocator, plan.key_terms, limit);
         const sorter = &self.sorter.?;
         while (try self.advance()) {
             const values = try self.readConditions() orelse continue;
             const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse continue else null;
-            try self.readNeeds(&statement.key_needs, values);
-            const keys = try compute(self.arena.allocator(), statement.keys, values);
+            try self.readNeeds(&plan.key_needs, values);
+            const keys = try compute(self.arena.allocator(), plan.keys, values);
             // As in sqlite3, the columns are not computed for a row that is left out, unless there is a `DISTINCT`.
             if (!sorter.accepts(keys)) continue;
             try sorter.add(keys, distinct_columns orelse try self.computeColumns(values));
@@ -487,7 +514,7 @@ pub const Rows = struct {
         while (self.to_skip > 0) : (self.to_skip -= 1) if (sorter.next() == null) break;
     }
 
-    fn startLimit(self: *Rows, arena: Allocator, limit: *const Statement.Limit) Error!void {
+    fn startLimit(self: *Rows, arena: Allocator, limit: *const Plan.Limit) Error!void {
         const count = try limitValue(arena, &limit.count);
         // Below zero, there is no limit.
         self.remaining = std.math.cast(u64, count);
@@ -510,27 +537,27 @@ pub const Rows = struct {
     /// Computes which rowids the conditions let through, if they limit them. `arena` is that of `self`, and holds what is
     /// needed only here.
     fn startWalk(self: *Rows, arena: Allocator) Error!void {
-        const statement = &self.statement;
-        self.conditions = statement.row_conditions;
-        if (statement.searches.len == 0) return;
-        const is_decided = try arena.alloc(bool, statement.row_conditions.len);
+        const plan = self.plan;
+        self.conditions = plan.row_conditions;
+        if (plan.searches.len == 0) return;
+        const is_decided = try arena.alloc(bool, plan.row_conditions.len);
         @memset(is_decided, false);
-        for (statement.searches) |*search| is_decided[search.condition] = search.is_exact;
+        for (plan.searches) |*search| is_decided[search.condition] = search.is_exact;
         var ranges = rowid_range.everything;
-        for (statement.searches) |*search| {
+        for (plan.searches) |*search| {
             if (search.timing == .before_rows) ranges = try rowid_range.intersect(arena, ranges, try search.set.ranges(arena));
         }
-        if (try rowid_range.knownValue(arena, statement.searches)) |known| {
+        if (try rowid_range.knownValue(arena, plan.searches)) |known| {
             // These need no other value of the row.
-            const values = try arena.alloc(record.Value, statement.value_count);
-            values[statement.condition_needs.rowid_place.?] = known.value;
-            for (statement.row_conditions, is_decided, 0..) |*condition, is_exact, i| {
+            const values = try arena.alloc(record.Value, plan.value_count);
+            values[plan.condition_needs.rowid_place.?] = known.value;
+            for (plan.row_conditions, is_decided, 0..) |*condition, is_exact, i| {
                 if (i == known.condition or !is_exact or try evaluate.isTrue(arena, condition, values)) continue;
                 ranges = &.{};
                 break;
             }
         }
-        for (statement.searches) |*search| {
+        for (plan.searches) |*search| {
             if (search.timing != .at_first_row and search.timing != .with_rows) continue;
             const found = search.set.ranges(arena) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -541,12 +568,11 @@ pub const Rows = struct {
             };
             ranges = try rowid_range.intersect(arena, ranges, found);
         }
-        // These are needed until the last row, unlike what is in `arena`.
-        const kept = statement.arena.allocator();
+        const kept = self.walk_arena.allocator();
         var conditions: std.ArrayList(Expression) = .empty;
-        for (statement.row_conditions, is_decided) |condition, is_known| if (!is_known) try conditions.append(kept, condition);
+        for (plan.row_conditions, is_decided) |condition, is_known| if (!is_known) try conditions.append(kept, condition);
         self.conditions = conditions.items;
-        self.walk = .{ .ranges = try kept.dupe(rowid_range.Range, ranges), .is_backward = statement.is_backward };
+        self.walk = .{ .ranges = try kept.dupe(rowid_range.Range, ranges), .is_backward = plan.is_backward };
         // A list can be long, so do not hold what it took to compute it.
         _ = self.arena.reset(.free_all);
     }
@@ -560,7 +586,7 @@ pub const Rows = struct {
             if (!try walk.next(cursor)) return false;
             return self.first_row_error orelse true;
         }
-        if (self.statement.is_backward) return if (is_first) cursor.last() else cursor.previous();
+        if (self.plan.is_backward) return if (is_first) cursor.last() else cursor.previous();
         return if (is_first) cursor.first() else cursor.next();
     }
 
@@ -585,8 +611,8 @@ pub const Rows = struct {
     }
 
     fn computeColumns(self: *Rows, values: []record.Value) Error![]const record.Value {
-        try self.readNeeds(&self.statement.column_needs, values);
-        return compute(self.arena.allocator(), self.statement.columns, values);
+        try self.readNeeds(&self.plan.column_needs, values);
+        return compute(self.arena.allocator(), self.plan.columns, values);
     }
 
     /// Forgets the previous row. Returns room for the values of the current one, with those that the conditions
@@ -594,8 +620,8 @@ pub const Rows = struct {
     fn readConditions(self: *Rows) Error!?[]record.Value {
         self.resetArena();
         const arena = self.arena.allocator();
-        const values = try arena.alloc(record.Value, self.statement.value_count);
-        try self.readNeeds(&self.statement.condition_needs, values);
+        const values = try arena.alloc(record.Value, self.plan.value_count);
+        try self.readNeeds(&self.plan.condition_needs, values);
         return if (try areTrue(arena, self.conditions, values)) values else null;
     }
 
@@ -707,6 +733,42 @@ test "query: without a table there is at most one row, and no lock" {
     try testing.expectEqual(.none, WatchedLock.level);
 }
 
+test "query: a prepared statement holds the lock only while it runs" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{"\x02\x09"} } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, WatchedLock.wrap(fixture.file), .{});
+    defer db.close();
+    const statement = try db.prepare("SELECT a FROM t WHERE a = ?");
+    defer statement.deinit();
+    try testing.expectEqual(.none, WatchedLock.level);
+    for ([_]i64{ 0, 1 }) |integer| {
+        try statement.bind(1, .{ .integer = integer });
+        try testing.expectEqual(.none, WatchedLock.level);
+        var rows = try statement.query();
+        defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+        defer rows.deinit();
+        try testing.expectEqual(integer == 1, try rows.next() != null);
+        try testing.expectEqual(null, try rows.next());
+        try testing.expectEqual(.shared, WatchedLock.level);
+    }
+    for ([_][]const u8{ "SELECT", "SELECT nope", "SELECT ?0", "SELECT @a" }) |sql| {
+        if (db.prepare(sql)) |_| return error.NotRefused else |_| try testing.expectEqual(.none, WatchedLock.level);
+    }
+}
+
+test "query: a variable without a value is NULL" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    try expectRows(&.{&.{ .null, .{ .integer = 1 }, textValue("null") }}, db, "SELECT ?, :a IS NULL, typeof(?9)");
+    try expectRows(&.{}, db, "SELECT a FROM t WHERE a = ?1 OR rowid = :id");
+    try expectRows(&.{ &.{.{ .integer = 1 }}, &.{.{ .integer = 0 }} }, db, "SELECT a FROM t WHERE ? IS NULL ORDER BY ?");
+    try expectFailure(error.DatatypeMismatch, db, "SELECT a FROM t LIMIT ?");
+}
+
 test "query: conditions without a column are computed once, before the table is read" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{"\x02\x09"} } }, .{ .sql = "CREATE TABLE u(a)" }, .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf } });
@@ -752,7 +814,7 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
             "SELECT DISTINCT max(a) FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",        "SELECT count(*) FROM t ORDER BY 1", "SELECT a FROM t LIMIT count(*)",
             "SELECT count(*) FROM t",        "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",         "SELECT 1 FROM t JOIN u",            "SELECT (SELECT 1)",
             "SELECT 1 UNION SELECT 2",       "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",     "INSERT INTO t VALUES (1)",          "SELECT a -> 1 FROM t",
-            "SELECT a FROM t WHERE ?1",      "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)", "SELECT count(DISTINCT a) FROM t",   "SELECT DISTINCT a FROM t GROUP BY a",
+            "SELECT a FROM t WHERE @a",      "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)", "SELECT count(DISTINCT a) FROM t",   "SELECT DISTINCT a FROM t GROUP BY a",
         } },
         .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
         .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },

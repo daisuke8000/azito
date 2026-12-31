@@ -1,6 +1,6 @@
 //! The API for other programs. Opens a file for reading only, and reads the rows of tables with the
 //! same values as `SELECT *` in sqlite3, or the answers to `SELECT` statements with
-//! `Database.query`. All of the following holds for both.
+//! `Database.query` and `Database.prepare`. All of the following holds for each of them.
 //!
 //! The shared lock is held only during a read. In that time other connections can read the file but
 //! not rewrite it. A file in WAL mode can be rewritten even under the shared lock, so the exclusive
@@ -12,7 +12,7 @@
 //! taken, and the new content is read. In WAL mode the header values do not always change, so pages
 //! are read again every time the lock is taken. If the schema or the page size has changed, the
 //! list of tables is read again too. A table chosen before that is refused with
-//! `error.SchemaChanged`, so choose it again.
+//! `error.SchemaChanged`, so choose it again. A `Statement` finds its table again by itself.
 //!
 //! Journals are not rolled back, and the WAL is not read. Whether either one still holds content
 //! that is needed is checked every time the lock is taken, and such a file is refused with
@@ -29,15 +29,18 @@ const Found = @import("cursor.zig").Found;
 const Header = @import("header.zig").Header;
 const header_reader = @import("header.zig");
 const IndexCursor = @import("index_cursor.zig").IndexCursor;
+const max_length = @import("functions.zig").max_length;
 const missingValue = @import("default_value.zig").missingValue;
 const Pager = @import("pager.zig").Pager;
 const PagerError = @import("pager.zig").Error;
+const Plan = @import("query.zig").Plan;
 const PrepareError = @import("query.zig").PrepareError;
 const read_start = @import("read_start.zig");
+const readStatement = @import("query.zig").read;
 const record = @import("record.zig");
 const Rows = @import("query.zig").Rows;
 const schema_reader = @import("schema.zig");
-const Statement = @import("query.zig").Statement;
+const Select = @import("sql_select.zig").Select;
 const Storage = @import("storage.zig").Storage;
 const TableCursor = @import("cursor.zig").Cursor;
 const text = @import("text.zig");
@@ -199,7 +202,7 @@ pub const Database = struct {
         self.schemas.appendAssumeCapacity(schema);
     }
 
-    /// Frees all memory. Call `deinit` on every cursor first. Lists, tables, and column names
+    /// Frees all memory. Call `deinit` on every cursor and statement first. Lists, tables, and column names
     /// cannot be used from here on either.
     pub fn close(self: *Database) void {
         std.debug.assert(self.cursor_count == 0);
@@ -253,22 +256,177 @@ pub const Database = struct {
     /// when done with the rows. Until then, the lock is held as by a cursor. The list of tables and
     /// their content are as of this call, and if another connection is rewriting the file, this
     /// returns `error.Busy` without waiting. If the text in the file is UTF-16, every statement is
-    /// refused with `error.Unsupported`.
+    /// refused with `error.Unsupported`. Every variable is NULL; use `prepare` to give them values.
     pub fn query(self: *Database, sql: []const u8) QueryError!Rows {
         try self.acquire();
         // This does nothing once there is a cursor.
         defer self.release();
-        if (self.textEncoding() != .utf8) return error.Unsupported;
-        var statement: Statement = try .prepare(self.gpa, sql, self.currentEntries());
+        const statement: *Statement = try .init(self, sql);
         errdefer statement.deinit();
-        const cursor = if (statement.table) |entry| (try self.choose(entry)).startCursor() else null;
-        return .{ .statement = statement, .cursor = cursor, .arena = .init(self.gpa) };
+        var rows = try statement.start();
+        rows.owns_statement = true;
+        return rows;
+    }
+
+    /// Reads the only statement in `sql`, so that it can run many times with other values for its variables. It
+    /// refuses the same statements as `query`. `sql` is UTF-8 and is not needed after this. Call `Statement.deinit`
+    /// when done with it. No lock is held until it runs.
+    pub fn prepare(self: *Database, sql: []const u8) QueryError!*Statement {
+        try self.acquire();
+        defer self.release();
+        return .init(self, sql);
     }
 
     /// A file whose encoding is not set yet has no text.
     fn textEncoding(self: *const Database) TextEncoding {
         const contents = self.contents orelse return .utf8;
         return contents.header.text_encoding orelse .utf8;
+    }
+};
+
+/// A `SELECT` statement that was read once and can run many times. `Database.prepare` makes it.
+///
+/// A variable is `?`, `?1`, or `:name`. It stands for one value, wherever an expression can be. As in sqlite3, `?1` has
+/// the number that is written, from 1 to 32766. A `?` and the first use of a `:name` have the number after the highest
+/// one before them. Every use of the same `:name` is the same variable. `@name` and `$name` are not supported.
+///
+/// A value stays until another one is set, also after the statement ran. A variable without a value is NULL.
+pub const Statement = struct {
+    database: *Database,
+    /// Owns `select`.
+    arena: std.heap.ArenaAllocator,
+    select: Select,
+    /// The value of each variable, in the order of the numbers. The text and blobs are owned by `database.gpa`. All
+    /// text is UTF-8. `plan` points to these.
+    values: []record.Value,
+    plan: Plan,
+    /// The length of `Database.schemas` when `plan` was made. If the current length differs, the list has been read
+    /// again.
+    schema_count: usize,
+    /// Whether there is a `Rows` of it that was not passed to `deinit` yet.
+    is_running: bool = false,
+
+    /// The errors of setting a value.
+    pub const BindError = Allocator.Error || error{
+        /// The statement has no variable with that number or name.
+        UnknownVariable,
+        /// The text or blob is longer than 1,000,000,000 bytes, the default limit of sqlite3.
+        TooBig,
+        /// There is a `Rows` of the statement. Call `Rows.deinit` first.
+        StatementRunning,
+    };
+
+    /// The errors of running the statement. The ones of `Database.query` can come up because the tables changed.
+    pub const RunError = Database.QueryError || error{
+        /// There is a `Rows` of the statement. Call `Rows.deinit` first.
+        StatementRunning,
+    };
+
+    /// Call it with the lock held.
+    fn init(database: *Database, sql: []const u8) Database.QueryError!*Statement {
+        if (database.textEncoding() != .utf8) return error.Unsupported;
+        const gpa = database.gpa;
+        const self = try gpa.create(Statement);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .database = database,
+            .arena = .init(gpa),
+            .select = undefined,
+            .values = undefined,
+            .plan = undefined,
+            .schema_count = database.schemas.items.len,
+        };
+        errdefer self.arena.deinit();
+        self.select = try readStatement(self.arena.allocator(), sql);
+        self.values = try gpa.alloc(record.Value, self.select.variables.count);
+        errdefer gpa.free(self.values);
+        @memset(self.values, .null);
+        self.plan = try .init(gpa, &self.select, database.currentEntries(), self.values);
+        return self;
+    }
+
+    /// Frees all memory. Call `Rows.deinit` first, and this before `Database.close`.
+    pub fn deinit(self: *Statement) void {
+        std.debug.assert(!self.is_running);
+        const gpa = self.database.gpa;
+        self.plan.deinit();
+        for (self.values) |value| freeValue(gpa, value);
+        gpa.free(self.values);
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Sets the value of the variable with this number. The first is 1. `value` is copied. As in sqlite3, NaN
+    /// becomes NULL, and a number below the highest one can be set even if no variable has it. If this fails, the variable keeps its value.
+    pub fn bind(self: *Statement, number: usize, value: Value) BindError!void {
+        if (self.is_running) return error.StatementRunning;
+        if (number < 1 or number > self.values.len) return error.UnknownVariable;
+        const gpa = self.database.gpa;
+        const copy: record.Value = switch (value) {
+            .null => .null,
+            .integer => |integer| .{ .integer = integer },
+            .real => |real| if (std.math.isNan(real)) .null else .{ .real = real },
+            .text => |given| text: {
+                if (given.bytes.len > max_length) return error.TooBig;
+                const bytes = try given.toUtf8(gpa);
+                errdefer gpa.free(bytes);
+                // It can get longer when it is converted.
+                if (bytes.len > max_length) return error.TooBig;
+                break :text .{ .text = bytes };
+            },
+            .blob => |bytes| if (bytes.len > max_length) return error.TooBig else .{ .blob = try gpa.dupe(u8, bytes) },
+        };
+        const slot = &self.values[number - 1];
+        freeValue(gpa, slot.*);
+        slot.* = copy;
+    }
+
+    /// Sets the value of the variable with this name, which starts with a `:`. Upper and lower case differ. Otherwise
+    /// the same as `bind`.
+    pub fn bindName(self: *Statement, name: []const u8, value: Value) BindError!void {
+        return self.bind(self.select.variables.find(name) orelse return error.UnknownVariable, value);
+    }
+
+    /// Runs the statement with the current values. Like `Database.query`, this holds the lock until `Rows.deinit`, and
+    /// the tables and their content are as of this call. If the schema has changed since the last time, the names in
+    /// the statement are looked up again first, so a `*` gives the new columns. If that fails, the statement can still
+    /// run after the schema has changed back. It can run only once at a time.
+    pub fn query(self: *Statement) RunError!Rows {
+        if (self.is_running) return error.StatementRunning;
+        try self.database.acquire();
+        // This does nothing once there is a cursor.
+        defer self.database.release();
+        return self.start();
+    }
+
+    /// Call it with the lock held, and only if the statement is not running.
+    fn start(self: *Statement) Database.QueryError!Rows {
+        const database = self.database;
+        const gpa = database.gpa;
+        if (database.textEncoding() != .utf8) return error.Unsupported;
+        if (self.schema_count != database.schemas.items.len) {
+            const plan: Plan = try .init(gpa, &self.select, database.currentEntries(), self.values);
+            self.plan.deinit();
+            self.plan = plan;
+            self.schema_count = database.schemas.items.len;
+        }
+        const cursor = if (self.plan.table) |entry| (try database.choose(entry)).startCursor() else null;
+        self.is_running = true;
+        return .{
+            .statement = self,
+            .owns_statement = false,
+            .plan = &self.plan,
+            .cursor = cursor,
+            .arena = .init(gpa),
+            .walk_arena = .init(gpa),
+        };
+    }
+
+    fn freeValue(gpa: Allocator, value: record.Value) void {
+        switch (value) {
+            .text, .blob => |bytes| gpa.free(bytes),
+            .null, .integer, .real => {},
+        }
     }
 };
 
@@ -489,9 +647,9 @@ pub const Value = union(enum) {
 
 /// A text value.
 pub const Text = struct {
-    /// Bytes in the encoding of the file.
+    /// Bytes in this encoding. In a value that was read, it is that of the file.
     bytes: []const u8,
-    encoding: TextEncoding,
+    encoding: TextEncoding = .utf8,
 
     /// Returns the text converted to UTF-8. The caller frees the returned bytes with `gpa`.
     /// Unpaired surrogates in UTF-16 become U+FFFD. Text that is already UTF-8 is copied as it is,
@@ -883,6 +1041,231 @@ test "database: a failure while the list is read again does not bring the old li
         const result = readReplaced(testing.allocator, file, old.file, new.file);
         if (n < 6) try testing.expectError(error.InputOutput, result) else try result;
     }
+}
+
+/// Checks the first column of all rows that `statement` gives now.
+fn expectColumn(expected: []const Value, statement: *Statement) !void {
+    var rows = try statement.query();
+    defer rows.deinit();
+    for (expected) |value| try testing.expectEqualDeep(value, (try rows.next() orelse return error.TooFewRows)[0]);
+    try testing.expectEqual(null, try rows.next());
+}
+
+test "database: a statement runs again with the values that its variables have then" {
+    var fixture: Fixture = undefined;
+    // 1, 0, and 7.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08", "\x02\x01\x07" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const seven: Value = .{ .integer = 7 };
+
+    const statement = try db.prepare("SELECT a FROM t WHERE a > :low OR rowid = ?2");
+    defer statement.deinit();
+    // Without values, both are NULL.
+    try expectColumn(&.{}, statement);
+    try statement.bindName(":low", .{ .real = 0.5 });
+    // A value stays after the statement ran.
+    for (0..2) |_| try expectColumn(&.{ one, seven }, statement);
+    try statement.bind(1, one);
+    try expectColumn(&.{seven}, statement);
+    try statement.bind(2, .{ .text = .{ .bytes = "2" } });
+    try expectColumn(&.{ .{ .integer = 0 }, seven }, statement);
+    try statement.bind(1, .null);
+    try expectColumn(&.{.{ .integer = 0 }}, statement);
+
+    // A range of rowids and a limit are computed again too, and a run that stops early leaves nothing behind.
+    const range = try db.prepare("SELECT a FROM t WHERE rowid >= ? LIMIT ?");
+    defer range.deinit();
+    for ([_]struct { i64, i64, []const Value }{ .{ 2, 9, &.{ .{ .integer = 0 }, seven } }, .{ 1, 1, &.{one} }, .{ 3, 1, &.{seven} }, .{ 1, 0, &.{} }, .{ 4, 1, &.{} } }) |case| {
+        try range.bind(1, .{ .integer = case[0] });
+        try range.bind(2, .{ .integer = case[1] });
+        {
+            var rows = try range.query();
+            defer rows.deinit();
+            _ = try rows.next();
+        }
+        try expectColumn(case[2], range);
+    }
+}
+
+test "database: a variable takes a copy of a value of any type" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const statement = try db.prepare("SELECT ?");
+    defer statement.deinit();
+    for ([_]Value{
+        .{ .integer = std.math.minInt(i64) }, .{ .real = -0.0 }, .{ .real = std.math.inf(f64) }, .{ .text = .{ .bytes = "" } },
+        .{ .text = .{ .bytes = "a\x00列\xff" } },
+        .{ .blob = "\x00\xff" },              .{ .blob = "" },   .null,
+    }) |value| {
+        try statement.bind(1, value);
+        try expectColumn(&.{value}, statement);
+    }
+    // As in sqlite3, there is no such number as NaN.
+    try statement.bind(1, .{ .real = std.math.nan(f64) });
+    try expectColumn(&.{.null}, statement);
+
+    var bytes = "abc".*;
+    try statement.bind(1, .{ .text = .{ .bytes = &bytes } });
+    bytes[0] = 'x';
+    try expectColumn(&.{.{ .text = .{ .bytes = "abc" } }}, statement);
+    try statement.bind(1, .{ .text = .{ .bytes = "\x00a\x52\x17", .encoding = .utf16be } });
+    try expectColumn(&.{.{ .text = .{ .bytes = "a列" } }}, statement);
+
+    // Only the length is looked at, never the bytes. The value from before stays.
+    const start: [*]const u8 = "";
+    const too_long = start[0 .. max_length + 1];
+    try testing.expectError(error.TooBig, statement.bind(1, .{ .blob = too_long }));
+    try testing.expectError(error.TooBig, statement.bind(1, .{ .text = .{ .bytes = too_long } }));
+    try expectColumn(&.{.{ .text = .{ .bytes = "a列" } }}, statement);
+}
+
+test "database: only a variable of the statement takes a value" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const statement = try db.prepare("SELECT ?3, :name, 'x :text' AS \":alias\" -- :comment");
+    defer statement.deinit();
+    for ([_]usize{ 0, 5, std.math.maxInt(usize) }) |number| try testing.expectError(error.UnknownVariable, statement.bind(number, one));
+    for ([_][]const u8{ "", ":", "name", ":nam", ":names", ":NAME", "@name", "$name", "?3", ":text", ":alias", ":comment" }) |name| {
+        try testing.expectError(error.UnknownVariable, statement.bindName(name, one));
+    }
+    try expectColumn(&.{.null}, statement);
+    // As in sqlite3, the numbers below the highest one can be set.
+    for ([_]usize{ 1, 2, 3, 4 }) |number| try statement.bind(number, .{ .integer = @intCast(number) });
+    try expectColumn(&.{.{ .integer = 3 }}, statement);
+    try statement.bindName(":name", one);
+
+    const without = try db.prepare("SELECT 1");
+    defer without.deinit();
+    for ([_]usize{ 0, 1 }) |number| try testing.expectError(error.UnknownVariable, without.bind(number, one));
+    try testing.expectError(error.UnknownVariable, without.bindName(":name", one));
+
+    for ([_][]const u8{ "SELECT @name", "SELECT $name", "SELECT #name" }) |sql| {
+        try testing.expectError(error.Unsupported, db.prepare(sql));
+        try testing.expectError(error.Unsupported, db.query(sql));
+    }
+    for ([_][]const u8{ "SELECT ?0", "SELECT ?32767", "SELECT ?32766, ?" }) |sql| try testing.expectError(error.VariableOutOfRange, db.prepare(sql));
+}
+
+test "database: a statement cannot change or run again before its rows are closed" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&one_table);
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const statement = try db.prepare("SELECT a + :b FROM t");
+    defer statement.deinit();
+    try statement.bind(1, .{ .integer = 5 });
+    {
+        var rows = try statement.query();
+        defer rows.deinit();
+        try testing.expectError(error.StatementRunning, statement.query());
+        try testing.expectError(error.StatementRunning, statement.bind(1, .null));
+        try testing.expectError(error.StatementRunning, statement.bindName(":b", .null));
+        try testing.expectEqualDeep(Value{ .integer = 5 }, (try rows.next()).?[0]);
+        // Another statement can run at the same time.
+        const other = try db.prepare("SELECT a FROM t");
+        defer other.deinit();
+        try expectColumn(&.{.{ .integer = 0 }}, other);
+    }
+    try statement.bind(1, .{ .integer = 6 });
+    try expectColumn(&.{.{ .integer = 6 }}, statement);
+}
+
+test "database: a statement looks up its names again after the tables changed" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&one_table);
+    defer fixture.deinit();
+    var changed: Fixture = undefined;
+    try changed.init(&two_tables);
+    defer changed.deinit();
+    try bumpHeader(changed.file, schema_cookie_offset);
+    var original: Fixture = undefined;
+    try original.init(&one_table);
+    defer original.deinit();
+
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const all = try db.prepare("SELECT *, ?1 FROM t WHERE rowid = :id");
+    defer all.deinit();
+    const by_name = try db.prepare("SELECT a FROM t WHERE a = ?");
+    defer by_name.deinit();
+    try all.bind(1, .{ .text = .{ .bytes = "x" } });
+    try all.bindName(":id", .{ .integer = 1 });
+    try by_name.bind(1, .{ .integer = 0 });
+    const x: Value = .{ .text = .{ .bytes = "x" } };
+    const one: Value = .{ .integer = 1 };
+    const zero: Value = .{ .integer = 0 };
+    for (0..2) |_| {
+        for ([_]Storage{ original.file, changed.file }, [_][]const Value{ &.{ zero, x }, &.{ one, zero, x } }, 0..) |source, row, i| {
+            try copyFile(source, fixture.file);
+            var rows = try all.query();
+            defer rows.deinit();
+            try testing.expectEqual(row.len, rows.columnCount());
+            try testing.expectEqualDeep(@as(?[]const Value, row), try rows.next());
+            try testing.expectEqual(null, try rows.next());
+            // The new table has no column `a`.
+            if (i == 0) try expectColumn(&.{zero}, by_name) else for (0..2) |_| try testing.expectError(error.UnknownColumn, by_name.query());
+        }
+        try fixture.file.truncate(0);
+        for ([_]*Statement{ all, by_name }) |statement| try testing.expectError(error.UnknownTable, statement.query());
+    }
+}
+
+/// Runs a statement before and after the tables changed.
+fn runPrepared(gpa: Allocator, file: Storage, old: Storage, new: Storage) !void {
+    try copyFile(old, file);
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    const statement = try db.prepare("SELECT ?1 || :b, * FROM t WHERE rowid IN (1, ?3 || '') AND ?1 IS NOT NULL ORDER BY -rowid");
+    defer statement.deinit();
+    for ([_]struct { Storage, []const u8, []const u8 }{ .{ old, "a", "ab" }, .{ new, "long", "longb" } }) |case| {
+        try copyFile(case[0], file);
+        try statement.bind(1, .{ .text = .{ .bytes = case[1] } });
+        try statement.bindName(":b", .{ .text = .{ .bytes = "\x00b", .encoding = .utf16be } });
+        try statement.bind(3, .{ .blob = "9" });
+        var rows = try statement.query();
+        defer rows.deinit();
+        try testing.expectEqualStrings(case[2], (try rows.next()).?[0].text.bytes);
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "database: failures while a statement is prepared, changed, and run are reported without a leak" {
+    var old: Fixture = undefined;
+    try old.init(&one_table);
+    defer old.deinit();
+    var new: Fixture = undefined;
+    try new.init(&two_tables);
+    defer new.deinit();
+    try bumpHeader(new.file, schema_cookie_offset);
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, runPrepared, .{ fixture.file, old.file, new.file });
+    // Each of these reads fails once: 2 when opening, the header when preparing, the header and page 2 of the first run,
+    // and the header twice, page 1, and page 2 of the second.
+    var failure_count: usize = 0;
+    while (true) : (failure_count += 1) {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = failure_count + 1, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        runPrepared(testing.allocator, file, old.file, new.file) catch |err| {
+            try testing.expectEqual(error.InputOutput, err);
+            continue;
+        };
+        break;
+    }
+    try testing.expectEqual(8, failure_count);
 }
 
 fn refuseExclusive(_: *anyopaque, level: Storage.LockLevel) Storage.Error!void {

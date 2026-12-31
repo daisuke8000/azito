@@ -61,6 +61,8 @@ const Case = struct {
     /// Whether to compare it as the condition of a `WHERE` too. sqlite3 computes some parts of one earlier than azito, so
     /// a part that is refused then would make a difference.
     has_condition: bool = true,
+    /// The values of `?1`, `?2`, and so on.
+    variables: []const Value = &.{},
 };
 
 /// Compares `cases` on every row of `table`. Returns what azito found for each of them.
@@ -90,9 +92,11 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, table: T
     const first_case = list.items.len;
 
     for (cases, 0..) |case, n| {
-        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer SELECT {d}, k, {s} FROM t", .{ n, case.source }), .columns = 0 });
+        const parameters = try arena.alloc(statements.Parameter, case.variables.len);
+        for (parameters, case.variables, 1..) |*parameter, value, number| parameter.* = .{ .name = try std.fmt.allocPrint(arena, "?{d}", .{number}), .value = value };
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer SELECT {d}, k, {s} FROM t", .{ n, case.source }), .columns = 0, .parameters = parameters });
         const condition = if (case.has_condition) case.source else "0";
-        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO kept SELECT {d}, k FROM t WHERE {s}", .{ n, condition }), .columns = 0 });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO kept SELECT {d}, k FROM t WHERE {s}", .{ n, condition }), .columns = 0, .parameters = parameters });
     }
     try list.append(arena, .{ .sql = "SELECT * FROM t ORDER BY k", .columns = 1 + table.columns.len });
     try list.append(arena, .{ .sql = "SELECT n, k, v FROM answer ORDER BY n, k", .columns = 3 });
@@ -108,7 +112,7 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, table: T
     const outcomes = try arena.alloc(Outcome, cases.len);
     for (cases, outcomes, 0..) |case, *outcome, n| {
         const refusal = answers[first_case + 2 * n].refusal;
-        errdefer std.debug.print("{s}\n{any}\nsource: {s}\nrefusal: {?s}\n", .{ table_sql, rows, case.source, refusal });
+        errdefer std.debug.print("{s}\n{any}\nsource: {s}\nvariables: {any}\nrefusal: {?s}\n", .{ table_sql, rows, case.source, case.variables, refusal });
         var kind: std.meta.Tag(evaluate.Expression) = undefined;
         outcome.* = if (compute(arena, table_sql, &definition, case, rows, &kind)) |found| .{ .rows = found } else |err| .{ .refused = @errorCast(err) };
         switch (outcome.*) {
@@ -163,7 +167,7 @@ fn compute(
     const select = (reader.next() catch |err| std.debug.panic("cannot read {s}: {t}", .{ sql, err })).?;
     const query = azito.resolve.resolve(arena, &select, &.{entry}) catch |err| std.debug.panic("cannot resolve {s}: {t}", .{ sql, err });
 
-    var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition };
+    var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = case.variables };
     const expression = try preparer.prepare(&query.columns[0].expression);
     kind.* = expression;
     const results = try arena.alloc(Outcome.Row, rows.len);
@@ -481,6 +485,17 @@ pub const Generator = struct {
         return .{ .source = try self.source(), .has_condition = self.trouble == .none };
     }
 
+    /// The same expression with a variable in the place of each column of `table`.
+    fn withVariables(self: *Generator, given: Case, variables: *const [names.len]Value) !Case {
+        var changed = given;
+        changed.variables = variables;
+        // Every operand is in parentheses.
+        for (names, [_][]const u8{ "(?1)", "(?2)", "(?3)", "(?4)", "(?5)" }) |name, variable| {
+            changed.source = try std.mem.replaceOwned(u8, self.arena, changed.source, try std.fmt.allocPrint(self.arena, "({s})", .{name}), variable);
+        }
+        return changed;
+    }
+
     /// Chooses what the expressions from here on can be refused for.
     pub fn chooseTrouble(self: *Generator) void {
         self.trouble = if (self.chance(1, 2)) .none else self.random.enumValue(Trouble);
@@ -637,8 +652,11 @@ test "evaluate: random expressions on tables with one row have the answers of sq
                 var prng: std.Random.DefaultPrng = .init(seed);
                 var generator: Generator = .{ .arena = arena, .random = prng.random() };
                 const table = try generator.table();
-                const cases = try arena.alloc(Case, per_seed);
-                for (cases) |*case| case.* = try generator.case();
+                const cases = try arena.alloc(Case, 2 * per_seed);
+                for (cases[0..per_seed]) |*case| case.* = try generator.case();
+                var variables: [Generator.names.len]Value = undefined;
+                for (&variables) |*value| value.* = generator.cell();
+                for (cases[per_seed..], cases[0..per_seed]) |*case, given| case.* = try generator.withVariables(given, &variables);
                 var seen: Seen = .{};
                 _ = try compare(arena, space, sqlite3, table, cases, &seen);
                 for (&totals.values.values, seen.values.values) |*total, count| total.* += count;

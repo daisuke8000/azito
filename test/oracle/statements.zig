@@ -9,6 +9,7 @@ const Io = std.Io;
 const dump = @import("dump.zig");
 const Sqlite3 = @import("sqlite3.zig").Sqlite3;
 const Workspace = @import("workspace.zig").Workspace;
+const writeValue = @import("compare_tests.zig").writeValue;
 
 pub const Statement = struct {
     /// The SQL without a `;` at the end.
@@ -16,6 +17,14 @@ pub const Statement = struct {
     /// How many columns each row has. Only `SELECT`, `VALUES`, and a `WITH` that leads to one of them can have rows.
     /// Zero is for a statement without rows, such as `CREATE TABLE`. Its SQL may contain `;`, so it can also be several statements.
     columns: usize,
+    /// The values of its variables. Any other variable is NULL.
+    parameters: []const Parameter = &.{},
+};
+
+pub const Parameter = struct {
+    /// The name of the variable, or `?` and its number if it has none.
+    name: []const u8,
+    value: @import("azito").record.Value,
 };
 
 pub const Value = union(enum) {
@@ -52,11 +61,23 @@ pub fn run(arena: Allocator, workspace: Workspace, sqlite3: Sqlite3, database: [
     // `Sqlite3.run` asks sqlite3 to stop at the first refusal.
     try script.writer.writeAll(".bail off\n");
     const forms = try arena.alloc(Form, statements.len);
+    var has_parameters = false;
+    var had_parameters = false;
     for (statements, forms, 0..) |statement, *form, i| {
         form.* = chooseForm(statement) catch |err| {
             try log.print("statement {d} cannot be passed to sqlite3 ({t}): {s}\n", .{ i, err, statement.sql });
             return err;
         };
+        if (has_parameters) try script.writer.writeAll(".parameter clear\n");
+        has_parameters = statement.parameters.len > 0;
+        had_parameters = had_parameters or has_parameters;
+        // `.parameter set` would take some of the text for options.
+        if (has_parameters) try script.writer.writeAll(".parameter init\n");
+        for (statement.parameters) |parameter| {
+            try script.writer.print("INSERT INTO temp.sqlite_parameters VALUES ('{s}', ", .{parameter.name});
+            try writeValue(&script.writer, parameter.value);
+            try script.writer.writeAll(");\n");
+        }
         switch (form.*) {
             .query => try writeQuery(arena, &script.writer, statement),
             .as_is => try script.writer.print("{s}\n;\n", .{statement.sql}),
@@ -105,7 +126,9 @@ pub fn run(arena: Allocator, workspace: Workspace, sqlite3: Sqlite3, database: [
     }
     // sqlite3 ends with 1 if it refused anything. Any other failure belongs to no statement.
     const expected: std.process.Child.Term = .{ .exited = @intFromBool(refused) };
-    if (stdout.len > 0 or stderr.len > 0 or !std.meta.eql(expected, result.term)) {
+    // After a `.parameter` that worked, some versions end with 1 too.
+    const is_expected = std.meta.eql(expected, result.term) or (had_parameters and std.meta.eql(std.process.Child.Term{ .exited = 1 }, result.term));
+    if (stdout.len > 0 or stderr.len > 0 or !is_expected) {
         try log.print("sqlite3 failed after the last statement ({f}): {s}{s}\n", .{ result.term, stdout, stderr });
         return error.Sqlite3Failed;
     }
