@@ -18,6 +18,7 @@ const Expression = @import("sql_expression.zig").Expression;
 const max_depth = @import("sql_expression.zig").max_depth;
 const Span = @import("sql_token.zig").Span;
 const Tokens = @import("sql_expression.zig").Parser;
+const Variables = @import("sql_expression.zig").Variables;
 const writeQuoted = @import("sql_expression.zig").writeQuoted;
 const testing = std.testing;
 
@@ -40,6 +41,8 @@ pub const Select = struct {
     /// Empty if there is no `ORDER BY`.
     order_by: []const OrderTerm = &.{},
     limit: ?Limit = null,
+    /// Every variable of the statement.
+    variables: Variables = .{},
 
     /// What stands for one or more columns of the result.
     pub const Column = union(enum) {
@@ -87,7 +90,7 @@ pub const Select = struct {
         offset: ?Expression = null,
     };
 
-    /// Writes SQL that reads back as the same tree.
+    /// Writes SQL that reads back as the same tree, except that a variable has only its number and no name.
     pub fn format(self: *const Select, out: *Io.Writer) Io.Writer.Error!void {
         try out.writeAll(if (self.is_distinct) "SELECT DISTINCT " else "SELECT ");
         for (self.columns, 0..) |*column, i| {
@@ -222,6 +225,7 @@ const Parser = struct {
             result.order_by = try self.list(Select.OrderTerm, orderTerm);
         }
         if (tokens.takeWord("LIMIT")) result.limit = try self.limit();
+        result.variables = tokens.variables();
         return result;
     }
 
@@ -422,6 +426,24 @@ test "sql_select: groups, order and limit" {
     }) |case| try expectTree(case[1], case[0]);
 }
 
+test "sql_select: variables are numbered in the order of the text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The offset is written before the count here.
+    const select = try readOnly(arena.allocator(), "SELECT :b, ? FROM t WHERE :a GROUP BY ?9 HAVING :b ORDER BY ? LIMIT ?, :c");
+    try testing.expectEqualStrings(
+        "SELECT ?1, ?2 FROM \"t\" WHERE ?3 GROUP BY ?9 HAVING ?1 ORDER BY ?10 ASC NULLS FIRST LIMIT ?12 OFFSET ?11",
+        try std.fmt.allocPrint(arena.allocator(), "{f}", .{&select}),
+    );
+    try testing.expectEqual(12, select.variables.count);
+    for ([_]struct { []const u8, ?u32 }{ .{ ":a", 3 }, .{ ":b", 1 }, .{ ":c", 12 }, .{ ":A", null }, .{ "a", null }, .{ "?9", null }, .{ "", null } }) |case| {
+        try testing.expectEqual(case[1], select.variables.find(case[0]));
+    }
+    // Each statement has its own.
+    var reader: Reader = .init(arena.allocator(), "SELECT ?; SELECT 1; SELECT ?");
+    for ([_]u32{ 1, 0, 1 }) |count| try testing.expectEqual(count, (try reader.next()).?.variables.count);
+}
+
 test "sql_select: statements are read one by one" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -511,7 +533,7 @@ test "sql_select: what is not read yet is refused as such" {
         "WITH a AS (SELECT 1) SELECT 2",    "SELECT 1 UNION SELECT 2",          "SELECT 1 FROM t UNION ALL SELECT 2",
         "SELECT 1 WHERE 1 EXCEPT SELECT 2", "SELECT 1 INTERSECT SELECT 2",      "SELECT count(*) OVER () FROM t",
         "SELECT count(*) OVER w FROM t",    "SELECT 1 WINDOW w AS ()",          "SELECT 1 FROM t WINDOW w AS (ORDER BY a)",
-        "SELECT ?1",                        "VALUES (1)",                       "INSERT INTO t VALUES (1)",
+        "SELECT @a",                        "VALUES (1)",                       "INSERT INTO t VALUES (1)",
         "CREATE TABLE t(a)",                "EXPLAIN SELECT 1",                 "pragma user_version",
     }) |source| {
         errdefer std.debug.print("source: {s}\n", .{source});

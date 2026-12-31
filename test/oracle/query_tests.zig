@@ -19,10 +19,10 @@ const Value = azito.database.Value;
 const writeValue = @import("compare_tests.zig").writeValue;
 const Workspace = @import("workspace.zig").Workspace;
 
-const Error = azito.Database.QueryError || azito.query.Rows.Error;
+pub const Error = azito.Database.QueryError || azito.query.Rows.Error;
 
 /// What azito finds for one statement.
-const Outcome = struct {
+pub const Outcome = struct {
     /// null if the statement did not start.
     column_count: ?usize = null,
     rows: []const []const statements.Value = &.{},
@@ -31,7 +31,12 @@ const Outcome = struct {
 };
 
 fn answer(arena: Allocator, db: *azito.Database, sql: []const u8) !Outcome {
-    var rows = db.query(sql) catch |err| return .{ .refusal = err };
+    return collect(arena, db.query(sql));
+}
+
+/// Reads all rows of a statement that was started.
+pub fn collect(arena: Allocator, started: Error!azito.query.Rows) !Outcome {
+    var rows = started catch |err| return .{ .refusal = err };
     defer rows.deinit();
     var found: std.ArrayList([]const statements.Value) = .empty;
     const refusal: ?Error = while (rows.next()) |maybe_row| {
@@ -58,6 +63,7 @@ fn reasonOf(err: Error) ![]const u8 {
         error.UnknownColumn => "no such column: ",
         error.Syntax => "syntax error",
         error.Unreadable => "unrecognized token",
+        error.VariableOutOfRange => "variable number must be between ?1 and ?",
         error.DatatypeMismatch => "datatype mismatch",
         error.OutOfRange => " ORDER BY term out of range - should be between 1 and ",
         error.Unsupported => "",
@@ -76,7 +82,7 @@ fn reasonOf(err: Error) ![]const u8 {
     };
 }
 
-fn expectReason(err: Error, refusal: ?[]const u8) !void {
+pub fn expectReason(err: Error, refusal: ?[]const u8) !void {
     const reason = try reasonOf(err);
     if (reason.len == 0) return testing.expectEqual(null, refusal);
     errdefer std.debug.print("azito: {t}\n", .{err});
@@ -169,13 +175,13 @@ fn formatRow(arena: Allocator, row: []const statements.Value) ![]const u8 {
     return line.written();
 }
 
-fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, sql: []const u8) !void {
+pub fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, sql: []const u8) !void {
     var log: Io.Writer.Allocating = .init(arena);
     errdefer std.debug.print("{s}\n", .{log.written()});
     try schema_tests.create(arena, space, sqlite3, database, sql, &log.writer);
 }
 
-const known_tables =
+pub const known_tables =
     \\CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, s TEXT COLLATE nocase, i INT, x);
     \\INSERT INTO t VALUES (1, 1, 'one', '1', '1'), (2, 2.5, 'TWO', 2.0, 2), (5, NULL, 'One', NULL, x'31'), (9, '3', 4, 'four', 1e300);
     \\ALTER TABLE t ADD COLUMN later REAL DEFAULT 7;
@@ -1632,7 +1638,7 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
 }
 
 /// Unlike `compare`, this does not accept that azito does not support a statement. The order of the rows can be another one.
-fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
+pub fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
     if (outcome.refusal) |err| return if (err == error.Unsupported) err else expectReason(err, refusal);
     if (refusal != null) return error.NotRefusedByAzito;
     const expected = try sorted(arena, rows);
@@ -1642,7 +1648,7 @@ fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, re
 }
 
 /// Like `expectSameAnswer`, but for a statement whose `ORDER BY` leaves only one possible order.
-fn expectSameOrder(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
+pub fn expectSameOrder(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
     try expectSameAnswer(arena, rows, refusal, outcome);
     if (outcome.refusal != null) return;
     for (try formatRows(arena, rows), try formatRows(arena, outcome.rows)) |a, b| if (!std.mem.eql(u8, a, b)) return error.AnotherOrder;

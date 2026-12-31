@@ -90,7 +90,8 @@ fn compare(
                 seen.refused += 1;
             },
             error.Unsupported => seen.unsupported += 1,
-            error.OutOfMemory => |e| return e,
+            // No source here has such a number.
+            error.OutOfMemory, error.VariableOutOfRange => |e| return e,
         }
     }
 }
@@ -576,7 +577,7 @@ const Generator = struct {
 fn hasTruthTestOfNotInNothing(expression: *const sql_expression.Expression) bool {
     const has = hasTruthTestOfNotInNothing;
     switch (expression.*) {
-        .null, .number, .text, .blob, .name => return false,
+        .null, .number, .text, .blob, .name, .variable => return false,
         .unary => |unary| return has(unary.operand),
         .binary => |binary| {
             if (binary.operator == .is or binary.operator == .is_not) {

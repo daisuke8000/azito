@@ -191,15 +191,44 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
                 },
             };
             defer rows.deinit();
-            var count: u64 = 0;
-            while (rows.next() catch |err| last: {
-                try refuse(steps, err);
-                break :last null;
-            }) |_| : (count += 1) {
-                if (count == steps.limits.rows) return error.TooManyRows;
-                steps.rows += 1;
-            }
+            try countRows(&rows, steps);
         }
+        if (!table.definition.without_rowid) try runPrepared(gpa, db, entry.name, steps);
+    }
+}
+
+/// Runs one statement on `table`, which has rowids, with several values.
+fn runPrepared(gpa: Allocator, db: *azito.Database, table: []const u8, steps: *Steps) WorkError!void {
+    const sql = try std.fmt.allocPrint(gpa, "SELECT *, :low FROM \"{s}\" WHERE rowid >= :low LIMIT ?", .{table});
+    defer gpa.free(sql);
+    steps.begin();
+    // The text of the statement was refused above too, if it cannot be read.
+    const statement = db.prepare(sql) catch |err| switch (err) {
+        error.OutOfMemory, error.InputOutput => |e| return e,
+        else => return,
+    };
+    defer statement.deinit();
+    for ([_]i64{ 1, 40, 300 }) |low| {
+        statement.bindName(":low", .{ .integer = low }) catch |err| return refuse(steps, err);
+        statement.bind(2, .{ .integer = 50 }) catch |err| return refuse(steps, err);
+        steps.begin();
+        var rows = statement.query() catch |err| {
+            try refuse(steps, err);
+            continue;
+        };
+        defer rows.deinit();
+        try countRows(&rows, steps);
+    }
+}
+
+fn countRows(rows: *azito.query.Rows, steps: *Steps) WorkError!void {
+    var count: u64 = 0;
+    while (rows.next() catch |err| last: {
+        try refuse(steps, err);
+        break :last null;
+    }) |_| : (count += 1) {
+        if (count == steps.limits.rows) return error.TooManyRows;
+        steps.rows += 1;
     }
 }
 

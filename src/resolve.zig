@@ -308,6 +308,7 @@ const Resolver = struct {
             .text => |text| return .{ .text = text },
             .blob => |bytes| return .{ .blob = bytes },
             .name => |name| return self.nameValue(name),
+            .variable => |number| return .{ .variable = number },
             .unary => |unary| return .{ .unary = .{ .operator = unary.operator, .operand = try self.node(unary.operand) } },
             .binary => |binary| {
                 if (binary.operator == .@"and" and Outline.of(written).is_zero) return dropped;
@@ -450,7 +451,7 @@ const Outline = struct {
 
     fn of(written: *const Written) Outline {
         switch (written.*) {
-            .null, .name, .collate => return .{},
+            .null, .name, .variable, .collate => return .{},
             .text, .blob => return .{ .is_constant = true },
             .number => |digits| {
                 const is_hex = digits.len > 2 and std.ascii.toLower(digits[1]) == 'x';
@@ -674,6 +675,12 @@ test "resolve: names are not looked up in what is dropped" {
         "SELECT 0 AND nope IN (abs(1))", "SELECT 0 AND NOT CAST(-abs(nope) AS a)", "SELECT 0 AND nope BETWEEN 1 AND abs(1)", "SELECT 0 AND CASE WHEN nope THEN 1 ELSE abs(1) END",
         "SELECT nope NOT IN (0)",        "SELECT nope AND 0 COLLATE x",
     });
+}
+
+test "resolve: a variable is neither a number of a column nor a known constant" {
+    try expectResolved("rowid, ?1; where ?1; order ?2, (?3 COLLATE \"x\"); limit ?4", "SELECT i, ?1 AS n FROM t WHERE n ORDER BY ?, ? COLLATE x LIMIT ?");
+    try expectResolved("0", "SELECT nope = ? AND 0");
+    try expectRefused(error.UnknownColumn, &.{ "SELECT nope AND ?", "SELECT nope AND ? ISNULL" });
 }
 
 test "resolve: the deepest trees can be put into each other" {

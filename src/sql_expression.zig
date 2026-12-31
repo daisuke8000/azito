@@ -3,7 +3,8 @@
 //!
 //! No value is computed, and no name is looked up. These are refused with `error.Unsupported`:
 //! subqueries, row values, `IN` with a table, `MATCH`, `REGEXP`, `RAISE`, `CURRENT_TIME` and its
-//! relatives, variables, and `FILTER`, `OVER` and `ORDER BY` in a function call.
+//! relatives, variables of the forms `@name`, `#name`, and `$name`, and `FILTER`, `OVER` and `ORDER BY` in a
+//! function call.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,7 @@ const Span = @import("sql_token.zig").Span;
 const Tag = @import("sql_token.zig").Tag;
 const Token = @import("sql_token.zig").Token;
 const Tokenizer = @import("sql_token.zig").Tokenizer;
+const variableNumber = @import("sql_token.zig").variableNumber;
 const testing = std.testing;
 
 /// The largest depth of a tree. A constant or a name has a depth of 1, and every operator, function,
@@ -25,6 +27,9 @@ const testing = std.testing;
 /// empty list unless there is a function.
 pub const max_depth = 1000;
 
+/// The highest number of a variable. This is the default limit of sqlite3.
+pub const max_variable = 32766;
+
 /// The errors of reading an expression.
 pub const Error = Allocator.Error || error{
     /// The text cannot be split into tokens, or a number has a `_` in a wrong place.
@@ -33,8 +38,31 @@ pub const Error = Allocator.Error || error{
     Syntax,
     /// The tree would be deeper than `max_depth`.
     TooDeep,
+    /// The number of a variable would be 0 or higher than `max_variable`.
+    VariableOutOfRange,
     /// The expression uses something that is not read yet.
     Unsupported,
+};
+
+/// The variables of a text. A `?1` has the number that is written. A `?` and the first use of a `:name` have the one
+/// after the highest number before them, and every other use of that `:name` has the same number.
+pub const Variables = struct {
+    /// The highest number. There can be numbers below it that no variable has.
+    count: u32 = 0,
+    named: []const Named = &.{},
+
+    /// A variable of the form `:name`.
+    pub const Named = struct {
+        /// With the `:`.
+        name: []const u8,
+        number: u32,
+    };
+
+    /// The number of the variable with this name, which starts with a `:`. Upper and lower case differ.
+    pub fn find(self: Variables, name: []const u8) ?u32 {
+        for (self.named) |named| if (std.mem.eql(u8, named.name, name)) return named.number;
+        return null;
+    }
 };
 
 /// A name, without its quotes.
@@ -206,6 +234,8 @@ pub fn Tree(comptime Leaf: type) type {
         text: []const u8,
         blob: []const u8,
         name: Leaf,
+        /// The number of a variable. `Variables` tells how a variable gets it.
+        variable: u32,
         unary: Unary,
         binary: Binary,
         match: Match,
@@ -295,7 +325,8 @@ pub fn Tree(comptime Leaf: type) type {
         };
 
         /// Writes SQL that reads back as the same tree, whatever the precedence is, because every
-        /// operator is in parentheses with its operands.
+        /// operator is in parentheses with its operands. A variable is written with its number, even if it
+        /// had a name.
         pub fn format(self: *const Self, out: *Io.Writer) Io.Writer.Error!void {
             switch (self.*) {
                 .null => try out.writeAll("NULL"),
@@ -303,6 +334,7 @@ pub fn Tree(comptime Leaf: type) type {
                 .text => |text| try writeQuoted(out, '\'', text),
                 .blob => |bytes| try out.print("X'{X}'", .{bytes}),
                 .name => |name| try name.format(out),
+                .variable => |number| try out.print("?{d}", .{number}),
                 .unary => |unary| switch (unary.operator) {
                     .not => try out.print("(NOT {f})", .{unary.operand}),
                     .negate => try out.print("(-{f})", .{unary.operand}),
@@ -478,6 +510,9 @@ pub const Parser = struct {
     /// The operands that are complete, but not yet part of a larger one.
     operands: std.ArrayList(Operand) = .empty,
     pending: std.ArrayList(Pending) = .empty,
+    /// The highest number of a variable so far.
+    variable_count: u32 = 0,
+    named_variables: std.ArrayList(Variables.Named) = .empty,
 
     /// An expression and the depth of its tree.
     pub const Operand = struct {
@@ -566,10 +601,30 @@ pub const Parser = struct {
                 try self.push(.{ .text = try dequote(self.arena, text) }, 0);
             },
             .word => return self.startWord(token),
-            .variable => return error.Unsupported,
+            .variable => try self.push(.{ .variable = try self.variable(text) }, 0),
             else => return self.refuse(token),
         }
         return true;
+    }
+
+    /// Returns the number of the variable `text`.
+    fn variable(self: *Parser, text: []const u8) Error!u32 {
+        const is_named = switch (text[0]) {
+            '?' => false,
+            ':' => true,
+            else => return error.Unsupported,
+        };
+        if (is_named) if (self.variables().find(text)) |known| return known;
+        const number = try variableNumber(text) orelse self.variable_count + 1;
+        if (number > max_variable) return error.VariableOutOfRange;
+        if (is_named) try self.named_variables.append(self.arena, .{ .name = text, .number = number });
+        self.variable_count = @max(self.variable_count, number);
+        return number;
+    }
+
+    /// Those that were read so far.
+    pub fn variables(self: *const Parser) Variables {
+        return .{ .count = self.variable_count, .named = self.named_variables.items };
     }
 
     /// `startOperand` for `token`, an unquoted word that was just read.
@@ -1196,6 +1251,21 @@ test "sql_expression: constants and names" {
     }) |case| try expectTree(case[1], case[0]);
 }
 
+test "sql_expression: a variable has the number after the highest one, or that of its name" {
+    for ([_][2][]const u8{
+        .{ "? + ?", "(?1 + ?2)" },
+        .{ "?007 = ?", "(?7 = ?8)" },
+        .{ "f(?3, ?1, ?)", "f(?3, ?1, ?4)" },
+        .{ "f(:a, ?, :b, :a, ?1, :A)", "f(?1, ?2, ?3, ?1, ?1, ?4)" },
+        .{ "? IN (:a::b, :a(b), ?5, :a)", "(?1 IN (?2, ?3, ?5, ?6))" },
+        .{ "-?1 COLLATE x", "((-?1) COLLATE \"x\")" },
+        .{ "?32766", "?32766" },
+    }) |case| try expectTree(case[1], case[0]);
+    for ([_][]const u8{ "?0", "?32767", "?4294967296", "f(?32766, ?)", "f(?32766, :a)" }) |source| try expectRefusal(error.VariableOutOfRange, source);
+    for ([_][]const u8{ "@a", "$a", "#a", "1 + $a::b(c)" }) |source| try expectRefusal(error.Unsupported, source);
+    for ([_][]const u8{ "? ?", "?1 :a", "? 1" }) |source| try expectRefusal(error.Syntax, source);
+}
+
 test "sql_expression: a name that would start a subquery is written in quotes" {
     for ([_][2][]const u8{
         .{ "with + 1", "(`with` + 1)" },
@@ -1248,8 +1318,8 @@ test "sql_expression: what does not follow the grammar is refused" {
 test "sql_expression: what is not read yet is refused as such" {
     for ([_][]const u8{
         "(SELECT 1)",        "1 + (values (1))",      "(WITH a AS (SELECT 1) SELECT 2)", "(1, 2)",                "((1, 2) = (3, 4))",
-        "EXISTS (SELECT 1)", "NOT EXISTS (SELECT 1)", "RAISE(IGNORE)",                   "current_time",          "?1",
-        ":a",                "f(1 ORDER BY 2)",       "f(ORDER BY 2)",                   "f(1) FILTER (WHERE 1)", "f(*) over (x)",
+        "EXISTS (SELECT 1)", "NOT EXISTS (SELECT 1)", "RAISE(IGNORE)",                   "current_time",          "@a",
+        "$a",                "f(1 ORDER BY 2)",       "f(ORDER BY 2)",                   "f(1) FILTER (WHERE 1)", "f(*) over (x)",
         "f() OVER w",
     }) |source| try expectRefusal(error.Unsupported, source);
 }

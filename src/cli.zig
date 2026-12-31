@@ -58,7 +58,7 @@ const help =
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
     \\  Joins, subqueries, aggregate functions and GROUP BY are not supported yet.
     \\  Neither are some other functions, the tables that dump cannot read, and files
-    \\  whose text is UTF-16.
+    \\  whose text is UTF-16. A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY sorts the rows in memory before the first one is printed,
     \\  unless its first term is the rowid. DISTINCT keeps every different row in
@@ -450,6 +450,7 @@ fn explain(err: Error) []const u8 {
         error.Unreadable => "the SQL has a quote that is not closed, or a character or number that cannot be read",
         error.NotOneStatement => "the SQL must be exactly one statement",
         error.TooDeep => "the expressions in the SQL are nested too deeply",
+        error.VariableOutOfRange => "the variables in the SQL can only have the numbers from 1 to 32766",
         error.NoSuchTable, error.UnknownTable => "no such table",
         error.UnknownColumn => "no such column",
         error.UnknownFunction => "no such function",

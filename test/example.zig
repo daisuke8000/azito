@@ -67,6 +67,34 @@ test "example: ask for rows with a SELECT statement" {
     try std.testing.expectEqualStrings("BOB: 31\nCAROL: 26\n", out.written());
 }
 
+test "example: run a SELECT statement many times with other values" {
+    const gpa = std.testing.allocator;
+    var clock: azito.ManualClock = .{};
+    var prng: std.Random.DefaultPrng = .init(0);
+    const files: azito.OsStorage = .init(gpa, std.testing.io, .cwd(), "test/fixtures/reserved-0.db", clock.clock(), prng.random());
+    const file = try files.openReadOnly();
+    defer file.close();
+    const db: *azito.Database = try .open(gpa, file, .{});
+    defer db.close();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const statement = try db.prepare("SELECT name FROM people WHERE age >= :age AND name <> ?2");
+    defer statement.deinit();
+    // A value is copied, and stays until another one is set.
+    try statement.bind(2, .{ .text = .{ .bytes = "nobody" } });
+    for ([_]i64{ 20, 30, 40 }) |age| {
+        try statement.bindName(":age", .{ .integer = age });
+        try out.writer.print("{d}:", .{age});
+        var rows = try statement.query();
+        // The statement can take new values and run again only after this.
+        defer rows.deinit();
+        while (try rows.next()) |row| try out.writer.print(" {s}", .{row[0].text.bytes});
+        try out.writer.writeAll("\n");
+    }
+    try std.testing.expectEqualStrings("20: bob carol\n30: bob\n40:\n", out.written());
+}
+
 test "example: list the tables of a database" {
     const gpa = std.testing.allocator;
     var clock: azito.ManualClock = .{};

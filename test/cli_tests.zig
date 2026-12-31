@@ -383,6 +383,20 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
     try expectFailure(arena, dir, &.{ "query", "none.db", "SELECT 1" }, "azito: none.db: no such file\n");
 }
 
+test "cli: query takes a variable as NULL, and refuses forms and numbers that a variable cannot have" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    try testing.expectEqualStrings("\\N\t1\n", try output(arena, dir, &.{ "query", "reserved-0.db", "SELECT ?1, :name IS NULL" }));
+    const range = "the variables in the SQL can only have the numbers from 1 to 32766";
+    for ([_][2][]const u8{ .{ "SELECT ?0", range }, .{ "SELECT ?32767", range }, .{ "SELECT ?32766, :a", range }, .{ "SELECT @a", unsupported }, .{ "SELECT $a", unsupported } }) |case| {
+        errdefer std.debug.print("sql: {s}\n", .{case[0]});
+        try expectFailure(arena, dir, &.{ "query", "reserved-0.db", case[0] }, try std.fmt.allocPrint(arena, "azito: reserved-0.db: {s}\n", .{case[1]}));
+    }
+}
+
 test "cli: query refuses a LIMIT or OFFSET that is not an integer" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

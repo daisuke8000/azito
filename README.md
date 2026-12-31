@@ -64,6 +64,19 @@ while (try rows.next()) |row| {
 }
 ```
 
+A statement that runs many times is read only once with `prepare`. The values go in the places of `?`, `?1`, or `:name`.
+
+```zig
+const statement = try db.prepare("SELECT name FROM people WHERE age >= :age");
+defer statement.deinit();
+for ([_]i64{ 20, 30 }) |age| {
+    try statement.bindName(":age", .{ .integer = age });
+    var rows = try statement.query();
+    defer rows.deinit();
+    while (try rows.next()) |row| try out.print("{s}\n", .{row[0].text.bytes});
+}
+```
+
 ## License
 
 [MIT](LICENSE)
