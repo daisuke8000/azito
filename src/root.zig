@@ -101,6 +101,7 @@ test {
     _ = @import("evaluate.zig");
     _ = @import("filesystem.zig");
     _ = @import("functions.zig");
+    _ = @import("having.zig");
     _ = @import("header.zig");
     _ = @import("index_cursor.zig");
     _ = @import("like.zig");

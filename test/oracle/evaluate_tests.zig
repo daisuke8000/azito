@@ -177,7 +177,7 @@ fn compute(
             switch (source) {
                 .rowid => 0,
                 .column => |index| index,
-                .aggregate => unreachable, // Without `Preparer.aggregates`, there are none.
+                .aggregate, .key => unreachable, // Only a statement with groups has these.
             }
         ];
         result.* = .{

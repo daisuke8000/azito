@@ -61,3 +61,12 @@ $ azito query reserved-0.db "SELECT name, min(age) FROM people WHERE age > 0"
 carol	25
 $ azito query reserved-0.db "SELECT count(*), max(name), count(*) + 1 FROM people WHERE name = 'nobody'"
 0	\N	1
+$ azito query reserved-0.db "SELECT name, count(*), max(age) FROM people GROUP BY name"
+Alice	1	\N
+bob	2	30
+carol	1	25
+$ azito query reserved-0.db "SELECT age IS NULL, count(*) FROM people GROUP BY 1 HAVING count(*) > 1 ORDER BY 1 DESC"
+1	2
+0	2
+$ azito query reserved-0.db "SELECT count(*) FROM empty HAVING count(*) = 0"
+0

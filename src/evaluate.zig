@@ -68,6 +68,8 @@ pub const Source = union(enum) {
     rowid,
     /// The result of an aggregate function, by its index in `Aggregates.calls`.
     aggregate: usize,
+    /// The value of a term of the `GROUP BY`, by its index in there.
+    key: usize,
 };
 
 /// A call of an aggregate function, which is computed from many rows.
@@ -709,7 +711,7 @@ pub const Preparer = struct {
     }
 
     /// The place of the value in the row. Adds it if it is not there yet.
-    fn placeOf(self: *Preparer, source: Source) Allocator.Error!usize {
+    pub fn placeOf(self: *Preparer, source: Source) Allocator.Error!usize {
         for (self.columns.items, 0..) |other, i| if (std.meta.eql(source, other)) return i;
         try self.columns.append(self.arena, source);
         return self.columns.items.len - 1;
@@ -1001,7 +1003,7 @@ fn testValue(source: Source) Value {
     return switch (source) {
         .rowid => .{ .integer = 7 },
         .column => |index| ([_]Value{ .null, .{ .integer = 1 }, .{ .text = "1" }, .{ .integer = 1 }, .{ .text = "abc" }, .{ .real = 1 }, .null })[index],
-        .aggregate => unreachable, // Without `Preparer.aggregates`, there are none.
+        .aggregate, .key => unreachable, // Only a statement with groups has these.
     };
 }
 

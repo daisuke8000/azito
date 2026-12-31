@@ -29,19 +29,33 @@
 //! row that the `OFFSET` skips. The columns of the table that are outside of these functions have the values of one
 //! row, or NULL if there is none. That is the first row, or if there is a `min` or `max`, the first one that has its
 //! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. If the only function is the
-//! `min` or `max` of the rowid, only the first or the last row is read, unless the conditions list the rowids, as in
-//! `rowid IN (1, 9)`.
+//! `min` or `max` of the rowid, only the first or the last row is read, unless there is a `HAVING` or the conditions list
+//! the rowids, as in `rowid IN (1, 9)`.
+//!
+//! With a `GROUP BY`, there is such a row for each group of rows that are the same in all its terms, each compared as an
+//! `ORDER BY` of that term does. All rows are read before the first group is given, and what is known of each group is
+//! kept in memory, but not its rows. The groups come in the order of the terms, or if the `ORDER BY` has as many terms, in
+//! its directions, so nothing more is sorted if it has the same terms. A `DISTINCT`, an `ORDER BY`, and a `LIMIT` see the
+//! groups as they see rows without a `GROUP BY`. A mistake in the argument of a function is noticed only when its group is
+//! needed. If a term is the rowid, each row is a group of its own. Then nothing is kept, and only one row more than needed
+//! is read.
+//!
+//! If a column of the result is a term of the `GROUP BY` too, it has the value of the first row of the group, also beside a
+//! `min` or `max`, unless it is only the name of a column of the table.
+//!
+//! A `HAVING` is computed for each group. But those of its conditions that only compare terms of the `GROUP BY` count as part
+//! of the `WHERE`, so they leave out rows before there are groups. `having.zig` tells which ones these are.
 //!
 //! A variable counts as a constant whose value is known only when the statement runs. sqlite3 answers a few statements
 //! in another way if a number is written in the place of the variable, and this does the same. `ORDER BY ?1` sorts by
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: `GROUP BY`, `HAVING`, `INDEXED BY`, tables that `Database.table`
-//! refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16,
-//! sqlite3 puts some texts in another order.
+//! These are refused with `error.Unsupported`: `INDEXED BY`, tables that `Database.table` refuses so, files
+//! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
+//! texts in another order.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in five ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in six ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -51,6 +65,9 @@
 //! * Beside an aggregate function, the first row can be another one for the same reason. The sum of real numbers can
 //!   depend on their order too. For a `min` or `max` alone, sqlite3 can read only one end of the index, or of a
 //!   `WITHOUT ROWID` table, and then it does not notice what would be refused in the other rows.
+//! * If an index or the primary key of a `WITHOUT ROWID` table already brings the rows of each group together, sqlite3
+//!   gives the groups in that order, and each one before it reads the rest of the table. Then a `LIMIT` can choose other
+//!   groups, and the groups before a row that is refused are given. Here the statement is refused before its first row.
 //! * If an index, the primary key of a `WITHOUT ROWID` table, or a condition such as `a = 1` already
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
@@ -69,8 +86,8 @@
 //! condition, it computes that one before the first row. Here it is computed in its place, so it can be
 //! refused in a statement that sqlite3 answers, or the other way round. The rows are the same.
 //!
-//! Without an aggregate function in a column, one in the `ORDER BY` is refused even if a condition such as `rowid = 1` lets
-//! only one row through. sqlite3 does not look at the order then.
+//! Without a `GROUP BY` or an aggregate function in a column, one in the `ORDER BY` is refused even if a condition such as
+//! `rowid = 1` lets only one row through. sqlite3 does not look at the order then.
 //!
 //! Of several mistakes in one statement, sqlite3 can name another one.
 
@@ -89,6 +106,7 @@ const evaluate = @import("evaluate.zig");
 const Expression = @import("evaluate.zig").Expression;
 const FaultStorage = @import("fault_storage.zig").FaultStorage;
 const Fixture = @import("database_fixture.zig").Fixture;
+const having_conditions = @import("having.zig");
 const header_reader = @import("header.zig");
 const missingValue = @import("default_value.zig").missingValue;
 const record = @import("record.zig");
@@ -154,8 +172,8 @@ pub const Plan = struct {
     key_needs: Needs,
     /// What `columns` need besides what was read before. Without a `DISTINCT`, that includes what `keys` need.
     column_needs: Needs,
-    /// What to compute from all rows, if there is an aggregate function. Then nothing is sorted, `columns` need no value of
-    /// a row but those of `Aggregation.sources`, and `distinct_collations` is null.
+    /// How to make groups of the rows, if there is a `GROUP BY` or an aggregate function. Then `keys` and `columns` are computed
+    /// once for each group, from the values of `Aggregation.sources`, and `key_needs` and `column_needs` are empty.
     aggregation: ?Aggregation,
     limit: ?Limit,
 
@@ -174,9 +192,9 @@ pub const Plan = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        if (select.group_by.len > 0 or select.having != null) return error.Unsupported;
-
-        const query = try resolve.resolve(arena, select, entries);
+        // In the arena, because the calls of aggregate functions point into it.
+        const query = try arena.create(resolve.Query);
+        query.* = try resolve.resolve(arena, select, entries);
         const definition = if (query.table) |table| table.definition else null;
         if (query.table) |table| {
             if (table.definition.hasGenerated()) return error.Unsupported;
@@ -184,9 +202,28 @@ pub const Plan = struct {
             if (table.index == .only) return error.Unsupported;
         }
 
+        const is_grouped = query.group_by.len > 0;
+        const is_aggregated = is_grouped or for (query.columns) |*column| {
+            if (column.has_aggregate) break true;
+        } else false;
+
         var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
+        // For what is computed from a group.
+        var aggregates: evaluate.Aggregates = .{ .arguments = &preparer };
+        var results: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables, .aggregates = &aggregates };
+        const computed = if (is_aggregated) &results else &preparer;
+        // For what is not computed. It can still have a mistake or an aggregate function, but no value is read for it.
+        var unused = computed.*;
+
         var conditions: std.ArrayList(*const resolve.Expression) = .empty;
         if (query.where) |*where| try splitCondition(arena, &conditions, where);
+        const having: ?*const resolve.Expression = if (query.having) |*all| having: {
+            // Without a `GROUP BY`, sqlite3 leaves even a constant where it is.
+            if (!is_grouped) break :having all;
+            const divided = try having_conditions.divide(arena, all, try binaryTerms(arena, query.group_by, &unused), definition);
+            for (divided.moved) |condition| try splitCondition(arena, &conditions, condition);
+            break :having divided.rest;
+        } else null;
         var constant_conditions: std.ArrayList(Expression) = .empty;
         var row_conditions: std.ArrayList(Expression) = .empty;
         var searches: std.ArrayList(rowid_range.Search) = .empty;
@@ -200,42 +237,53 @@ pub const Plan = struct {
             try row_conditions.append(arena, prepared.expression);
         }
         const condition_value_count = preparer.columns.items.len;
+        const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
+        const group_value_count = preparer.columns.items.len;
 
         const columns = try arena.alloc(Expression, query.columns.len);
-        const has_aggregate = for (query.columns) |*column| {
-            if (column.has_aggregate) break true;
-        } else false;
-        const aggregation: ?Aggregation = if (has_aggregate) try .init(arena, &query, &preparer, searches.items, columns) else null;
-        // There is only one row, so nothing is left to do for these.
-        const is_distinct = query.is_distinct and !has_aggregate;
-        const order_by = if (has_aggregate) &.{} else query.order_by;
-
-        // With a `DISTINCT`, the columns are computed before the keys, so the values for them are read first.
-        const distinct_collations = if (is_distinct) try arena.alloc(Collation, query.columns.len) else null;
-        if (distinct_collations) |collations| for (columns, collations, query.columns) |*prepared, *collation, *column| {
-            const term = try preparer.prepareTerm(&column.expression, true);
-            prepared.* = term.expression;
-            collation.* = term.collation;
+        // A row that is the only one is the same as no other, but the collations have to be there.
+        const is_distinct = query.is_distinct and (is_grouped or !is_aggregated);
+        const distinct_collations = try arena.alloc(Collation, query.columns.len);
+        const column_keys = try columnKeys(arena, query);
+        // With a `DISTINCT`, the columns are computed before the keys, so the values for them are read first. The order also
+        // decides which `min` or `max` is the last one: those of the `ORDER BY` come after those of the columns, and then those of
+        // the `HAVING`.
+        const has_columns_first = query.is_distinct or is_aggregated;
+        if (has_columns_first) for (columns, distinct_collations, column_keys, query.columns) |*prepared, *collation, key, *column| {
+            const chosen = if (key == null) computed else &unused;
+            if (query.is_distinct) {
+                const term = try chosen.prepareTerm(&column.expression, true);
+                prepared.* = term.expression;
+                collation.* = term.collation;
+            } else prepared.* = try chosen.prepare(&column.expression);
+            if (key) |index| prepared.* = .{ .column = try results.placeOf(.{ .key = index }) };
         };
         const distinct_value_count = preparer.columns.items.len;
 
-        const starts_with_rowid = order_by.len > 0 and rowid_range.isRowid(&order_by[0].expression);
-        // Without a table, there is only one row.
-        const is_sorted = order_by.len > 0 and query.table != null and !starts_with_rowid;
-        // A term that is not computed can still have a mistake, but no value is read for it.
-        var unused: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
+        const order_by = query.order_by;
+        const starts_with_rowid = !is_aggregated and order_by.len > 0 and rowid_range.isRowid(&order_by[0].expression);
+        const is_sorted = order_by.len > 0 and if (grouping) |*one|
+            !one.is_ordered
+        else
+            // Without a table, or with only one group, there is only one row.
+            !is_aggregated and query.table != null and !starts_with_rowid;
         const keys = try arena.alloc(Expression, order_by.len);
         const key_terms = try arena.alloc(sort.Term, order_by.len);
         for (keys, key_terms, order_by) |*key, *term, *resolved| {
-            const prepared = try (if (is_sorted) &preparer else &unused).prepareTerm(&resolved.expression, is_sorted);
+            const prepared = try (if (is_sorted) computed else &unused).prepareTerm(&resolved.expression, is_sorted);
             key.* = prepared.expression;
             term.* = .{ .collation = prepared.collation, .is_descending = resolved.is_descending, .nulls = resolved.nulls };
         }
         const key_value_count = preparer.columns.items.len;
 
-        if (!is_distinct and !has_aggregate) for (columns, query.columns) |*prepared, *column| {
+        if (!has_columns_first) for (columns, query.columns) |*prepared, *column| {
             prepared.* = try preparer.prepare(&column.expression);
         };
+        const aggregation: ?Aggregation = if (is_aggregated) aggregation: {
+            const prepared = if (having) |condition| try results.prepare(condition) else null;
+            if (aggregates.refusal) |err| return err;
+            break :aggregation try .init(arena, aggregates.calls.items, &results, &preparer, group_value_count, grouping, prepared, searches.items);
+        } else null;
         const limit: ?Limit = if (query.limit) |*limit| .{
             .count = try preparer.prepare(&limit.count),
             .offset = if (limit.offset) |*offset| try preparer.prepare(offset) else null,
@@ -246,9 +294,9 @@ pub const Plan = struct {
 
         const sources = preparer.columns.items;
         const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
-        const key_needs: Needs = try .init(arena, definition, sources, distinct_value_count, key_value_count);
+        const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definition, sources, distinct_value_count, key_value_count);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
-        const column_needs: Needs = try .init(arena, definition, sources, column_start, column_end);
+        const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definition, sources, column_start, column_end);
         return .{
             .arena = arena_state,
             .table = if (query.table) |table| table.entry else null,
@@ -259,7 +307,7 @@ pub const Plan = struct {
             .key_terms = if (is_sorted) key_terms else &.{},
             .is_backward = is_backward,
             .columns = columns,
-            .distinct_collations = distinct_collations,
+            .distinct_collations = if (is_distinct) distinct_collations else null,
             .value_count = sources.len,
             .condition_needs = condition_needs,
             .key_needs = key_needs,
@@ -283,58 +331,137 @@ pub const Plan = struct {
         try splitCondition(arena, conditions, inner.binary.left);
         try splitCondition(arena, conditions, inner.binary.right);
     }
+
+    /// The terms of a `GROUP BY` with the collation `BINARY`.
+    fn binaryTerms(arena: Allocator, group_by: []const resolve.Expression, preparer: *evaluate.Preparer) PlanError![]const *const resolve.Expression {
+        var terms: std.ArrayList(*const resolve.Expression) = .empty;
+        for (group_by) |*term| {
+            if ((try preparer.prepareTerm(term, true)).collation == .binary) try terms.append(arena, term);
+        }
+        return terms.items;
+    }
+
+    /// For each column of the result, the term of the `GROUP BY` that sqlite3 takes its value from, if there is one. It does not
+    /// do so for a column of the table.
+    fn columnKeys(arena: Allocator, query: *const resolve.Query) Allocator.Error![]const ?usize {
+        const keys = try arena.alloc(?usize, query.columns.len);
+        @memset(keys, null);
+        for (query.group_columns, 0..) |found, index| {
+            const column = found orelse continue;
+            if (keys[column] == null and resolve.withoutCollate(&query.columns[column].expression).* != .name) keys[column] = index;
+        }
+        return keys;
+    }
 };
 
-/// How to make one row from all rows.
+/// Which rows are a group, and in which order the groups are given.
+const Grouping = struct {
+    /// Two rows are in the same group if all of these are the same.
+    keys: []const Expression,
+    /// What `keys` need besides what `Plan.row_conditions` do.
+    needs: Needs,
+    /// How to compare each of `keys`.
+    collations: []const Collation,
+    /// The order of the groups.
+    terms: []const sort.Term,
+    /// Whether one of `keys` is the rowid. Then each row is a group of its own, and they are given in the order of the table.
+    has_rowid: bool,
+    /// Whether the order of the groups is that of the `ORDER BY`.
+    is_ordered: bool,
+    /// Whether the table is read from its last row to its first.
+    is_backward: bool,
+
+    /// `rows` has prepared the conditions. Adds the values that the terms need to it.
+    fn init(arena: Allocator, query: *const resolve.Query, rows: *evaluate.Preparer) PlanError!Grouping {
+        const first_place = rows.columns.items.len;
+        const count = query.group_by.len;
+        const keys = try arena.alloc(Expression, count);
+        const collations = try arena.alloc(Collation, count);
+        const terms = try arena.alloc(sort.Term, count);
+        const has_directions = query.order_by.len == count;
+        var has_same_terms = has_directions;
+        var has_rowid = false;
+        for (keys, collations, terms, query.group_by, 0..) |*key, *collation, *term, *resolved, i| {
+            const prepared = try rows.prepareTerm(resolved, true);
+            key.* = prepared.expression;
+            collation.* = prepared.collation;
+            // The directions count even if the terms are others.
+            const is_descending = has_directions and query.order_by[i].is_descending;
+            term.* = .{ .collation = prepared.collation, .is_descending = is_descending, .nulls = if (is_descending) .last else .first };
+            has_rowid = has_rowid or rowid_range.isRowid(resolved);
+            if (has_same_terms) {
+                const other = &query.order_by[i];
+                has_same_terms = other.nulls == term.nulls and resolve.isSame(resolved, &other.expression);
+            }
+        }
+        // The order of the table is that of the `ORDER BY` only if the rowid comes first.
+        const is_ordered = has_same_terms and (!has_rowid or rowid_range.isRowid(&query.group_by[0]));
+        return .{
+            .keys = keys,
+            .needs = try .init(arena, rows.definition, rows.columns.items, first_place, rows.columns.items.len),
+            .collations = collations,
+            .terms = terms,
+            .has_rowid = has_rowid,
+            .is_ordered = is_ordered,
+            .is_backward = has_rowid and is_ordered and terms[0].is_descending,
+        };
+    }
+};
+
+/// How to make one row from each group of rows.
 const Aggregation = struct {
-    /// There is at least one.
+    /// null if there is no `GROUP BY`. Then all rows are one group, which is there even if there are no rows.
+    grouping: ?Grouping,
+    /// Empty if there is a `GROUP BY` but no aggregate function.
     calls: []const evaluate.Aggregate,
-    /// What the arguments of `calls` need besides what `Plan.row_conditions` do.
+    /// What the arguments of `calls` need besides what `Plan.row_conditions` and the keys do.
     argument_needs: Needs,
-    /// The values that `Plan.columns` are computed from, by their places.
+    /// The values that everything about a group is computed from, by their places.
     sources: []const evaluate.Source,
     /// Those of `sources` that come from one row of the table.
     row_needs: Needs,
+    /// The groups for which this is not true are left out. null if there is no `HAVING`.
+    having: ?Expression,
     /// Whether the table is read from its last row to its first.
     is_backward: bool,
     /// Whether the first row decides everything, because it has the smallest or largest rowid.
     needs_one_row: bool,
 
-    /// Also prepares the columns of `query`, and adds the values that the arguments need to `rows`. That has prepared the
-    /// conditions, and `searches` is what these say about the rowid.
-    fn init(arena: Allocator, query: *const resolve.Query, rows: *evaluate.Preparer, searches: []const rowid_range.Search, columns: []Expression) PlanError!Aggregation {
-        const first_place = rows.columns.items.len;
-        var aggregates: evaluate.Aggregates = .{ .arguments = rows };
-        var results: evaluate.Preparer = .{ .arena = arena, .definition = rows.definition, .variables = rows.variables, .aggregates = &aggregates };
-        for (columns, query.columns) |*prepared, *column| {
-            // The collations of a `DISTINCT` have to be there, even if there is nothing to compare.
-            prepared.* = if (query.is_distinct) (try results.prepareTerm(&column.expression, true)).expression else try results.prepare(&column.expression);
-        }
-        // What is needed only for the order is not computed, except for the aggregate functions.
-        var unused = results;
-        unused.columns = .empty;
-        for (query.order_by) |*term| _ = try unused.prepareTerm(&term.expression, false);
-        if (aggregates.refusal) |err| return err;
-
-        const calls = aggregates.calls.items;
-        const is_extreme_rowid = calls.len == 1 and calls[0].function.isExtreme() and rowid_range.isRowid(&calls[0].resolved.arguments[0]);
+    /// `results` has prepared everything that is computed from a group, and `rows` everything that is computed from a row. The
+    /// values from `argument_start` on are those that only the arguments of `calls` need. `searches` is what the conditions say
+    /// about the rowid.
+    fn init(
+        arena: Allocator,
+        calls: []const evaluate.Aggregate,
+        results: *const evaluate.Preparer,
+        rows: *const evaluate.Preparer,
+        argument_start: usize,
+        grouping: ?Grouping,
+        having: ?Expression,
+        searches: []const rowid_range.Search,
+    ) Allocator.Error!Aggregation {
+        const is_extreme_rowid = grouping == null and having == null and calls.len == 1 and calls[0].function.isExtreme() and rowid_range.isRowid(&calls[0].resolved.arguments[0]);
         return .{
+            .grouping = grouping,
             .calls = calls,
-            .argument_needs = try .init(arena, rows.definition, rows.columns.items, first_place, rows.columns.items.len),
+            .argument_needs = try .init(arena, rows.definition, rows.columns.items, argument_start, rows.columns.items.len),
             .sources = results.columns.items,
             .row_needs = try .init(arena, rows.definition, results.columns.items, 0, results.columns.items.len),
-            .is_backward = is_extreme_rowid and calls[0].function == .max,
+            .having = having,
+            .is_backward = if (grouping) |*one| one.is_backward else is_extreme_rowid and calls[0].function == .max,
             .needs_one_row = is_extreme_rowid and !rowid_range.areListed(searches),
         };
     }
 };
 
-/// What is known from the rows that were read so far, if there is an aggregate function.
+/// What is known of one group from its rows that were read so far.
 const Group = struct {
     gpa: Allocator,
     aggregation: *const Aggregation,
-    /// Owns the slices here, but not what is in them.
+    /// Owns the slices here, but not what is in `accumulators`, `seen`, and `values`.
     arena: std.heap.ArenaAllocator,
+    /// The values of the terms of the `GROUP BY` in the first row, with their texts and blobs.
+    keys: []const record.Value = &.{},
     /// One for each of `Aggregation.calls`.
     accumulators: []aggregate.Accumulator = &.{},
     /// The different values so far. One for each of `Aggregation.calls`, null if that has no `DISTINCT`.
@@ -347,33 +474,37 @@ const Group = struct {
     /// What the last `min` or `max` said about its value. As in sqlite3, this stays as it was when a `DISTINCT` leaves out
     /// the value.
     is_new_extreme: bool = true,
+    /// Why an argument was refused. sqlite3 computes the arguments for one group after the other, so this counts only if the
+    /// group is needed. After it, the other rows of the group do not matter.
+    failure: ?evaluate.Error = null,
 
-    /// Call `start` after this, and `deinit` in any case.
-    fn init(gpa: Allocator, aggregation: *const Aggregation) Group {
-        return .{ .gpa = gpa, .aggregation = aggregation, .arena = .init(gpa), .row_arena = .init(gpa) };
-    }
-
-    fn start(self: *Group) Allocator.Error!void {
+    fn create(gpa: Allocator, aggregation: *const Aggregation, keys: []const record.Value) Allocator.Error!*Group {
+        const self = try gpa.create(Group);
+        self.* = .{ .gpa = gpa, .aggregation = aggregation, .arena = .init(gpa), .row_arena = .init(gpa) };
+        errdefer self.destroy();
         const arena = self.arena.allocator();
-        const calls = self.aggregation.calls;
+        self.keys = try distinct.copyRow(arena, keys);
+        const calls = aggregation.calls;
         const accumulators = try arena.alloc(aggregate.Accumulator, calls.len);
         const seen = try arena.alloc(?distinct.Set, calls.len);
+        const values = try arena.alloc(record.Value, aggregation.sources.len);
         for (accumulators, seen, calls) |*accumulator, *set, *call| {
             accumulator.* = .init(call.function, call.collation);
-            set.* = if (call.is_distinct) .init(self.gpa, (&call.collation)[0..1]) else null;
+            set.* = if (call.is_distinct) .init(gpa, (&call.collation)[0..1]) else null;
         }
+        for (values, aggregation.sources) |*value, source| value.* = if (source == .key) self.keys[source.key] else .null;
         self.accumulators = accumulators;
         self.seen = seen;
-        self.values = try arena.alloc(record.Value, self.aggregation.sources.len);
-        @memset(self.values, .null);
+        self.values = values;
+        return self;
     }
 
-    fn deinit(self: *Group) void {
+    fn destroy(self: *Group) void {
         for (self.accumulators) |*accumulator| accumulator.deinit(self.gpa);
         for (self.seen) |*set| if (set.*) |*one| one.deinit();
         self.row_arena.deinit();
         self.arena.deinit();
-        self.* = undefined;
+        self.gpa.destroy(self);
     }
 
     /// Takes the arguments from `row`, which has the values that they need. `scratch` holds what it takes to compute them.
@@ -402,14 +533,91 @@ const Group = struct {
         };
     }
 
-    /// Puts the results of the functions into `values`. They are valid until `deinit`.
-    fn finish(self: *Group) error{IntegerOverflow}!void {
+    /// Puts the results of the functions into `values`. They are valid until `destroy`.
+    fn finish(self: *Group) evaluate.Error!void {
+        if (self.failure) |err| return err;
         for (self.accumulators, 0..) |*accumulator, index| {
             const result = try accumulator.result();
             for (self.aggregation.sources, self.values) |source, *value| {
                 if (source == .aggregate and source.aggregate == index) value.* = result;
             }
         }
+    }
+};
+
+/// The groups that are not given yet, as far as they are known, and the last one that was.
+const Groups = struct {
+    gpa: Allocator,
+    aggregation: *const Aggregation,
+    /// Owns the values of the current row of the table, and what was needed to compute them.
+    arena: std.heap.ArenaAllocator,
+    /// The one that `Rows.nextGroup` gave last.
+    current: ?*Group = null,
+    is_started: bool = false,
+    /// If all rows were read, the groups that are left, the next one last.
+    rest: std.ArrayList(*Group) = .empty,
+    /// Finds a group by its keys while the rows are read.
+    known: Known = .empty,
+    /// If each row is a group, the one that the cursor is at. Its conditions are true. `arena` owns the values.
+    waiting: ?Row = null,
+
+    const Known = std.HashMapUnmanaged([]const record.Value, *Group, distinct.Context, std.hash_map.default_max_load_percentage);
+
+    /// A row of the table.
+    const Row = struct {
+        /// By the places that `Plan.value_count` counts.
+        values: []record.Value,
+        /// The values of the terms of the `GROUP BY`.
+        keys: []const record.Value,
+    };
+
+    fn init(gpa: Allocator, aggregation: *const Aggregation) Groups {
+        return .{ .gpa = gpa, .aggregation = aggregation, .arena = .init(gpa) };
+    }
+
+    fn deinit(self: *Groups) void {
+        self.release();
+        for (self.rest.items) |group| group.destroy();
+        self.rest.deinit(self.gpa);
+        self.known.deinit(self.gpa);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Frees the group that was given last.
+    fn release(self: *Groups) void {
+        if (self.current) |group| group.destroy();
+        self.current = null;
+    }
+
+    /// Makes a group without rows and gives it.
+    fn start(self: *Groups, keys: []const record.Value) Allocator.Error!*Group {
+        const group: *Group = try .create(self.gpa, self.aggregation, keys);
+        self.current = group;
+        return group;
+    }
+
+    /// The group with these keys. Makes it if there is none. After an error, only `deinit` can be called.
+    fn find(self: *Groups, keys: []const record.Value) Allocator.Error!*Group {
+        const entry = try self.known.getOrPutContext(self.gpa, keys, .{ .collations = self.aggregation.grouping.?.collations });
+        if (entry.found_existing) return entry.value_ptr.*;
+        try self.rest.ensureUnusedCapacity(self.gpa, 1);
+        const group: *Group = try .create(self.gpa, self.aggregation, keys);
+        self.rest.appendAssumeCapacity(group);
+        entry.key_ptr.* = group.keys;
+        entry.value_ptr.* = group;
+        return group;
+    }
+
+    /// Puts the groups in order after all rows were read.
+    fn finish(self: *Groups) void {
+        self.known.clearAndFree(self.gpa);
+        _ = self.arena.reset(.free_all);
+        std.mem.sortUnstable(*Group, self.rest.items, self.aggregation.grouping.?.terms, struct {
+            fn isAfter(terms: []const sort.Term, a: *Group, b: *Group) bool {
+                return sort.orderKeys(terms, a.keys, b.keys) == .gt;
+            }
+        }.isAfter);
     }
 };
 
@@ -420,6 +628,8 @@ const Needs = struct {
     stored: []const Stored,
     /// The place of the rowid, if it is needed.
     rowid_place: ?usize,
+
+    const none: Needs = .{ .stored = &.{}, .rowid_place = null };
 
     const Stored = struct {
         /// Which value of the content it is, counting from 0.
@@ -434,7 +644,7 @@ const Needs = struct {
         var rowid_place: ?usize = null;
         for (sources[start..end], start..) |source, place| switch (source) {
             .rowid => rowid_place = place,
-            .aggregate => {}, // It is computed, not read.
+            .aggregate, .key => {}, // These are computed, not read.
             .column => |index| try stored.append(arena, .{
                 // When the primary key of a `WITHOUT ROWID` table stores the same column twice, this is
                 // the first one. Only a generated column can be missing, and such a table was refused.
@@ -546,11 +756,14 @@ pub const Rows = struct {
     sorter: ?sort.Sorter = null,
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
     seen: ?distinct.Set = null,
-    /// Holds what is computed from all rows, if there is an aggregate function. It is there from the first `next` on.
-    group: ?Group = null,
+    /// Holds the groups if there is a `GROUP BY` or an aggregate function. It is there from the first `next` on, until all rows are
+    /// sorted.
+    groups: ?Groups = null,
     state: State = .start,
     /// Where the rows are, if the conditions limit the rowid. It is there from the first `next` on.
     walk: ?Walk = null,
+    /// Whether the conditions without a column leave out every row.
+    has_no_rows: bool = false,
     /// Those of `row_conditions` that are not known to be true for all rows of `walk`.
     conditions: []const Expression = &.{},
     /// The reason to refuse the statement if `walk` finds a row.
@@ -587,7 +800,7 @@ pub const Rows = struct {
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.sorter) |*sorter| sorter.deinit();
         if (self.seen) |*seen| seen.deinit();
-        if (self.group) |*group| group.deinit();
+        if (self.groups) |*groups| groups.deinit();
         self.arena.deinit();
         self.walk_arena.deinit();
         self.statement.is_running = false;
@@ -603,8 +816,8 @@ pub const Rows = struct {
     /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns. With a
     /// `DISTINCT`, rows that are the same as an earlier one are left out.
     /// Returns null when there are no more, or when the `LIMIT` lets no more through. The values can be
-    /// used until `next` or `deinit` is called. If the rows are sorted, or if there is an aggregate function, the first call
-    /// reads all of them.
+    /// used until `next` or `deinit` is called. If the rows are sorted, or if there is an aggregate function or a `GROUP BY`
+    /// without the rowid, the first call reads all of them.
     ///
     /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
     /// again gives the same error.
@@ -624,9 +837,9 @@ pub const Rows = struct {
                 // sqlite3 computes the limit first. If that is 0, it computes nothing else.
                 if (self.plan.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
-                if (self.plan.aggregation) |*aggregation| return self.aggregateRows(aggregation);
-                if (!try areTrue(arena, self.plan.constant_conditions, &.{})) return null;
-                try self.startWalk(arena);
+                self.has_no_rows = !try areTrue(arena, self.plan.constant_conditions, &.{});
+                if (!self.has_no_rows) try self.startWalk(arena);
+                if (self.plan.aggregation) |*aggregation| self.groups = .init(self.arena.child_allocator, aggregation);
                 if (self.plan.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
                 if (self.plan.keys.len > 0) try self.sortRows();
             },
@@ -645,35 +858,94 @@ pub const Rows = struct {
             self.resetArena();
             return try toValues(self.arena.allocator(), columns);
         }
-        while (try self.advance()) if (try self.readRow()) |row| return row;
+        while (try self.nextValues()) |values| {
+            // A row that is there twice counts only once for the `OFFSET`.
+            const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse continue else null;
+            if (self.to_skip > 0) {
+                self.to_skip -= 1;
+                continue;
+            }
+            // Without a `DISTINCT`, only now, so that a long value is not read for a row that is left out.
+            return try toValues(self.arena.allocator(), distinct_columns orelse try self.computeColumns(values));
+        }
         return null;
     }
 
-    /// Reads the whole table, and gives the only row of a statement with aggregate functions. Returns null if the `OFFSET`
-    /// skips it.
-    fn aggregateRows(self: *Rows, aggregation: *const Aggregation) Error!?[]const Value {
-        self.group = .init(self.arena.child_allocator, aggregation);
-        const group = &self.group.?;
-        try group.start();
-        // If these are not true, there are no rows, but the functions still have results.
-        if (try areTrue(self.arena.allocator(), self.plan.constant_conditions, &.{})) {
-            try self.startWalk(self.arena.allocator());
-            while (try self.advance()) {
-                const values = try self.readConditions() orelse continue;
-                try self.readNeeds(&aggregation.argument_needs, values);
-                const is_taken = try group.add(self.arena.allocator(), values);
-                if (is_taken) if (self.cursor) |*cursor| try group.takeRow(self.arena.allocator(), cursor);
-                if (aggregation.needs_one_row) break;
-            }
+    /// Moves to the next row of the table for which the `WHERE` is true, or to the next group for which the `HAVING` is, and
+    /// returns the values that everything else is computed from. They are valid until this is called again.
+    fn nextValues(self: *Rows) Error!?[]record.Value {
+        if (self.groups == null) return self.nextRow(&self.arena);
+        while (try self.nextGroup()) |group| {
+            try group.finish();
+            self.resetArena();
+            if (group.aggregation.having) |*having| if (!try evaluate.isTrue(self.arena.allocator(), having, group.values)) continue;
+            return group.values;
         }
-        _ = self.arena.reset(.free_all);
-        try group.finish();
-        // No other row follows, whatever the limit is.
-        self.state = .row;
-        self.remaining = 0;
-        if (self.to_skip > 0) return null;
-        const arena = self.arena.allocator();
-        return try toValues(arena, try compute(arena, self.plan.columns, group.values));
+        return null;
+    }
+
+    /// Moves to the next row of the table for which the `WHERE` is true. Returns room for its values, with those that the
+    /// conditions need. `arena` owns them, and forgets the previous row.
+    fn nextRow(self: *Rows, arena: *std.heap.ArenaAllocator) Error!?[]record.Value {
+        while (try self.advance()) if (try self.readConditions(arena)) |values| return values;
+        return null;
+    }
+
+    /// Returns the next group with all of its rows. The one before it is freed.
+    fn nextGroup(self: *Rows) Error!?*Group {
+        const groups = &self.groups.?;
+        groups.release();
+        const is_first = !groups.is_started;
+        groups.is_started = true;
+        const grouping = if (groups.aggregation.grouping) |*grouping| grouping else {
+            if (!is_first) return null;
+            const group = try groups.start(&.{});
+            while (try self.nextRow(&groups.arena)) |values| {
+                try self.addRow(group, values);
+                if (group.failure != null or groups.aggregation.needs_one_row) break;
+            }
+            return group;
+        };
+        if (grouping.has_rowid) {
+            if (is_first) groups.waiting = try self.nextGroupedRow(grouping);
+            const row = groups.waiting orelse return null;
+            const group = try groups.start(row.keys);
+            try self.addRow(group, row.values);
+            // sqlite3 gives a group only when it has found a row that is not in it. So a mistake in a condition for that row
+            // comes first, but one in the argument of a function does not.
+            if (group.failure == null) groups.waiting = try self.nextGroupedRow(grouping);
+            return group;
+        }
+        if (is_first) {
+            while (try self.nextGroupedRow(grouping)) |row| {
+                const group = try groups.find(row.keys);
+                if (group.failure == null) try self.addRow(group, row.values);
+            }
+            groups.finish();
+        }
+        groups.current = groups.rest.pop();
+        return groups.current;
+    }
+
+    /// Like `nextRow`, and also computes which group the row is in.
+    fn nextGroupedRow(self: *Rows, grouping: *const Grouping) Error!?Groups.Row {
+        const groups = &self.groups.?;
+        const values = try self.nextRow(&groups.arena) orelse return null;
+        const arena = groups.arena.allocator();
+        try self.readNeeds(arena, &grouping.needs, values);
+        return .{ .values = values, .keys = try compute(arena, grouping.keys, values) };
+    }
+
+    /// Adds the current row of the table to `group`. `values` has what the conditions and the keys need.
+    fn addRow(self: *Rows, group: *Group, values: []record.Value) Error!void {
+        const arena = self.groups.?.arena.allocator();
+        try self.readNeeds(arena, &group.aggregation.argument_needs, values);
+        const is_taken = group.add(arena, values) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            group.failure = err;
+            return;
+        };
+        if (is_taken) if (self.cursor) |*cursor| try group.takeRow(arena, cursor);
     }
 
     /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
@@ -683,10 +955,9 @@ pub const Rows = struct {
         const limit = if (self.remaining) |count| std.math.cast(usize, count + self.to_skip) else null;
         self.sorter = .init(self.arena.child_allocator, plan.key_terms, limit);
         const sorter = &self.sorter.?;
-        while (try self.advance()) {
-            const values = try self.readConditions() orelse continue;
+        while (try self.nextValues()) |values| {
             const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse continue else null;
-            try self.readNeeds(&plan.key_needs, values);
+            try self.readNeeds(self.arena.allocator(), &plan.key_needs, values);
             const keys = try compute(self.arena.allocator(), plan.keys, values);
             // As in sqlite3, the columns are not computed for a row that is left out, unless there is a `DISTINCT`.
             if (!sorter.accepts(keys)) continue;
@@ -695,6 +966,10 @@ pub const Rows = struct {
         if (self.seen) |*seen| {
             seen.deinit();
             self.seen = null;
+        }
+        if (self.groups) |*groups| {
+            groups.deinit();
+            self.groups = null;
         }
         // Nothing of the rows that were read is needed any more.
         _ = self.arena.reset(.free_all);
@@ -769,6 +1044,7 @@ pub const Rows = struct {
     fn advance(self: *Rows) Error!bool {
         const is_first = self.state == .start;
         self.state = .row;
+        if (self.has_no_rows) return false;
         const cursor = if (self.cursor) |*cursor| cursor else return is_first;
         if (self.walk) |*walk| {
             if (!try walk.next(cursor)) return false;
@@ -778,20 +1054,6 @@ pub const Rows = struct {
         return if (is_first) cursor.first() else cursor.next();
     }
 
-    /// Computes the columns for the current row of the table. Returns null if a condition is not true, if a
-    /// `DISTINCT` leaves out the row, or if the `OFFSET` skips it.
-    fn readRow(self: *Rows) Error!?[]const Value {
-        const values = try self.readConditions() orelse return null;
-        // A row that is there twice counts only once for the `OFFSET`.
-        const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse return null else null;
-        if (self.to_skip > 0) {
-            self.to_skip -= 1;
-            return null;
-        }
-        // Without a `DISTINCT`, only now, so that a long value is not read for a row that is left out.
-        return try toValues(self.arena.allocator(), distinct_columns orelse try self.computeColumns(values));
-    }
-
     /// Computes the columns, and returns null if an earlier row had the same.
     fn computeDistinct(self: *Rows, values: []record.Value) Error!?[]const record.Value {
         const columns = try self.computeColumns(values);
@@ -799,22 +1061,22 @@ pub const Rows = struct {
     }
 
     fn computeColumns(self: *Rows, values: []record.Value) Error![]const record.Value {
-        try self.readNeeds(&self.plan.column_needs, values);
+        try self.readNeeds(self.arena.allocator(), &self.plan.column_needs, values);
         return compute(self.arena.allocator(), self.plan.columns, values);
     }
 
     /// Forgets the previous row. Returns room for the values of the current one, with those that the conditions
     /// need. Returns null if a condition is not true.
-    fn readConditions(self: *Rows) Error!?[]record.Value {
-        self.resetArena();
-        const arena = self.arena.allocator();
+    fn readConditions(self: *Rows, arena_state: *std.heap.ArenaAllocator) Error!?[]record.Value {
+        _ = arena_state.reset(.{ .retain_with_limit = retained_size });
+        const arena = arena_state.allocator();
         const values = try arena.alloc(record.Value, self.plan.value_count);
-        try self.readNeeds(&self.plan.condition_needs, values);
+        try self.readNeeds(arena, &self.plan.condition_needs, values);
         return if (try areTrue(arena, self.conditions, values)) values else null;
     }
 
-    fn readNeeds(self: *Rows, needs: *const Needs, values: []record.Value) Cursor.Error!void {
-        if (self.cursor) |*cursor| try needs.read(self.arena.allocator(), cursor, values);
+    fn readNeeds(self: *Rows, arena: Allocator, needs: *const Needs, values: []record.Value) Cursor.Error!void {
+        if (self.cursor) |*cursor| try needs.read(arena, cursor, values);
     }
 
     fn resetArena(self: *Rows) void {
@@ -999,18 +1261,20 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT count(*) FROM t GROUP BY a",       "SELECT a FROM t GROUP BY a",        "SELECT 1 FROM t HAVING 1", "SELECT max(a) FROM t HAVING 1",
-            "SELECT count(*) FILTER (WHERE a) FROM t", "SELECT count(a ORDER BY a) FROM t", "SELECT 1 FROM t, t AS u",  "SELECT 1 FROM t JOIN u",
-            "SELECT (SELECT 1)",                       "SELECT 1 UNION SELECT 2",           "SELECT a FROM u",          "SELECT 1 FROM sqlite_schema",
-            "INSERT INTO t VALUES (1)",                "SELECT a -> 1 FROM t",              "SELECT a FROM t WHERE @a", "SELECT group_concat(a) FROM t",
-            "SELECT DISTINCT a FROM t GROUP BY a",     "SELECT count(*) OVER () FROM t",    "SELECT sum(a) FROM u",
+            "SELECT count(*) FILTER (WHERE a) FROM t",  "SELECT count(a ORDER BY a) FROM t", "SELECT 1 FROM t, t AS u",  "SELECT 1 FROM t JOIN u",
+            "SELECT (SELECT 1)",                        "SELECT 1 UNION SELECT 2",           "SELECT a FROM u",          "SELECT 1 FROM sqlite_schema",
+            "INSERT INTO t VALUES (1)",                 "SELECT a -> 1 FROM t",              "SELECT a FROM t WHERE @a", "SELECT group_concat(a) FROM t",
+            "SELECT group_concat(a) FROM t GROUP BY a", "SELECT count(*) OVER () FROM t",    "SELECT sum(a) FROM u",     "SELECT 1 FROM u GROUP BY a",
         } },
         .{ error.MisusedAggregate, &.{
-            "SELECT a FROM t LIMIT count(*)",            "SELECT count(*) FROM t LIMIT 1 OFFSET max(1)", "SELECT a FROM t ORDER BY max(a)", "SELECT a FROM t ORDER BY rowid, count(*)",
-            "SELECT 1 FROM t WHERE count(*) > 0",        "SELECT count(*) FROM t WHERE count(*) > 0",    "SELECT sum(count(*)) FROM t",     "SELECT 1 FROM t WHERE count(*) OR 1",
-            "SELECT count(*) FROM t WHERE sum(a) IN ()", "SELECT count(*) FROM t ORDER BY sum(max(a))",
+            "SELECT a FROM t LIMIT count(*)",                "SELECT count(*) FROM t LIMIT 1 OFFSET max(1)", "SELECT a FROM t ORDER BY max(a)", "SELECT a FROM t ORDER BY rowid, count(*)",
+            "SELECT 1 FROM t WHERE count(*) > 0",            "SELECT count(*) FROM t WHERE count(*) > 0",    "SELECT sum(count(*)) FROM t",     "SELECT 1 FROM t WHERE count(*) OR 1",
+            "SELECT count(*) FROM t WHERE sum(a) IN ()",     "SELECT count(*) FROM t ORDER BY sum(max(a))",  "SELECT 1 FROM t GROUP BY max(a)", "SELECT 1 FROM t WHERE sum(a) GROUP BY a",
+            "SELECT 1 FROM t GROUP BY a HAVING sum(max(a))",
         } },
-        .{ error.MisusedAlias, &.{"SELECT count(*) AS n FROM t ORDER BY sum(n)"} },
+        .{ error.MisusedAlias, &.{ "SELECT count(*) AS n FROM t ORDER BY sum(n)", "SELECT count(*) AS n FROM t GROUP BY n", "SELECT a, count(*) FROM t GROUP BY 2" } },
+        .{ error.MisusedHaving, &.{ "SELECT a FROM t HAVING a > 2", "SELECT 1 FROM t HAVING count(*)", "SELECT 1 HAVING 1" } },
+        .{ error.OutOfRange, &.{ "SELECT a FROM t GROUP BY 2", "SELECT a FROM t GROUP BY a, 0" } },
         .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
         .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },
         .{ error.Unreadable, &.{"SELECT 'a"} },
@@ -1020,8 +1284,8 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
         .{ error.UnknownColumn, &.{ "SELECT nope FROM t", "SELECT a", "SELECT 1 FROM t WHERE nope", "SELECT a FROM t LIMIT a", "SELECT 1 AS z LIMIT 0 OFFSET z" } },
         .{ error.UnknownFunction, &.{ "SELECT nope(a) FROM t", "SELECT 1 FROM t WHERE 0 AND nope(1)" } },
         .{ error.WrongArgumentCount, &.{ "SELECT abs() FROM t", "SELECT max()", "SELECT sum() FROM t", "SELECT 1 FROM t WHERE avg(a, 1)", "SELECT count(DISTINCT) FROM t", "SELECT total(*) FROM t" } },
-        .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()", "SELECT max(b) FROM t", "SELECT count(DISTINCT b) FROM t" } },
-        .{ error.HexTooBig, &.{ "SELECT 0x10000000000000000 WHERE 0", "SELECT 1 OR sum(0x10000000000000000) FROM t" } },
+        .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()", "SELECT max(b) FROM t", "SELECT count(DISTINCT b) FROM t", "SELECT 1 FROM t GROUP BY b", "SELECT 1 FROM t GROUP BY a HAVING b = 1", "SELECT DISTINCT b FROM t GROUP BY a" } },
+        .{ error.HexTooBig, &.{ "SELECT 0x10000000000000000 WHERE 0", "SELECT 1 OR sum(0x10000000000000000) FROM t", "SELECT 1 FROM t GROUP BY 0x10000000000000000", "SELECT 1 FROM t GROUP BY a HAVING 0x10000000000000000" } },
     }) |case| for (case[1]) |sql| {
         errdefer std.debug.print("sql: {s}\n", .{sql});
         try testing.expectError(case[0], db.query(sql));
@@ -1518,6 +1782,140 @@ test "query: the smallest or largest rowid alone is found without reading the ot
         "SELECT a, max(rowid), count(*) FROM t WHERE a",           "SELECT a, max(+rowid) FROM t WHERE a", "SELECT max(rowid) FROM t WHERE a ORDER BY count(*)",
         "SELECT max(rowid) FROM t WHERE a AND rowid IN (1, 2, 4)", "SELECT min(rowid) FROM t WHERE a > 1", "SELECT max(rowid) FROM t WHERE a AND (rowid = 4 OR (rowid = 2 AND a))",
     }) |sql| try expectFailure(error.Corrupt, db, sql);
+}
+
+test "query: GROUP BY makes a row of the rows that are the same in its terms" {
+    var fixture: Fixture = undefined;
+    // 1, 1.0, NULL, `b`, `B`, NULL, and `b `.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a COLLATE nocase)",
+        .node = .{ .rows = &.{ "\x03\x00\x09", "\x03\x00\x07\x3f\xf0\x00\x00\x00\x00\x00\x00", "\x03\x00\x00", "\x03\x00\x0fb", "\x03\x00\x0fB", "\x03\x00\x00", "\x03\x00\x11b " } },
+    }, .{ .sql = "CREATE TABLE u(a)" }, .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const zero: Value = .{ .integer = 0 };
+    const one: Value = .{ .integer = 1 };
+    const two: Value = .{ .integer = 2 };
+    const seven: Value = .{ .integer = 7 };
+    const all = [_][]const Value{ &.{ .null, two }, &.{ one, two }, &.{ textValue("b"), two }, &.{ textValue("b "), one } };
+    for ([_]struct { []const u8, []const []const Value }{
+        .{ "a, count(*) FROM t GROUP BY a", &all },
+        .{ "a AS z, count(*) FROM t GROUP BY z", &all },
+        .{ "a, count(*) FROM t GROUP BY 1", &all },
+        .{ "a, count(*) FROM t GROUP BY a COLLATE rtrim", &.{ all[0], all[1], &.{ textValue("B"), one }, &.{ textValue("b"), two } } },
+        .{ "count(*) FROM t GROUP BY a COLLATE binary", &.{ &.{two}, &.{two}, &.{one}, &.{one}, &.{one} } },
+        .{ "count(*) FROM t GROUP BY 'a'", &.{&.{seven}} },
+        .{ "a FROM t GROUP BY a, id > 5", &.{ &.{.null}, &.{.null}, &.{one}, &.{textValue("b")}, &.{textValue("b ")} } },
+        // There are no groups without rows, but without a `GROUP BY` there is one.
+        .{ "count(*) FROM u GROUP BY a", &.{} },
+        .{ "count(*) FROM u HAVING count(*) = 0", &.{&.{zero}} },
+        .{ "count(*) FROM u HAVING count(*) > 0", &.{} },
+        .{ "count(*) FROM v WHERE 0 GROUP BY a", &.{} },
+        .{ "1, count(*) GROUP BY 1", &.{&.{ one, one }} },
+        .{ "1 WHERE 0 GROUP BY 1", &.{} },
+        // The order and the limit see the groups.
+        .{ "a, count(*) FROM t GROUP BY a ORDER BY a DESC", &.{ all[3], all[2], all[1], all[0] } },
+        .{ "a, count(*) FROM t GROUP BY a ORDER BY a NULLS LAST LIMIT 3", &.{ all[1], all[2], all[3] } },
+        .{ "a, count(*) FROM t GROUP BY a ORDER BY count(*), a DESC LIMIT 2 OFFSET 1", &.{ all[2], all[1] } },
+        .{ "a, count(*) FROM t GROUP BY a LIMIT 1 OFFSET 2", &.{all[2]} },
+        .{ "a, count(*) FROM v GROUP BY a LIMIT 0", &.{} },
+        .{ "DISTINCT count(*) FROM t GROUP BY a", &.{ &.{two}, &.{one} } },
+        .{ "DISTINCT count(*) FROM t GROUP BY a LIMIT 2 OFFSET 1", &.{&.{one}} },
+        // The value of a term is that of the first row, but a column is from the row with the largest value.
+        .{ "+a, a, max(id) FROM t WHERE id IN (4, 5) GROUP BY 1", &.{&.{ textValue("b"), textValue("B"), .{ .integer = 5 } }} },
+        .{ "+a, +a, max(id) FROM t WHERE id IN (4, 5) GROUP BY +a", &.{&.{ textValue("B"), textValue("b"), .{ .integer = 5 } }} },
+        // A condition on a term can leave out rows, and one on a group cannot.
+        .{ "a, count(*) FROM t GROUP BY a HAVING count(*) = 1", all[3..] },
+        .{ "a, count(*) FROM t GROUP BY a HAVING a = 'B'", all[2..3] },
+        .{ "a, count(*) FROM t GROUP BY a HAVING NULL", &.{} },
+        .{ "a, count(*) FROM t GROUP BY a HAVING id > 3 AND count(*)", all[2..] },
+        .{ "id, count(*) FROM t GROUP BY id HAVING id > 6", &.{&.{ seven, one }} },
+        .{ "id FROM t GROUP BY a, id ORDER BY id DESC LIMIT 1", &.{&.{seven}} },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        try expectRows(case[1], db, try std.fmt.bufPrint(&sql, "SELECT {s}", .{case[0]}));
+    }
+    try expectFailure(error.Corrupt, db, "SELECT 1 FROM v GROUP BY a");
+}
+
+test "query: a mistake in the argument of a function is noticed only when its group is needed" {
+    var fixture: Fixture = undefined;
+    // `a` is 2, 1, 0, and 1. `b` is 1, 1, the smallest integer, and 1.
+    try fixture.init(&.{.{
+        .sql = "CREATE TABLE t(a, b)",
+        .node = .{ .rows = &.{ "\x03\x01\x09\x02", "\x03\x09\x09", "\x03\x08\x06\x80\x00\x00\x00\x00\x00\x00\x00", "\x03\x09\x09" } },
+    }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: []const Value = &.{.{ .integer = 1 }};
+    const two: []const Value = &.{.{ .integer = 2 }};
+    try expectFailure(error.IntegerOverflow, db, "SELECT sum(abs(b)) FROM t GROUP BY a");
+    try expectFailure(error.IntegerOverflow, db, "SELECT count(*) FROM t GROUP BY a HAVING 0 AND sum(abs(b))");
+    try expectFailure(error.IntegerOverflow, db, "SELECT sum(abs(b)) FROM t GROUP BY a ORDER BY count(*) DESC LIMIT 1");
+    try expectRows(&.{ one, two }, db, "SELECT sum(abs(b)) FROM t GROUP BY a ORDER BY a DESC LIMIT 2");
+    try expectRows(&.{ two, one }, db, "SELECT sum(abs(b)) FROM t GROUP BY a HAVING a > 0");
+    // The groups before it are given.
+    var rows = try db.query("SELECT sum(abs(b)) FROM t GROUP BY a ORDER BY a DESC");
+    defer rows.deinit();
+    for ([_][]const Value{ one, two }) |row| try testing.expectEqualDeep(@as(?[]const Value, row), try rows.next());
+    for (0..2) |_| try testing.expectError(error.IntegerOverflow, rows.next());
+    // The terms are computed for every row first.
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t GROUP BY abs(b) LIMIT 1");
+}
+
+test "query: groups by the rowid are given before the rest of the table is read" {
+    var fixture: Fixture = undefined;
+    // 1, 2, a row that is damaged, 4, and 5.
+    try fixture.init(&.{.{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a)",
+        .node = .{ .rows = &.{ "\x03\x00\x09", "\x03\x00\x01\x02", "\x7f", "\x03\x00\x01\x04", "\x03\x00\x01\x05" } },
+    }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: []const Value = &.{.{ .integer = 1 }};
+    const four: []const Value = &.{.{ .integer = 4 }};
+    const five: []const Value = &.{.{ .integer = 5 }};
+    try expectRows(&.{one}, db, "SELECT sum(a) FROM t GROUP BY id LIMIT 1");
+    try expectRows(&.{one}, db, "SELECT sum(a) FROM t GROUP BY a, rowid LIMIT 1");
+    try expectRows(&.{five}, db, "SELECT sum(a) FROM t GROUP BY id ORDER BY id DESC LIMIT 1");
+    try expectRows(&.{ four, five }, db, "SELECT a FROM t GROUP BY id HAVING id > 3");
+    // These need every row.
+    try expectFailure(error.Corrupt, db, "SELECT a FROM t GROUP BY a LIMIT 1");
+    try expectFailure(error.Corrupt, db, "SELECT a FROM t GROUP BY id ORDER BY a LIMIT 1");
+    try expectFailure(error.Corrupt, db, "SELECT max(id) FROM t WHERE a HAVING 1");
+}
+
+fn readGroups(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "SELECT s || '!', max(s), count(DISTINCT s) FROM t GROUP BY s COLLATE nocase HAVING count(*) || '' > '0'", &.{ "1!", "2!", "b!" } },
+        .{ "SELECT DISTINCT max(s || '?') FROM t GROUP BY s COLLATE nocase, 'x' || '' ORDER BY s || '' DESC LIMIT 2", &.{ "b?", "2?" } },
+        .{ "SELECT s || '!', max(s) FROM t GROUP BY rowid, s || '' HAVING s || '' <> '2'", &.{ "1!", "b!", "B!" } },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |text| try testing.expectEqualStrings(text, (try rows.next()).?[0].text.bytes);
+        for (0..2) |_| try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: failed reads and running out of memory with groups are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    // `2`, `1`, `b`, and `B`.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0f2", "\x02\x0f1", "\x02\x0fb", "\x02\x0fB" } } }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readGroups, .{WatchedLock.wrap(fixture.file)});
+    for (1..5) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        try testing.expectError(error.InputOutput, readGroups(testing.allocator, WatchedLock.wrap(file)));
+    }
 }
 
 fn readAggregates(gpa: Allocator, file: Storage) !void {

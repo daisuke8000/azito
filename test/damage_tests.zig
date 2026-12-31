@@ -50,7 +50,8 @@ const Limits = struct {
                 // A 2-byte cell pointer gives at most two page numbers, so all of this together is no more than the number of bytes in the file.
                 .check => rounded_size + 1,
                 // A statement reads the header, and maybe the list of tables again. Then it walks to the end once, and reads the
-                // overflow pages of a row once for the conditions or the ORDER BY, and once more for the columns.
+                // overflow pages of a row once for the conditions or the ORDER BY, and once more for the columns. With a GROUP BY, that is
+                // once each for its terms, the functions, and the columns.
                 .query => 40 * pages + 2,
             },
             // Each row uses 2 bytes for its cell pointer, and a walk visits no more leaves than there are pages.
@@ -169,6 +170,9 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT \"{z}\" FROM \"{t}\" ORDER BY length(\"{z}\"), \"{a}\" DESC LIMIT 5",
             "SELECT DISTINCT \"{z}\", \"{a}\" FROM \"{t}\"",
             "SELECT \"{a}\", max(\"{z}\"), count(DISTINCT \"{a}\"), sum(\"{z}\") FROM \"{t}\"",
+            // Only a few groups, because a test tries every single allocation.
+            "SELECT \"{a}\", max(\"{z}\"), count(*) FROM \"{t}\" GROUP BY typeof(\"{z}\") HAVING count(*) > 0 ORDER BY \"{a}\"",
+            "SELECT \"{z}\", count(\"{a}\") FROM \"{t}\" GROUP BY rowid LIMIT 3",
             "SELECT \"{z}\", max(rowid) FROM \"{t}\"",
             "SELECT \"{z}\" FROM \"{t}\" WHERE rowid IN (1, 7, 40) OR rowid > 300",
             "SELECT rowid FROM \"{t}\" WHERE rowid BETWEEN 2 AND 300 ORDER BY rowid DESC",
