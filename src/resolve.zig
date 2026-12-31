@@ -2,9 +2,13 @@
 //! another column of the result. The rules are those of sqlite3 3.55.
 //!
 //! No value is computed. These are left to whoever computes them: whether there is such a function or
-//! collation, and whether an aggregate function or a `HAVING` can be used where it is written. Only an
-//! alias or a number that stands for an aggregate function is refused where there can be none. sqlite3
-//! lets some of those pass if it finds out that the value does not matter, as in `n OR 1`.
+//! collation, and whether a `HAVING` can be used where it is written. An alias or a number that stands for
+//! an aggregate function is refused where there can be none. sqlite3 lets some of those pass if it finds out
+//! that the value does not matter, as in `n OR 1`.
+//!
+//! An aggregate function itself is refused here only where sqlite3 does it while it looks up the names. In a
+//! `WHERE` beside a result with an aggregate function, and in an `ORDER BY`, it does so later, and only if the
+//! value matters. That is left to whoever computes them too.
 //!
 //! A name in double quotes that nothing has is refused too. Depending on how it was built, sqlite3
 //! takes it as text.
@@ -39,6 +43,8 @@ pub const Error = Allocator.Error || error{
     /// The name or number of a column of the result that has an aggregate function in it, where there
     /// can be none: in `WHERE`, in `GROUP BY`, or in another aggregate function.
     MisusedAlias,
+    /// An aggregate function where there can be none, as in another aggregate function.
+    MisusedAggregate,
     /// A number in `ORDER BY` or `GROUP BY` that is not one of a column of the result.
     OutOfRange,
     /// The table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
@@ -85,6 +91,67 @@ pub fn withoutCollate(expression: *const Expression) *const Expression {
     var inner = withoutAlias(expression);
     while (inner.* == .collate) inner = withoutAlias(inner.collate.operand);
     return inner;
+}
+
+/// Whether sqlite3 takes the two expressions for the same one. They have to be written in the same way, but a name can be
+/// an alias of what the other one has there. The case of ASCII letters in the names of functions and collations does not
+/// matter.
+pub fn isSame(first: *const Expression, second: *const Expression) bool {
+    const a = withoutAlias(first);
+    const b = withoutAlias(second);
+    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+    // A tree can be deep and this calls itself, so it must not need much of the stack. Nothing is copied out of the trees, and what
+    // has many parts has a function of its own.
+    switch (a.*) {
+        .null => return true,
+        .number => |*digits| return std.mem.eql(u8, digits.*, b.number),
+        .text => |*text| return std.mem.eql(u8, text.*, b.text),
+        .blob => |*bytes| return std.mem.eql(u8, bytes.*, b.blob),
+        .name => |*reference| return std.meta.eql(reference.*, b.name),
+        .variable => |*number| return number.* == b.variable,
+        .unary => |*unary| return unary.operator == b.unary.operator and isSame(unary.operand, b.unary.operand),
+        .binary => |*binary| return areSameBinaries(binary, &b.binary),
+        .match => |*match| return areSameMatches(match, &b.match),
+        .between => |*between| return areSameBetweens(between, &b.between),
+        .in => |*in| return isSame(in.value, b.in.value) and areSame(in.items, b.in.items),
+        .case => |*case| return areSameCases(case, &b.case),
+        .collate => |*collate| return eqlName(collate.collation, b.collate.collation) and isSame(collate.operand, b.collate.operand),
+        .cast => |*cast| return std.mem.eql(u8, cast.type_name, b.cast.type_name) and isSame(cast.operand, b.cast.operand),
+        .call => |*call| return areSameCalls(call, &b.call),
+    }
+}
+
+fn areSameBinaries(a: *const Expression.Binary, b: *const Expression.Binary) bool {
+    return a.operator == b.operator and isSame(a.left, b.left) and isSame(a.right, b.right);
+}
+
+fn areSameMatches(a: *const Expression.Match, b: *const Expression.Match) bool {
+    return a.operator == b.operator and isSame(a.pattern, b.pattern) and isSame(a.value, b.value) and areSameOrNull(a.escape, b.escape);
+}
+
+fn areSameBetweens(a: *const Expression.Between, b: *const Expression.Between) bool {
+    return isSame(a.value, b.value) and isSame(a.lower, b.lower) and isSame(a.upper, b.upper);
+}
+
+fn areSameCases(a: *const Expression.Case, b: *const Expression.Case) bool {
+    if (a.branches.len != b.branches.len or !areSameOrNull(a.operand, b.operand)) return false;
+    for (a.branches, b.branches) |*x, *y| if (!isSame(&x.when, &y.when) or !isSame(&x.then, &y.then)) return false;
+    return areSameOrNull(a.otherwise, b.otherwise);
+}
+
+/// sqlite3 forgets whether there was a `*` or no argument.
+pub fn areSameCalls(a: *const Expression.Call, b: *const Expression.Call) bool {
+    return eqlName(a.name.text, b.name.text) and a.is_distinct == b.is_distinct and areSame(a.arguments, b.arguments);
+}
+
+fn areSameOrNull(a: ?*const Expression, b: ?*const Expression) bool {
+    return isSame(a orelse return b == null, b orelse return false);
+}
+
+fn areSame(a: []const Expression, b: []const Expression) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |*x, *y| if (!isSame(x, y)) return false;
+    return true;
 }
 
 /// A `SELECT` statement whose names are all known.
@@ -140,7 +207,7 @@ pub const Query = struct {
 pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
     // Of several mistakes, the one that is found first is mostly the same as in sqlite3 with this order.
     const table = if (select.table) |*source| try findTable(source, entries) else null;
-    var without_names: Resolver = .{ .arena = arena };
+    var without_names: Resolver = .{ .arena = arena, .allows_calls = false };
     const limit: ?Query.Limit = if (select.limit) |*limit| .{
         .count = try without_names.expression(&limit.count),
         .offset = if (limit.offset) |*offset| try without_names.expression(offset) else null,
@@ -154,8 +221,13 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     resolver.allows_aggregate = true;
     const having = if (select.having) |*having| try resolver.expression(having) else null;
     resolver.allows_aggregate = false;
+    // sqlite3 refuses one in a `WHERE` right away only if the statement gives a row for each row of the table.
+    resolver.allows_calls = select.group_by.len > 0 or for (resolver.columns) |*column| {
+        if (column.has_aggregate) break true;
+    } else false;
     const where = if (select.where) |*where| try resolver.expression(where) else null;
     resolver.allows_aggregate = true;
+    resolver.allows_calls = true;
     const order_by = try arena.alloc(Query.OrderTerm, select.order_by.len);
     for (order_by, select.order_by) |*term, *written| term.* = .{
         .expression = try resolver.term(&written.expression, .order),
@@ -163,6 +235,7 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
         .nulls = written.nulls,
     };
     resolver.allows_aggregate = false;
+    resolver.allows_calls = false;
     const group_by = try arena.alloc(Expression, select.group_by.len);
     for (group_by, select.group_by) |*term, *written| term.* = try resolver.term(written, .group);
 
@@ -223,6 +296,8 @@ const Resolver = struct {
     columns: []const Query.Column = &.{},
     /// Whether the name of a column with an aggregate function can be used.
     allows_aggregate: bool = false,
+    /// Whether an aggregate function can be written.
+    allows_calls: bool = true,
     /// Set when there was an aggregate function.
     has_aggregate: bool = false,
 
@@ -347,11 +422,17 @@ const Resolver = struct {
             .collate => |collate| return .{ .collate = .{ .operand = try self.node(collate.operand), .collation = collate.collation } },
             .cast => |cast| return .{ .cast = .{ .operand = try self.node(cast.operand), .type_name = cast.type_name } },
             .call => |call| {
-                const outside = self.allows_aggregate;
-                defer self.allows_aggregate = outside;
+                const allowed_aggregate = self.allows_aggregate;
+                const allowed_calls = self.allows_calls;
+                defer {
+                    self.allows_aggregate = allowed_aggregate;
+                    self.allows_calls = allowed_calls;
+                }
                 if (isAggregate(call.name.text, call.arguments.len)) {
+                    if (!self.allows_calls) return error.MisusedAggregate;
                     self.has_aggregate = true;
                     self.allows_aggregate = false;
+                    self.allows_calls = false;
                 }
                 return .{ .call = .{
                     .name = call.name,
@@ -641,6 +722,42 @@ test "resolve: an alias of an aggregate function is refused where there can be n
         "SELECT count(*) AS n FROM t GROUP BY 1",      "SELECT count(*) AS n FROM t GROUP BY n + 1",           "SELECT i, group_concat(a, i) FROM t GROUP BY 2 COLLATE x",
         "SELECT count(*) AS n FROM t ORDER BY max(n)", "SELECT max(i) AS n FROM t GROUP BY a HAVING min(n)",   "SELECT count(*) AS n FROM t ORDER BY total(abs(n))",
     });
+}
+
+test "resolve: an aggregate function is refused where there can be none" {
+    try expectRefused(error.MisusedAggregate, &.{
+        "SELECT i FROM t WHERE count(*)",           "SELECT i FROM t WHERE 1 OR sum(i)",            "SELECT 1 WHERE max(1)",
+        "SELECT sum(count(*)) FROM t",              "SELECT sum(abs(max(i))) FROM t",               "SELECT i FROM t ORDER BY sum(count(*))",
+        "SELECT i FROM t LIMIT count(*)",           "SELECT count(*) FROM t LIMIT 1 OFFSET min(1)", "SELECT i FROM t GROUP BY sum(i)",
+        "SELECT count(*) FROM t WHERE sum(max(i))",
+    });
+    // sqlite3 refuses these only if the value matters.
+    try expectResolved("count(*); where (1 OR count(*))", "SELECT count(*) FROM t WHERE 1 OR count(*)");
+    try expectResolved("rowid; order sum(rowid)", "SELECT i FROM t ORDER BY sum(i)");
+    // What comes after an aggregate function is not in it.
+    try expectResolved("max(sum(rowid), count(*))", "SELECT max(sum(i), count(*)) FROM t");
+}
+
+test "resolve: expressions are the same if they are written in the same way" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const sources = [_][]const u8{
+        "NULL",     "1",               "1.0",     "'1'",                      "'a'",                    "'A'",                           "x'61'",            "i",           "a",                 "true",
+        "?1",       "?2",              "-i",      "+i",                       "i + 1",                  "1 + i",                         "i LIKE 1",         "i GLOB 1",    "i LIKE 1 ESCAPE 1", "i BETWEEN 1 AND 2",
+        "i IN (1)", "i IN (1, 2)",     "i IN ()", "CASE i WHEN 1 THEN 2 END", "CASE WHEN 1 THEN 2 END", "CASE WHEN 1 THEN 2 ELSE 3 END", "a COLLATE nocase", "a COLLATE x", "CAST(i AS INT)",    "CAST(i AS TEXT)",
+        "abs(i)",   "abs(DISTINCT i)", "abs(a)",  "sum(i)",                   "count(*)",
+    };
+    for (sources, 0..) |first, i| for (sources, 0..) |second, j| {
+        errdefer std.debug.print("{s} and {s}\n", .{ first, second });
+        const query = try resolveSource(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "SELECT {s}, {s} FROM t", .{ first, second }));
+        try testing.expectEqual(i == j, isSame(&query.columns[0].expression, &query.columns[1].expression));
+    };
+    for ([_][]const u8{ "SELECT SUM(i), sum(rowid) FROM t", "SELECT count(), count(*) FROM t", "SELECT a COLLATE X, A COLLATE x FROM t" }) |source| {
+        const query = try resolveSource(arena.allocator(), source);
+        try testing.expect(isSame(&query.columns[0].expression, &query.columns[1].expression));
+    }
+    const query = try resolveSource(arena.allocator(), "SELECT a AS z, max(a) FROM t ORDER BY max(z)");
+    try testing.expect(isSame(&query.columns[1].expression, &query.order_by[0].expression));
 }
 
 test "resolve: names that nothing has are refused" {

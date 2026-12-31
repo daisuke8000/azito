@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const aggregate = @import("aggregate.zig");
 const Value = @import("record.zig").Value;
 const compare = @import("compare.zig");
 const Collation = compare.Collation;
@@ -28,7 +29,8 @@ pub const FindError = error{
     /// There is no function with this name. `isMissing` tells whether sqlite3 has one.
     UnknownFunction,
     /// There is a function with this name, but it does not take this many arguments. `min` and `max`
-    /// of one argument are aggregate functions, which are not here. `resolve.isAggregate` knows them.
+    /// of one argument are aggregate functions, which are not here, and `count`, `sum`, `total`, and `avg`
+    /// always are. `resolve.isAggregate` knows them.
     WrongArgumentCount,
 };
 
@@ -101,12 +103,12 @@ pub const table = [_]Function{
     .{ .name = "max", .min_arguments = 2, .max_arguments = max_argument_count, .run = .{ .comparing = largest } },
 };
 
-/// The functions that sqlite3 3.55 has and `table` does not, in lower case. Some builds of sqlite3 do
-/// not have all of them.
+/// The functions that sqlite3 3.55 has, and neither `table` nor `aggregate.Function` does, in lower case. Some builds of
+/// sqlite3 do not have all of them.
 const missing_names = [_][]const u8{
     // zig fmt: off
-    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "avg", "ceil", "ceiling", "changes",
-    "char", "concat", "concat_ws", "cos", "cosh", "count", "cume_dist", "current_date",
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "changes",
+    "char", "concat", "concat_ws", "cos", "cosh", "cume_dist", "current_date",
     "current_time", "current_timestamp", "date", "datetime", "degrees", "dense_rank", "exp",
     "first_value", "floor", "format", "glob", "group_concat", "if", "iif", "json",
     "json_array", "json_array_insert", "json_array_length", "json_error_position", "json_extract",
@@ -121,7 +123,7 @@ const missing_names = [_][]const u8{
     "printf", "radians", "random", "randomblob", "rank", "row_number", "sign", "sin", "sinh",
     "soundex", "sqlite_compileoption_get", "sqlite_compileoption_used", "sqlite_log",
     "sqlite_offset", "sqlite_source_id", "sqlite_version", "sqrt", "strftime", "string_agg",
-    "substring", "subtype", "sum", "tan", "tanh", "time", "timediff", "total", "total_changes",
+    "substring", "subtype", "tan", "tanh", "time", "timediff", "total_changes",
     "trunc", "unhex", "unicode", "unistr", "unistr_quote", "unixepoch", "unlikely", "zeroblob",
     // zig fmt: on
 };
@@ -140,7 +142,7 @@ pub fn find(name: []const u8, argument_count: usize) FindError!*const Function {
         if (!std.ascii.eqlIgnoreCase(name, function.name)) continue;
         return if (function.takes(argument_count)) function else error.WrongArgumentCount;
     }
-    return error.UnknownFunction;
+    return if (aggregate.Function.find(name) != null) error.WrongArgumentCount else error.UnknownFunction;
 }
 
 /// Counts the characters of text, and the bytes of a blob.

@@ -18,6 +18,10 @@
 //! be read in the same order. Such a statement has a `NOT INDEXED` and a `+` before each condition too, and sqlite3 cannot get the order of its
 //! `ORDER BY` by reading a `WITHOUT ROWID` table from its end.
 //!
+//! Beside an aggregate function, the values of one row are given, and the sum of real numbers depends on their order. So such a statement has a
+//! `NOT INDEXED` and a `+` before each condition too. For a `min` or `max`, sqlite3 can read a `WITHOUT ROWID` table from its end, unless there is a `+`
+//! before the argument.
+//!
 //! Some statements have one more condition, which lets only one rowid, some, or a range of them through.
 
 const std = @import("std");
@@ -30,7 +34,7 @@ const Value = azito.record.Value;
 const writeValue = @import("compare_tests.zig").writeValue;
 
 /// How many statements each seed has.
-pub const query_count = 40;
+pub const query_count = 50;
 
 pub const Query = struct {
     /// Has no `;` at the end.
@@ -41,6 +45,10 @@ pub const Query = struct {
     /// Whether the statement has an `ORDER BY` that leaves only one possible order.
     is_ordered: bool = false,
     is_distinct: bool = false,
+    /// Whether the statement has aggregate functions where there can be some, so that it gives one row at most.
+    has_aggregate: bool = false,
+    /// Whether it has one where there can be none, or one with the wrong number of arguments.
+    is_misused: bool = false,
     /// The condition that sqlite3 can use to look for the rows by their rowids.
     rowid_condition: ?[]const u8 = null,
 };
@@ -105,6 +113,11 @@ const order_collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE
 const directions = [_][]const u8{ "", "", " ASC", " DESC", " DESC", " NULLS FIRST", " NULLS LAST", " ASC NULLS LAST", " DESC NULLS FIRST", " DESC NULLS LAST" };
 /// sqlite3 refuses these, wherever they are in an `ORDER BY`.
 const bad_terms = [_][]const u8{ "0", "99", "-1", "+(99)", "nope", "nope(1)", "1 COLLATE nope", "k COLLATE nope" };
+const aggregate_names = [_][]const u8{ "count", "count", "sum", "sum", "total", "avg", "min", "min", "max", "MAX" };
+/// sqlite3 refuses these in the result.
+const misused_calls = [_][]const u8{ "sum(count(*))", "max(abs(min(k)))", "count(1 + sum(a))", "max()", "min(*)", "sum()", "avg(a, b)", "total(*)", "count(a, b)", "sum(DISTINCT a, b)" };
+/// sqlite3 refuses these in the conditions, even beside a result with an aggregate function.
+const misused_conditions = [_][]const u8{ "count(*) > 0", "k = max(k)", "sum(a) IS NULL", "abs(total(b))", "avg()", "NOT count(DISTINCT a)" };
 /// These go into the tables besides the cells that `Expressions` makes.
 const more_cells = [_]Value{
     .{ .text = "é" },
@@ -228,6 +241,7 @@ const Builder = struct {
         if (self.chance(1, 12)) return self.queryWithoutTable();
         const from = &tables[self.below(tables.len)];
         if (self.chance(1, 10)) return self.queryOfAlias(from);
+        if (self.chance(1, 5)) return self.queryOfAllRows(from);
         const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(10)) {
             0 => .unknown_column,
             1 => .unknown_table,
@@ -440,12 +454,119 @@ const Builder = struct {
         return .{ .sql = sql.written(), .column_count = 2, .has_limit = has_limit, .is_ordered = true, .is_distinct = is_distinct };
     }
 
+    /// Makes a statement with aggregate functions, or one that has them where there can be none.
+    fn queryOfAllRows(self: *Builder, from: *const Table) !Query {
+        const is_misused = self.chance(1, 6);
+        const has_overflows = self.chance(1, 2);
+        self.expressions.trouble = if (is_misused or self.chance(3, 4)) .none else self.random.enumValue(Expressions.Trouble);
+        self.expressions.failures = if (has_overflows) &Expressions.overflows else &Expressions.bad_escapes;
+        self.expressions.can_fail = self.expressions.trouble == .computed and has_overflows;
+        var names: std.ArrayList([]const u8) = .empty;
+        try names.appendSlice(self.arena, from.columns);
+        if (from.has_rowid) try names.append(self.arena, "rowid");
+        self.expressions.columns = names.items;
+
+        const calls = try self.arena.alloc([]const u8, 1 + self.below(4));
+        for (calls) |*call| call.* = try self.aggregateCall(from.has_rowid, names.items);
+        // Most values beside the functions are those of one row.
+        var mixed: std.ArrayList([]const u8) = .empty;
+        for (0..2) |_| try mixed.appendSlice(self.arena, calls);
+        for (0..2) |_| try mixed.append(self.arena, self.pick(names.items));
+
+        const misuse: enum { none, result, condition, order, limit } = if (!is_misused) .none else switch (self.below(5)) {
+            0, 1 => .result,
+            2 => .condition,
+            3 => .order,
+            else => .limit,
+        };
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        try out.writeAll(if (self.chance(1, 6)) "SELECT DISTINCT " else "SELECT ");
+        // Without a function in the result, there can be none in the `ORDER BY`.
+        const has_aggregate = misuse != .order and (misuse != .condition or self.chance(1, 2));
+        const column_count = 1 + self.below(4);
+        const first = self.below(column_count);
+        for (0..column_count) |i| {
+            if (i > 0) try out.writeAll(", ");
+            if (!has_aggregate) {
+                try out.writeAll(self.pick(names.items));
+            } else if (i == first) {
+                try out.writeAll(if (misuse == .result) self.pick(&misused_calls) else calls[0]);
+            } else switch (self.below(5)) {
+                0, 1 => try out.writeAll(self.pick(calls)),
+                2, 3 => try out.writeAll(self.pick(names.items)),
+                else => {
+                    self.expressions.columns = mixed.items;
+                    try out.writeAll(try self.expressions.source());
+                },
+            }
+        }
+        try out.print(" FROM {s} NOT INDEXED", .{from.name});
+
+        // From here on, nothing is refused for the values of a row.
+        if (self.expressions.trouble == .computed) {
+            self.expressions.trouble = .none;
+            self.expressions.can_fail = false;
+        }
+        self.expressions.columns = names.items;
+        var condition_count: usize = self.below(3);
+        for (0..condition_count) |i| {
+            try out.writeAll(if (i == 0) " WHERE +(" else " AND +(");
+            try self.condition(out, names.items, from.literals);
+            try out.writeAll(")");
+        }
+        if (misuse == .condition) {
+            try out.print(" {s} {s}", .{ if (condition_count == 0) "WHERE" else "AND", self.pick(&misused_conditions) });
+            condition_count += 1;
+        }
+        // For one row, sqlite3 does not look at the `ORDER BY`.
+        const rowid_condition: ?[]const u8 = if (misuse != .order and from.has_rowid and self.chance(1, 3)) try self.rowidCondition() else null;
+        if (rowid_condition) |text| {
+            // For an `OR`, sqlite3 can look for the rows of one side after the other.
+            const is_pinned = std.mem.find(u8, text, " OR ") != null;
+            try out.print(" {s} {s}({s})", .{ if (condition_count == 0) "WHERE" else "AND", if (is_pinned) "+" else "", text });
+        }
+        if (misuse == .order) {
+            try out.print(" ORDER BY {s}{s}", .{ if (from.has_rowid and self.chance(1, 3)) "rowid, " else "", if (self.chance(1, 2)) "count(*)" else self.pick(calls) });
+        } else if (misuse == .none and self.chance(1, 4)) {
+            // This changes nothing, but the functions in it are computed.
+            try out.print(" ORDER BY {s}{s}", .{ try self.aggregateCall(from.has_rowid, names.items), self.pick(&directions) });
+            if (self.chance(1, 2)) try out.print(", {s}", .{self.pick(names.items)});
+        }
+        const has_limit = misuse != .limit and self.chance(1, 5);
+        if (misuse == .limit) try out.print(" LIMIT {s}", .{self.pick(&.{ "count(*)", "1 OFFSET max(1)", "1 + sum(2)" })});
+        if (has_limit) try self.limit(out, false);
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .has_aggregate = !is_misused, .is_misused = is_misused };
+    }
+
+    /// Makes a call of an aggregate function with the right number of arguments.
+    fn aggregateCall(self: *Builder, has_rowid: bool, names: []const []const u8) ![]const u8 {
+        if (self.chance(1, 5)) return self.pick(&.{ "count(*)", "count(*)", "count()" });
+        // Refused if there are two rows.
+        if (self.chance(1, 12)) return self.pick(&.{ "sum(9223372036854775807)", "sum(DISTINCT 9223372036854775800 + length(k))", "sum(-9223372036854775807)" });
+        // With no other function beside it, this needs only one row.
+        if (has_rowid and self.chance(1, 6)) return self.pick(&.{ "max(rowid)", "min(rowid)", "max(oid)", "min(DISTINCT rowid)" });
+        const argument = if (self.chance(2, 3)) self.pick(names) else try self.format("({s})", .{try self.expressions.source()});
+        return self.format("{s}({s}{s}{s}{s})", .{
+            self.pick(&aggregate_names),
+            self.pick(&.{ "", "", "", "DISTINCT ", "ALL " }),
+            if (has_rowid) "" else "+",
+            argument,
+            self.pick(&order_collations),
+        });
+    }
+
     /// Makes a statement whose values are all constants. It gives one row at most.
     fn queryWithoutTable(self: *Builder) !Query {
         self.expressions.columns = &.{ "1", "-2.5", "'abc'", "NULL", "x'31'" };
         // The other mistakes use columns.
         self.expressions.trouble = if (self.chance(1, 6)) .number else .none;
         self.expressions.can_fail = false;
+        if (self.chance(1, 5)) return .{
+            .sql = try self.format("SELECT {s}, count(*), {s}{s}", .{ try self.aggregateCall(false, &.{ "1", "'2'", "NULL", "0.5" }), try self.aggregateCall(false, &.{ "3", "x'31'" }), self.pick(&.{ "", " WHERE 1", " WHERE 0", " ORDER BY sum(1)" }) }),
+            .column_count = 3,
+            .has_aggregate = true,
+        };
         var sql: Io.Writer.Allocating = .init(self.arena);
         const column_count = 1 + self.below(3);
         const is_distinct = self.chance(1, 4);

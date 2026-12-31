@@ -22,6 +22,8 @@ pub const ManualClock = @import("mem_storage.zig").ManualClock;
 pub const FaultStorage = @import("fault_storage.zig").FaultStorage;
 /// A `Storage` on real files of the OS.
 pub const OsStorage = @import("os_storage.zig").OsStorage;
+/// The functions of SQL that make one value from many rows.
+pub const aggregate = @import("aggregate.zig");
 /// Computes the arithmetic, bit, and `||` operators as sqlite3 does.
 pub const arithmetic = @import("arithmetic.zig");
 /// The file checker.
@@ -86,6 +88,7 @@ test {
     _ = @import("fault_storage.zig");
     _ = @import("open_files.zig");
     _ = @import("os_storage.zig");
+    _ = @import("aggregate.zig");
     _ = @import("arithmetic.zig");
     _ = @import("check.zig");
     _ = @import("compare.zig");

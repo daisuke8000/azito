@@ -30,7 +30,8 @@ pub const Outcome = struct {
     refusal: ?Error = null,
 };
 
-fn answer(arena: Allocator, db: *azito.Database, sql: []const u8) !Outcome {
+/// What azito answers to `sql`.
+pub fn answer(arena: Allocator, db: *azito.Database, sql: []const u8) !Outcome {
     return collect(arena, db.query(sql));
 }
 
@@ -64,6 +65,8 @@ fn reasonOf(err: Error) ![]const u8 {
         error.Syntax => "syntax error",
         error.Unreadable => "unrecognized token",
         error.VariableOutOfRange => "variable number must be between ?1 and ?",
+        // For some of them, sqlite3 names the function and not the alias.
+        error.MisusedAlias => "misuse of a",
         error.DatatypeMismatch => "datatype mismatch",
         error.OutOfRange => " ORDER BY term out of range - should be between 1 and ",
         error.Unsupported => "",
@@ -72,6 +75,7 @@ fn reasonOf(err: Error) ![]const u8 {
             error.WrongArgumentCount,
             error.HexTooBig,
             error.UnknownCollation,
+            error.MisusedAggregate,
             error.IntegerOverflow,
             error.InvalidEscape,
             error.PatternTooLong,
@@ -89,7 +93,7 @@ pub fn expectReason(err: Error, refusal: ?[]const u8) !void {
     if (std.mem.find(u8, refusal orelse return error.NotRefused, reason) == null) return error.RefusedForAnotherReason;
 }
 
-const Order = enum {
+pub const Order = enum {
     /// The rows come in the same order.
     same,
     /// sqlite3 can use an index, so only the set of rows is the same.
@@ -100,7 +104,7 @@ const Order = enum {
 ///
 /// sqlite3 puts the rows into a table, because in the SQL that `statements.zig` puts around a `SELECT`, it would compute
 /// some constants earlier than in the statement alone.
-fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, db: *azito.Database, sources: []const []const u8, order: Order) !usize {
+pub fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, db: *azito.Database, sources: []const []const u8, order: Order) !usize {
     var log: Io.Writer.Allocating = .init(arena);
     errdefer std.debug.print("{s}", .{log.written()});
     const outcomes = try arena.alloc(Outcome, sources.len);
@@ -291,12 +295,12 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT DISTINCT count(*) FROM t",   "SELECT s FROM t GROUP BY s",                    "SELECT count(*) FROM t",              "SELECT max(id) FROM t HAVING 1",
-                "SELECT count(*) FROM t ORDER BY 1", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",      "SELECT 1 ORDER BY count(*)",
-                "SELECT 1 FROM t, k",                "SELECT 1 FROM t JOIN k",                        "SELECT 1 FROM t LEFT JOIN k ON 1",    "SELECT 1 FROM t NATURAL JOIN k",
-                "SELECT (SELECT 1)",                 "SELECT 1 FROM (SELECT 2)",                      "SELECT 1 UNION SELECT 2",             "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",                "SELECT a FROM computed",                        "SELECT 1 FROM sqlite_schema",         "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
-                "SELECT count(*) OVER () FROM t",    "SELECT count(DISTINCT s) FROM t",               "SELECT DISTINCT s FROM t GROUP BY s",
+                "SELECT DISTINCT count(*) FROM t GROUP BY s",   "SELECT s FROM t GROUP BY s",                       "SELECT count(*) FROM t GROUP BY s",   "SELECT max(id) FROM t HAVING 1",
+                "SELECT count(*) FROM t GROUP BY s ORDER BY 1", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 1",    "SELECT group_concat(s) FROM t",       "SELECT 1 ORDER BY string_agg(1, 2)",
+                "SELECT 1 FROM t, k",                           "SELECT 1 FROM t JOIN k",                           "SELECT 1 FROM t LEFT JOIN k ON 1",    "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                         "SELECT 1 UNION SELECT 2",             "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",                           "SELECT a FROM computed",                           "SELECT 1 FROM sqlite_schema",         "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t", "SELECT DISTINCT s FROM t GROUP BY s", "SELECT count(s ORDER BY s) FROM t",
             };
             for (sources) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
@@ -361,7 +365,8 @@ test "query: LIMIT and OFFSET have the answers of sqlite3" {
             // `compare` accepts a statement that azito does not support.
             for (sources.items) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
-                try testing.expect((try answer(arena, opened.db, sql)).refusal != @as(?Error, error.Unsupported));
+                const refusal = (try answer(arena, opened.db, sql)).refusal;
+                try testing.expect(if (refusal) |err| err != error.Unsupported else true);
             }
             try testing.expect(try compare(arena, space, sqlite3, "limited.db", opened.db, sources.items, .same) > 60);
 
@@ -1540,6 +1545,9 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.distinct_shorter > seeds.count);
             try testing.expect(seen.rowid_with_rows > seeds.count);
             try testing.expect(seen.rowid_shorter > seeds.count);
+            try testing.expect(seen.aggregated > 3 * seeds.count);
+            try testing.expect(seen.aggregate_refused > seeds.count / 4);
+            try testing.expect(seen.misused > seeds.count / 2);
         }
     }.run);
 }
@@ -1566,6 +1574,12 @@ const SeenAnswers = struct {
     rowid_with_rows: usize = 0,
     /// How many of `rowid_with_rows` have fewer rows than without that condition.
     rowid_shorter: usize = 0,
+    /// How many of `with_rows` have an aggregate function.
+    aggregated: usize = 0,
+    /// How many of `refused_later` have one, such as a sum that does not fit.
+    aggregate_refused: usize = 0,
+    /// How many of `refused_at_start` have one where there can be none, or one with the wrong number of arguments.
+    misused: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -1630,6 +1644,10 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             const without = try std.mem.replaceOwned(u8, arena, query.sql, condition, "1");
             if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.rowid_shorter += 1;
         };
+        if (query.has_aggregate and outcome.column_count != null) {
+            if (outcome.refusal != null) seen.aggregate_refused += 1 else if (outcome.rows.len > 0) seen.aggregated += 1;
+        }
+        if (query.is_misused and outcome.column_count == null) seen.misused += 1;
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
         };
@@ -1658,7 +1676,7 @@ test "query: a statement that azito does not support fails the comparison of a s
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
             const supported: query_gen.Query = .{ .sql = "SELECT a FROM t", .column_count = 1 };
-            const unsupported: query_gen.Query = .{ .sql = "SELECT max(a) FROM t", .column_count = 1 };
+            const unsupported: query_gen.Query = .{ .sql = "SELECT max(a) FROM t GROUP BY a", .column_count = 1 };
             const setup = "CREATE TABLE t(a);\nINSERT INTO t VALUES (1), (1);\n";
             var seen: SeenAnswers = .{};
             var log: Io.Writer.Allocating = .init(arena);
@@ -1669,7 +1687,7 @@ test "query: a statement that azito does not support fails the comparison of a s
             const result = compareScript(arena, space, sqlite3, 77, .{ .setup = setup, .queries = &.{ supported, unsupported } }, &seen, &log.writer);
             try testing.expectError(error.Unsupported, result);
             errdefer std.debug.print("{s}", .{log.written()});
-            for ([_][]const u8{ "seed: 77\n", "sql: SELECT max(a) FROM t\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
+            for ([_][]const u8{ "seed: 77\n", "sql: SELECT max(a) FROM t GROUP BY a\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
             try testing.expect(std.mem.find(u8, log.written(), supported.sql) == null);
         }
     }.run);

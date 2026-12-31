@@ -193,6 +193,7 @@ fn reasonsOf(err: resolve.Error) []const []const u8 {
         error.UnknownIndex => &.{"no such index: "},
         error.UnknownColumn => &.{"no such column: "},
         error.MisusedAlias => &.{ "misuse of aliased aggregate ", "misuse of aggregate: ", "aggregate functions are not allowed in the GROUP BY clause" },
+        error.MisusedAggregate => &.{ "misuse of aggregate function ", "aggregate functions are not allowed in the GROUP BY clause" },
         error.OutOfRange => &.{ " ORDER BY term out of range - should be between 1 and ", " GROUP BY term out of range - should be between 1 and " },
         error.Unsupported, error.OutOfMemory => &.{},
     };
@@ -298,6 +299,23 @@ test "resolve: every aggregate function is known as one" {
             var seen: Seen = .{};
             try compare(arena, space, sqlite3, &.{ "SELECT max(i, 2) AS n FROM t WHERE n > 2 GROUP BY n", "SELECT abs(i) AS n FROM t WHERE n > 2 GROUP BY 1" }, &seen);
             try testing.expectEqualDeep(Seen{ .answered = 2 }, seen);
+        }
+    }.run);
+}
+
+test "resolve: an aggregate function is refused where sqlite3 refuses it while it looks up names" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const refused = [_][]const u8{
+                "SELECT i FROM t WHERE count(*) > 0",            "SELECT i FROM t WHERE count(*) OR 1", "SELECT 1 WHERE count(*)",               "SELECT sum(count(*)) FROM t",
+                "SELECT sum(max(1, count(*))) FROM t",           "SELECT i FROM t LIMIT count(*)",      "SELECT i FROM t LIMIT 1 OFFSET max(1)", "SELECT count(*) FROM t ORDER BY sum(min(i))",
+                "SELECT count(*) FROM t WHERE 1 OR sum(max(i))", "SELECT i FROM t GROUP BY count(*)",
+            };
+            const answered = [_][]const u8{ "SELECT count(*) FROM t WHERE count(*) OR 1", "SELECT i FROM t ORDER BY i, count(*) OR 1", "SELECT 1 ORDER BY count(*)", "SELECT max(1, count(*), max(i)) FROM t" };
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &refused, &seen);
+            try compare(arena, space, sqlite3, &answered, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = answered.len, .refused = refused.len }, seen);
         }
     }.run);
 }

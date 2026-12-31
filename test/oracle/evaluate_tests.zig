@@ -177,6 +177,7 @@ fn compute(
             switch (source) {
                 .rowid => 0,
                 .column => |index| index,
+                .aggregate => unreachable, // Without `Preparer.aggregates`, there are none.
             }
         ];
         result.* = .{
@@ -204,6 +205,7 @@ pub fn reasonOf(err: Error) ![]const u8 {
         error.WrongArgumentCount => "wrong number of arguments to function ",
         error.HexTooBig => "hex literal too big: ",
         error.UnknownCollation => "no such collation sequence: ",
+        error.MisusedAggregate => "misuse of aggregate",
         error.IntegerOverflow => "integer overflow",
         error.InvalidEscape => "ESCAPE expression must be a single character",
         error.PatternTooLong => "LIKE or GLOB pattern too complex",
