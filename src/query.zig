@@ -5,19 +5,29 @@
 //! each row, only the values that the expressions need are read. If those are all at the start of
 //! the row, the overflow pages of a long value after them are not read either.
 //!
-//! With a `LIMIT`, nothing is read or computed after the last row that it lets through, so a mistake or
-//! damage after that row is not noticed. For the rows that an `OFFSET` skips, only the conditions are
-//! computed.
+//! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
+//! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
+//! are not computed for a row that is already known not to be one of them. If the first term is the
+//! rowid, nothing is sorted: the table is read in that order, or from its last row to its first. The
+//! other terms do not matter then, because no two rows have the same rowid.
 //!
-//! These are refused with `error.Unsupported`: `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, aggregate
-//! functions, `INDEXED BY`, tables that `Database.table` refuses so, files whose text is UTF-16, and
-//! what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in
-//! another order.
+//! If nothing is sorted, nothing is read or computed after the last row that a `LIMIT` lets through, so a
+//! mistake or damage after that row is not noticed. For the rows that an `OFFSET` skips, only the
+//! conditions are computed.
 //!
-//! No index is used, and this can be seen in two ways:
+//! These are refused with `error.Unsupported`: `DISTINCT`, `GROUP BY`, `HAVING`, aggregate functions,
+//! `INDEXED BY`, tables that `Database.table` refuses so, files whose text is UTF-16, and what
+//! `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in another
+//! order.
 //!
-//! * Without an `ORDER BY`, sqlite3 promises no order. If it uses an index, its order can differ, and
-//!   then a `LIMIT` or `OFFSET` can choose other rows.
+//! No index is used, and this can be seen in three ways:
+//!
+//! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
+//!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
+//! * If an index, the primary key of a `WITHOUT ROWID` table, or a condition such as `a = 1` already
+//!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
+//!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
+//!   its first row.
 //! * With an index or the rowid, sqlite3 can skip rows without computing anything from them. Here a
 //!   condition before the one that uses the index is computed for those rows too, and can be refused.
 //!
@@ -44,6 +54,7 @@ const header_reader = @import("header.zig");
 const missingValue = @import("default_value.zig").missingValue;
 const record = @import("record.zig");
 const resolve = @import("resolve.zig");
+const sort = @import("sort.zig");
 const sql_select = @import("sql_select.zig");
 const Storage = @import("storage.zig").Storage;
 const tree_fixture = @import("tree_fixture.zig");
@@ -67,13 +78,21 @@ pub const Statement = struct {
     constant_conditions: []const Expression,
     /// The other conditions between the outer `AND`s of the `WHERE`.
     row_conditions: []const Expression,
+    /// What the rows are sorted by. Empty if they are given in the order in which they are read.
+    keys: []const Expression,
+    /// How to compare each of `keys`.
+    key_terms: []const sort.Term,
+    /// Whether the table is read from its last row to its first.
+    is_backward: bool,
     /// One for each column of the result.
     columns: []const Expression,
     /// How many values the expressions need from a row.
     value_count: usize,
     /// What `row_conditions` need.
     condition_needs: Needs,
-    /// What `columns` need besides that.
+    /// What `keys` need besides that.
+    key_needs: Needs,
+    /// What `columns` need besides those.
     column_needs: Needs,
     limit: ?Limit,
 
@@ -95,9 +114,7 @@ pub const Statement = struct {
         var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
         const select = try reader.next() orelse return error.NotOneStatement;
         if (try reader.next() != null) return error.NotOneStatement;
-        const is_supported = !select.is_distinct and select.group_by.len == 0 and select.having == null and
-            select.order_by.len == 0;
-        if (!is_supported) return error.Unsupported;
+        if (select.is_distinct or select.group_by.len > 0 or select.having != null) return error.Unsupported;
 
         const query = try resolve.resolve(arena, &select, entries);
         const definition = if (query.table) |table| table.definition else null;
@@ -117,6 +134,21 @@ pub const Statement = struct {
             try (if (prepared.is_constant) &constant_conditions else &row_conditions).append(arena, prepared.expression);
         }
         const condition_value_count = preparer.columns.items.len;
+
+        const starts_with_rowid = query.order_by.len > 0 and isRowid(&query.order_by[0].expression);
+        // Without a table, there is only one row.
+        const is_sorted = query.order_by.len > 0 and query.table != null and !starts_with_rowid;
+        // A term that is not computed can still have a mistake, but no value is read for it.
+        var unused: evaluate.Preparer = .{ .arena = arena, .definition = definition };
+        const keys = try arena.alloc(Expression, query.order_by.len);
+        const key_terms = try arena.alloc(sort.Term, query.order_by.len);
+        for (keys, key_terms, query.order_by) |*key, *term, *resolved| {
+            const prepared = try (if (is_sorted) &preparer else &unused).prepareTerm(&resolved.expression, is_sorted);
+            key.* = prepared.expression;
+            term.* = .{ .collation = prepared.collation, .is_descending = resolved.is_descending, .nulls = resolved.nulls };
+        }
+        const key_value_count = preparer.columns.items.len;
+
         const columns = try arena.alloc(Expression, query.columns.len);
         for (columns, query.columns) |*prepared, *column| prepared.* = try preparer.prepare(&column.expression);
         const limit: ?Limit = if (query.limit) |*limit| .{
@@ -126,15 +158,20 @@ pub const Statement = struct {
 
         const sources = preparer.columns.items;
         const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
-        const column_needs: Needs = try .init(arena, definition, sources, condition_value_count, sources.len);
+        const key_needs: Needs = try .init(arena, definition, sources, condition_value_count, key_value_count);
+        const column_needs: Needs = try .init(arena, definition, sources, key_value_count, sources.len);
         return .{
             .arena = arena_state,
             .table = if (query.table) |table| table.entry else null,
             .constant_conditions = constant_conditions.items,
             .row_conditions = row_conditions.items,
+            .keys = if (is_sorted) keys else &.{},
+            .key_terms = if (is_sorted) key_terms else &.{},
+            .is_backward = starts_with_rowid and query.order_by[0].is_descending,
             .columns = columns,
             .value_count = sources.len,
             .condition_needs = condition_needs,
+            .key_needs = key_needs,
             .column_needs = column_needs,
             .limit = limit,
         };
@@ -146,11 +183,16 @@ pub const Statement = struct {
         self.* = undefined;
     }
 
+    /// As in sqlite3, a `COLLATE` does not matter, but a `+` makes it another expression.
+    fn isRowid(expression: *const resolve.Expression) bool {
+        const inner = resolve.withoutCollate(expression);
+        return inner.* == .name and inner.name == .rowid;
+    }
+
     /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
-    /// for them too.
+    /// and an alias for them too.
     fn splitCondition(arena: Allocator, conditions: *std.ArrayList(*const resolve.Expression), condition: *const resolve.Expression) Allocator.Error!void {
-        var inner = condition;
-        while (inner.* == .collate) inner = inner.collate.operand;
+        const inner = resolve.withoutCollate(condition);
         if (inner.* != .binary or inner.binary.operator != .@"and") return conditions.append(arena, condition);
         try splitCondition(arena, conditions, inner.binary.left);
         try splitCondition(arena, conditions, inner.binary.right);
@@ -240,6 +282,8 @@ pub const Rows = struct {
     cursor: ?Cursor,
     /// Owns the values of the current row, and what was needed to compute them.
     arena: std.heap.ArenaAllocator,
+    /// Holds the rows if they are sorted. It is there from the first `next` on.
+    sorter: ?sort.Sorter = null,
     state: State = .start,
     /// How many more rows to give. null if there is no limit.
     remaining: ?u64 = null,
@@ -248,7 +292,7 @@ pub const Rows = struct {
 
     const State = union(enum) {
         start,
-        /// At a row, or right after it.
+        /// At a row, or right after it. If the rows are sorted, all of them were read.
         row,
         /// There are no more rows.
         end,
@@ -270,6 +314,7 @@ pub const Rows = struct {
     /// also releases the lock. Call it before `Database.close`.
     pub fn deinit(self: *Rows) void {
         if (self.cursor) |*cursor| cursor.deinit();
+        if (self.sorter) |*sorter| sorter.deinit();
         self.arena.deinit();
         self.statement.deinit();
         self.* = undefined;
@@ -282,7 +327,7 @@ pub const Rows = struct {
 
     /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns.
     /// Returns null when there are no more, or when the `LIMIT` lets no more through. The values can be
-    /// used until `next` or `deinit` is called.
+    /// used until `next` or `deinit` is called. If the rows are sorted, the first call reads all of them.
     ///
     /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
     /// again gives the same error.
@@ -303,16 +348,48 @@ pub const Rows = struct {
                 if (self.statement.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
                 if (!try areTrue(arena, self.statement.constant_conditions, &.{})) return null;
+                if (self.statement.keys.len > 0) try self.sortRows();
             },
             .row => if (self.remaining == 0) return null,
             .end => return null,
             .failed => |err| return err,
         }
-        while (try self.advance()) if (try self.readRow()) |row| {
-            if (self.remaining) |*remaining| remaining.* -= 1;
-            return row;
-        };
+        const row = try self.takeRow() orelse return null;
+        if (self.remaining) |*remaining| remaining.* -= 1;
+        return row;
+    }
+
+    fn takeRow(self: *Rows) Error!?[]const Value {
+        if (self.sorter) |*sorter| {
+            const columns = sorter.next() orelse return null;
+            self.resetArena();
+            return try toValues(self.arena.allocator(), columns);
+        }
+        while (try self.advance()) if (try self.readRow()) |row| return row;
         return null;
+    }
+
+    /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
+    fn sortRows(self: *Rows) Error!void {
+        const statement = &self.statement;
+        // Both come from an `i64`, so the sum fits. More rows than a `usize` can count are never held.
+        const limit = if (self.remaining) |count| std.math.cast(usize, count + self.to_skip) else null;
+        self.sorter = .init(self.arena.child_allocator, statement.key_terms, limit);
+        const sorter = &self.sorter.?;
+        while (try self.advance()) {
+            const values = try self.readConditions() orelse continue;
+            const arena = self.arena.allocator();
+            try self.readNeeds(&statement.key_needs, values);
+            const keys = try compute(arena, statement.keys, values);
+            // As in sqlite3, the columns are not computed for a row that is left out.
+            if (!sorter.accepts(keys)) continue;
+            try self.readNeeds(&statement.column_needs, values);
+            try sorter.add(keys, try compute(arena, statement.columns, values));
+        }
+        // Nothing of the rows that were read is needed any more.
+        _ = self.arena.reset(.free_all);
+        sorter.finish();
+        while (self.to_skip > 0) : (self.to_skip -= 1) if (sorter.next() == null) break;
     }
 
     fn startLimit(self: *Rows, arena: Allocator, limit: *const Statement.Limit) Error!void {
@@ -335,31 +412,56 @@ pub const Rows = struct {
         };
     }
 
-    /// Moves to the next row of the table. Without a table, there is one row that has no values.
+    /// Moves to the next row to read. Without a table, there is one row that has no values.
     fn advance(self: *Rows) Cursor.Error!bool {
         const is_first = self.state == .start;
         self.state = .row;
         const cursor = if (self.cursor) |*cursor| cursor else return is_first;
+        if (self.statement.is_backward) return if (is_first) cursor.last() else cursor.previous();
         return if (is_first) cursor.first() else cursor.next();
     }
 
     /// Computes the columns for the current row of the table. Returns null if a condition is not true, or
     /// if the `OFFSET` skips the row.
     fn readRow(self: *Rows) Error!?[]const Value {
-        _ = self.arena.reset(.{ .retain_with_limit = retained_size }); // It can still be used even if nothing could be retained.
-        const arena = self.arena.allocator();
-        const statement = &self.statement;
-        const values = try arena.alloc(record.Value, statement.value_count);
-        if (self.cursor) |*cursor| try statement.condition_needs.read(arena, cursor, values);
-        if (!try areTrue(arena, statement.row_conditions, values)) return null;
+        const values = try self.readConditions() orelse return null;
         if (self.to_skip > 0) {
             self.to_skip -= 1;
             return null;
         }
         // Only now, so that a long value is not read for a row that is left out.
-        if (self.cursor) |*cursor| try statement.column_needs.read(arena, cursor, values);
-        const row = try arena.alloc(Value, statement.columns.len);
-        for (row, statement.columns) |*value, *column| value.* = .fromRecord(try evaluate.evaluate(arena, column, values), .utf8);
+        try self.readNeeds(&self.statement.column_needs, values);
+        const arena = self.arena.allocator();
+        return try toValues(arena, try compute(arena, self.statement.columns, values));
+    }
+
+    /// Forgets the previous row. Returns room for the values of the current one, with those that the conditions
+    /// need. Returns null if a condition is not true.
+    fn readConditions(self: *Rows) Error!?[]record.Value {
+        self.resetArena();
+        const arena = self.arena.allocator();
+        const values = try arena.alloc(record.Value, self.statement.value_count);
+        try self.readNeeds(&self.statement.condition_needs, values);
+        return if (try areTrue(arena, self.statement.row_conditions, values)) values else null;
+    }
+
+    fn readNeeds(self: *Rows, needs: *const Needs, values: []record.Value) Cursor.Error!void {
+        if (self.cursor) |*cursor| try needs.read(self.arena.allocator(), cursor, values);
+    }
+
+    fn resetArena(self: *Rows) void {
+        _ = self.arena.reset(.{ .retain_with_limit = retained_size }); // It can still be used even if nothing could be retained.
+    }
+
+    fn compute(arena: Allocator, expressions: []const Expression, values: []const record.Value) evaluate.Error![]const record.Value {
+        const results = try arena.alloc(record.Value, expressions.len);
+        for (results, expressions) |*result, *expression| result.* = try evaluate.evaluate(arena, expression, values);
+        return results;
+    }
+
+    fn toValues(arena: Allocator, columns: []const record.Value) Allocator.Error![]const Value {
+        const row = try arena.alloc(Value, columns.len);
+        for (row, columns) |*value, column| value.* = .fromRecord(column, .utf8);
         return row;
     }
 
@@ -493,10 +595,10 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT DISTINCT a FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",           "SELECT a FROM t ORDER BY a", "SELECT a FROM t LIMIT count(*)",
-            "SELECT count(*) FROM t",   "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",            "SELECT 1 FROM t JOIN u",     "SELECT (SELECT 1)",
-            "SELECT 1 UNION SELECT 2",  "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",        "INSERT INTO t VALUES (1)",   "SELECT a -> 1 FROM t",
-            "SELECT a FROM t WHERE ?1", "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY a LIMIT 1",
+            "SELECT DISTINCT a FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",        "SELECT count(*) FROM t ORDER BY 1", "SELECT a FROM t LIMIT count(*)",
+            "SELECT count(*) FROM t",   "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",         "SELECT 1 FROM t JOIN u",            "SELECT (SELECT 1)",
+            "SELECT 1 UNION SELECT 2",  "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",     "INSERT INTO t VALUES (1)",          "SELECT a -> 1 FROM t",
+            "SELECT a FROM t WHERE ?1", "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)",
         } },
         .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
         .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },
@@ -636,6 +738,114 @@ test "query: LIMIT stops before a later mistake, and OFFSET does not compute the
     // The condition is computed for a skipped row too.
     try expectFailure(error.IntegerOverflow, db, "SELECT a FROM t WHERE abs(a) = 0 LIMIT 1");
     try expectFailure(error.IntegerOverflow, db, "SELECT a FROM t WHERE abs(a) LIMIT 1 OFFSET 1");
+}
+
+test "query: ORDER BY sorts by expressions, names, and numbers of columns" {
+    var fixture: Fixture = undefined;
+    // NULL, 2, `b`, `A`, and 1.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a COLLATE nocase)",
+        .node = .{ .rows = &.{ "\x03\x00\x00", "\x03\x00\x01\x02", "\x03\x00\x0fb", "\x03\x00\x0fA", "\x03\x00\x09" } },
+    }, .{ .sql = "CREATE TABLE u(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, []const i64 }{
+        .{ "ORDER BY a", &.{ 1, 5, 2, 4, 3 } },
+        .{ "ORDER BY a DESC", &.{ 3, 4, 2, 5, 1 } },
+        .{ "ORDER BY a NULLS LAST", &.{ 5, 2, 4, 3, 1 } },
+        .{ "ORDER BY a DESC NULLS FIRST", &.{ 1, 3, 4, 2, 5 } },
+        .{ "ORDER BY typeof(a) DESC, 1 DESC", &.{ 4, 3, 1, 5, 2 } },
+        .{ "ORDER BY z COLLATE binary", &.{ 5, 4, 3, 2, 1 } },
+        .{ "ORDER BY abs(id - 3), id", &.{ 3, 2, 4, 1, 5 } },
+        // Without a term that tells them apart, the rows stay in the order of the table.
+        .{ "ORDER BY 1 + 0 DESC", &.{ 1, 2, 3, 4, 5 } },
+        .{ "WHERE id <> 2 ORDER BY a", &.{ 1, 5, 4, 3 } },
+        .{ "ORDER BY a LIMIT 2", &.{ 1, 5 } },
+        .{ "ORDER BY a LIMIT 2 OFFSET 2", &.{ 2, 4 } },
+        .{ "ORDER BY a LIMIT 9 OFFSET 4", &.{3} },
+        .{ "ORDER BY a LIMIT 1 OFFSET 5", &.{} },
+        .{ "ORDER BY a LIMIT -1 OFFSET 3", &.{ 4, 3 } },
+        .{ "ORDER BY a LIMIT 9223372036854775807 OFFSET 9223372036854775807", &.{} },
+        // The table is read in this order.
+        .{ "ORDER BY id", &.{ 1, 2, 3, 4, 5 } },
+        .{ "ORDER BY rowid DESC, a", &.{ 5, 4, 3, 2, 1 } },
+        .{ "ORDER BY id COLLATE nocase DESC LIMIT 2 OFFSET 1", &.{ 4, 3 } },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        var expected: [5][2]Value = undefined;
+        var rows: [5][]const Value = undefined;
+        for (case[1], 0..) |id, i| {
+            expected[i] = .{ .{ .integer = id }, .{ .integer = -id } };
+            rows[i] = &expected[i];
+        }
+        try expectRows(rows[0..case[1].len], db, try std.fmt.bufPrint(&sql, "SELECT id, -id AS z FROM t {s}", .{case[0]}));
+    }
+    // Only the term `z` itself has the collation that is written for the column of the result.
+    try expectRows(&.{ &.{textValue("A")}, &.{textValue("b")} }, db, "SELECT a COLLATE nocase AS z FROM t WHERE id IN (3, 4) ORDER BY z");
+    try expectRows(&.{ &.{textValue("b")}, &.{textValue("A")} }, db, "SELECT a COLLATE nocase AS z FROM t WHERE id IN (3, 4) ORDER BY substr(z, 1) < 'a', +z");
+    // The values of a sorted row are its own, and not those of the row that was read last.
+    try expectRows(&.{ &.{textValue("A")}, &.{textValue("b")} }, db, "SELECT a FROM t WHERE a > 'a' OR a = 'a' ORDER BY a");
+    try expectRows(&.{}, db, "SELECT a FROM u ORDER BY a LIMIT 0");
+    try expectFailure(error.Corrupt, db, "SELECT a FROM u ORDER BY a");
+}
+
+test "query: a mistake in or beside an ORDER BY is found only in what is computed" {
+    var fixture: Fixture = undefined;
+    // 1, the smallest integer, and 0.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(a)",
+        .node = .{ .rows = &.{ "\x02\x09", "\x02\x06\x80\x00\x00\x00\x00\x00\x00\x00", "\x02\x08" } },
+    }, .{ .sql = "CREATE TABLE u(a, b COLLATE nope)" } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // All rows are computed before the first one is given.
+    try expectFailure(error.IntegerOverflow, db, "SELECT abs(a) FROM t ORDER BY -rowid");
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t ORDER BY abs(a) LIMIT 1");
+    // With a limit, the second row is computed only if it can be one of the first.
+    try expectRows(&.{&.{.{ .integer = 1 }}}, db, "SELECT abs(a) FROM t ORDER BY +rowid LIMIT 1");
+    try expectFailure(error.IntegerOverflow, db, "SELECT abs(a) FROM t ORDER BY +rowid LIMIT 1 OFFSET 1");
+    try expectFailure(error.IntegerOverflow, db, "SELECT abs(a) FROM t ORDER BY a LIMIT 1");
+    // Nothing is sorted by the rowid, so the rows before the mistake are given, and the other terms are not computed.
+    try expectRows(&.{&.{.{ .integer = 0 }}}, db, "SELECT abs(a) FROM t ORDER BY rowid DESC, abs(a) LIMIT 1");
+    try expectRows(&.{&.{.{ .integer = 1 }}}, db, "SELECT 1 ORDER BY " ++ failing ++ ", 0x10000000000000000");
+    try expectRows(&.{}, db, "SELECT 1 FROM u ORDER BY rowid, 0x10000000000000000");
+    try expectRows(&.{}, db, "SELECT 1 FROM u ORDER BY " ++ failing);
+    try expectRows(&.{}, db, "SELECT 1 FROM t ORDER BY " ++ failing ++ " LIMIT 0");
+    for ([_]struct { Database.QueryError, []const u8 }{
+        .{ error.HexTooBig, "SELECT 1 FROM u ORDER BY 0x10000000000000000" },
+        .{ error.UnknownCollation, "SELECT 1 FROM u ORDER BY b" },
+        .{ error.UnknownCollation, "SELECT 1 FROM u ORDER BY rowid, a COLLATE nope" },
+        .{ error.UnknownCollation, "SELECT 1 ORDER BY 1 COLLATE nope" },
+        .{ error.UnknownFunction, "SELECT 1 FROM u ORDER BY rowid, nope(1)" },
+        .{ error.UnknownColumn, "SELECT 1 FROM u ORDER BY nope" },
+        .{ error.OutOfRange, "SELECT 1 FROM u ORDER BY 2" },
+    }) |case| {
+        errdefer std.debug.print("sql: {s}\n", .{case[1]});
+        try testing.expectError(case[0], db.query(case[1]));
+    }
+}
+
+fn readSorted(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "SELECT s || '!' FROM t ORDER BY s COLLATE nocase, -rowid", &.{ "A!", "b!", "C!" } },
+        .{ "SELECT s || '!' FROM t ORDER BY s COLLATE nocase LIMIT 1 OFFSET 1", &.{"b!"} },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |text| try testing.expectEqualStrings(text, (try rows.next()).?[0].text.bytes);
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: running out of memory while sorting is reported without a leak" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0fC", "\x02\x0fb", "\x02\x0fA" } } }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readSorted, .{fixture.file});
 }
 
 fn readLimited(gpa: Allocator, file: Storage) !void {

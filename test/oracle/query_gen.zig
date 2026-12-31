@@ -6,8 +6,13 @@
 //! In a `WHERE`, nothing is refused for the values of a row. sqlite3 can skip a row with an index before it computes the other conditions, so
 //! whether it refuses such a statement depends on how it searches. In the columns of the result, both compute the same rows.
 //!
-//! With a `LIMIT`, the answer depends on the order of the rows. sqlite3 keeps the order of the table only if it uses neither an index nor the
-//! rowid to search. So such a statement always has a `NOT INDEXED`, and a `+` before each condition.
+//! sqlite3 promises no order for rows that are equal in all terms of an `ORDER BY`, so each one ends with the primary key.
+//!
+//! With a `LIMIT` but no `ORDER BY`, the answer depends on the order of the rows. sqlite3 keeps the order of the table only if it uses neither an
+//! index nor the rowid to search. So such a statement always has a `NOT INDEXED`, and a `+` before each condition.
+//!
+//! With both a `LIMIT` and an `ORDER BY`, nothing is refused for the values of a row. sqlite3 does not compute the columns of every row then, and
+//! which ones it does depends on how it searches, and on whether the statement is alone or part of an `INSERT`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +32,8 @@ pub const Query = struct {
     /// How many values each row has, if sqlite3 does not refuse the statement.
     column_count: usize,
     has_limit: bool = false,
+    /// Whether the statement has an `ORDER BY` that leaves only one possible order.
+    is_ordered: bool = false,
 };
 
 pub const Script = struct {
@@ -59,6 +66,8 @@ const Table = struct {
     /// As they are written in SQL, with their quotes.
     columns: []const []const u8,
     has_rowid: bool,
+    /// The primary key, or the rowid. No two rows have the same values in these.
+    key: []const []const u8,
     /// Some of the values that were put in, as literals. Conditions compare with them, so that they are true for some rows.
     literals: []const []const u8,
 };
@@ -78,6 +87,10 @@ const limits = [_][]const u8{ "1", "2", "3", "5", "10", "0", "-1", "'2'", "4.0",
 const offsets = [_][]const u8{ "0", "1", "2", "4", "7", "-5", "'1'", "2.0", "3 - 1", "false", "-0.0", "+'3'", "9223372036854775807" };
 /// sqlite3 refuses these when it computes them.
 const bad_limits = [_][]const u8{ "1.5", "NULL", "'x'", "''", "x'31'", "'2x'", "9e999", "1 / 0", "9223372036854775808" };
+const order_collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE RTRIM", " COLLATE binary" };
+const directions = [_][]const u8{ "", "", " ASC", " DESC", " DESC", " NULLS FIRST", " NULLS LAST", " ASC NULLS LAST", " DESC NULLS FIRST", " DESC NULLS LAST" };
+/// sqlite3 refuses these, wherever they are in an `ORDER BY`.
+const bad_terms = [_][]const u8{ "0", "99", "-1", "+(99)", "nope", "nope(1)", "1 COLLATE nope", "k COLLATE nope" };
 /// These go into the tables besides the cells that `Expressions` makes.
 const more_cells = [_]Value{
     .{ .text = "é" },
@@ -102,6 +115,8 @@ const Mistake = union(enum) {
     unknown_table,
     /// The value of the `LIMIT` or `OFFSET` is not an integer.
     limit,
+    /// A term of the `ORDER BY` is one of `bad_terms`.
+    order,
 };
 
 const Builder = struct {
@@ -130,10 +145,12 @@ const Builder = struct {
             const is_alias = key == .integer and std.mem.eql(u8, column, "k");
             if (is_alias) try out.writeAll("k INTEGER PRIMARY KEY") else try out.print("{s} {s}{s}", .{ column, self.pick(&types), self.pick(&collations) });
         }
+        var key_columns: []const []const u8 = &.{"rowid"};
         if (key == .without_rowid) {
             const other = columns[self.below(created)];
             const has_two = !std.mem.eql(u8, other, "k") and self.chance(1, 2);
             try out.print(", PRIMARY KEY({s}{s}k{s})", .{ if (has_two) other else "", if (has_two) ", " else "", self.pick(&.{ "", " DESC" }) });
+            key_columns = try self.arena.dupe([]const u8, if (has_two) &.{ other, "k" } else &.{"k"});
         }
         try out.print("){s};\n", .{if (key == .without_rowid) " WITHOUT ROWID" else ""});
 
@@ -170,7 +187,7 @@ const Builder = struct {
             if (self.chance(1, 5)) try out.print(" WHERE {s}{s}", .{ self.pick(columns), self.pick(&.{ " IS NOT NULL", " > 0", " = 'abc'" }) });
             try out.writeAll(";\n");
         }
-        return .{ .name = name, .columns = columns, .has_rowid = key != .without_rowid, .literals = literals.items };
+        return .{ .name = name, .columns = columns, .has_rowid = key != .without_rowid, .key = key_columns, .literals = literals.items };
     }
 
     fn cell(self: *Builder) Value {
@@ -196,15 +213,20 @@ const Builder = struct {
     fn query(self: *Builder, tables: []const Table) !Query {
         if (self.chance(1, 12)) return self.queryWithoutTable();
         const from = &tables[self.below(tables.len)];
-        const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(9)) {
+        if (self.chance(1, 10)) return self.queryOfAlias(from);
+        const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(10)) {
             0 => .unknown_column,
             1 => .unknown_table,
             2, 3, 4 => .{ .expression = .computed },
             5 => .limit,
+            6 => .order,
             else => .{ .expression = self.random.enumValue(Expressions.Trouble) },
         };
 
         const has_limit = mistake == .limit or self.chance(1, 3);
+        const can_fail_later = mistake == .expression and mistake.expression == .computed;
+        const is_ordered = mistake == .order or (self.chance(1, 2) and !(has_limit and can_fail_later));
+        const is_pinned = has_limit and !is_ordered;
 
         // The table can have another name in the statement, and then the first one is not known.
         const alias: ?[]const u8 = if (self.chance(1, 3)) self.pick(&.{ "x", "\"an alias\"" }) else null;
@@ -244,7 +266,9 @@ const Builder = struct {
                 2...4 => try out.writeAll(self.pick(names.items)),
                 5...6 => {
                     const given = try self.format("z{d}", .{i});
-                    try out.print("{s} AS {s}", .{ try self.expressions.source(), given });
+                    // What is around the alias does not see a `COLLATE` in there. Above a constant that is refused, it would be computed early.
+                    const collation = if (self.expressions.trouble == .computed) "" else self.pick(&order_collations);
+                    try out.print("({s}){s} AS {s}", .{ try self.expressions.source(), collation, given });
                     try aliases.append(self.arena, given);
                 },
                 else => try out.writeAll(try self.expressions.source()),
@@ -258,7 +282,7 @@ const Builder = struct {
 
         try out.print(" FROM {s}{s}", .{ self.pick(&.{ "", "", "main." }), if (mistake == .unknown_table) "nope" else from.name });
         if (alias) |given| try out.print(" AS {s}", .{given});
-        if (has_limit or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
+        if (is_pinned or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
 
         // From here on, nothing is refused for the values of a row.
         if (self.expressions.trouble == .computed) {
@@ -271,13 +295,34 @@ const Builder = struct {
         const condition_count = self.below(4);
         for (0..condition_count) |i| {
             try out.writeAll(if (i == 0) " WHERE " else " AND ");
-            if (has_limit) try out.writeAll("+(");
+            if (is_pinned) try out.writeAll("+(");
             try self.condition(out, names.items, from.literals);
-            if (has_limit) try out.writeAll(")");
+            if (is_pinned) try out.writeAll(")");
         }
         if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
+        if (is_ordered) {
+            const has_expressions = mistake == .expression and self.expressions.trouble == .none;
+            try out.writeAll(" ORDER BY ");
+            const count = self.below(4);
+            const bad_place = if (mistake == .order) self.below(count + 1) else null;
+            for (0..count + 1) |i| {
+                if (i == bad_place) try out.print("{s}{s}, ", .{ self.pick(&bad_terms), self.pick(&directions) });
+                if (i < count) try out.print("{s}{s}{s}, ", .{ try self.orderValue(names.items, column_count, has_expressions), self.pick(&order_collations), self.pick(&directions) });
+            }
+            for (from.key, 0..) |column, i| try out.print("{s}{s}{s}", .{ if (i == 0) "" else ", ", column, self.pick(&directions) });
+        }
         if (has_limit) try self.limit(out, mistake == .limit);
-        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit };
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered };
+    }
+
+    /// Makes what comes before a `COLLATE` in a term of an `ORDER BY`.
+    fn orderValue(self: *Builder, names: []const []const u8, column_count: usize, has_expressions: bool) ![]const u8 {
+        return switch (self.below(6)) {
+            0, 1, 2 => self.pick(names),
+            3 => self.format("{d}", .{1 + self.below(column_count)}),
+            // If this is only a number with signs, it is that of a column too, and can be out of range.
+            else => if (has_expressions) self.format("({s})", .{try self.expressions.source()}) else self.pick(names),
+        };
     }
 
     /// Writes a `LIMIT` in one of its three forms. If `is_bad`, one of its values is not an integer.
@@ -317,6 +362,30 @@ const Builder = struct {
         }
     }
 
+    /// Makes a statement that sorts by a name for a column with a `COLLATE`. Where that name is in the term decides which collation counts.
+    /// Nothing leaves out rows or comes before the term, so that a wrong collation shows in the order.
+    fn queryOfAlias(self: *Builder, from: *const Table) !Query {
+        const written = self.pick(&.{ " COLLATE nocase", " COLLATE NOCASE", " COLLATE rtrim", " COLLATE binary" });
+        const other = self.pick(&order_collations);
+        const term = switch (self.below(8)) {
+            0 => "z",
+            1 => "+z",
+            2 => "CAST(z AS TEXT)",
+            3 => "z || ''",
+            4 => "substr(z, 1)",
+            5 => "CASE WHEN 1 THEN z END",
+            6 => try self.format("z || (''{s})", .{other}),
+            else => try self.format("(''{s}) || z", .{other}),
+        };
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        try out.print("SELECT {s}{s} AS z, {s} FROM {s} ORDER BY {s}{s}", .{ self.pick(from.columns), written, from.key[0], from.name, term, self.pick(&directions) });
+        for (from.key) |column| try out.print(", {s}", .{column});
+        const has_limit = self.chance(1, 3);
+        if (has_limit) try self.limit(out, false);
+        return .{ .sql = sql.written(), .column_count = 2, .has_limit = has_limit, .is_ordered = true };
+    }
+
     /// Makes a statement whose values are all constants. It gives one row at most.
     fn queryWithoutTable(self: *Builder) !Query {
         self.expressions.columns = &.{ "1", "-2.5", "'abc'", "NULL", "x'31'" };
@@ -327,9 +396,12 @@ const Builder = struct {
         const column_count = 1 + self.below(3);
         for (0..column_count) |i| try sql.writer.print("{s}{s}", .{ if (i == 0) "SELECT " else ", ", try self.expressions.source() });
         if (self.chance(1, 2)) try sql.writer.print(" WHERE {s}", .{try self.expressions.source()});
+        // There is nothing to sort, so sqlite3 does not even refuse a number that is too big here.
+        const is_ordered = self.chance(1, 3);
+        if (is_ordered) try sql.writer.print(" ORDER BY {d}{s}, coalesce({s}, 1)", .{ 1 + self.below(column_count), self.pick(&directions), try self.expressions.source() });
         const has_limit = self.chance(1, 3);
         if (has_limit) try self.limit(&sql.writer, false);
-        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit };
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered };
     }
 
     fn format(self: *Builder, comptime text: []const u8, args: anytype) ![]const u8 {

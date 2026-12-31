@@ -106,6 +106,7 @@ fn writeTerm(out: *Io.Writer, term: *const resolve.Expression) !void {
     while (true) switch (inner.*) {
         .collate => |collate| inner = collate.operand,
         .unary => |unary| inner = unary.operand,
+        .name => inner = if (inner.name == .alias) inner.name.alias else return term.format(out),
         .number => return out.writeAll("NULL"),
         else => return term.format(out),
     };

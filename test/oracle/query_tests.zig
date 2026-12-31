@@ -59,6 +59,7 @@ fn reasonOf(err: Error) ![]const u8 {
         error.Syntax => "syntax error",
         error.Unreadable => "unrecognized token",
         error.DatatypeMismatch => "datatype mismatch",
+        error.OutOfRange => " ORDER BY term out of range - should be between 1 and ",
         error.Unsupported => "",
         else => evaluate_tests.reasonOf(switch (err) {
             inline error.UnknownFunction,
@@ -136,14 +137,19 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database
 }
 
 /// The rows as text, in the order of the text.
-fn sorted(arena: Allocator, rows: []const []const statements.Value) ![]const []const u8 {
-    const lines = try arena.alloc([]const u8, rows.len);
-    for (lines, rows) |*line, row| line.* = try formatRow(arena, row);
+fn sorted(arena: Allocator, rows: []const []const statements.Value) ![][]const u8 {
+    const lines = try formatRows(arena, rows);
     std.mem.sortUnstable([]const u8, lines, {}, struct {
         fn isBefore(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
     }.isBefore);
+    return lines;
+}
+
+fn formatRows(arena: Allocator, rows: []const []const statements.Value) ![][]const u8 {
+    const lines = try arena.alloc([]const u8, rows.len);
+    for (lines, rows) |*line, row| line.* = try formatRow(arena, row);
     return lines;
 }
 
@@ -279,11 +285,11 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT DISTINCT s FROM t",       "SELECT s FROM t GROUP BY s",         "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
-                "SELECT s FROM t ORDER BY s",     "SELECT s FROM t ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",   "SELECT 1 ORDER BY 1",
-                "SELECT 1 FROM t, k",             "SELECT 1 FROM t JOIN k",             "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
-                "SELECT (SELECT 1)",              "SELECT 1 FROM (SELECT 2)",           "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",             "SELECT a FROM computed",             "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT DISTINCT s FROM t",          "SELECT s FROM t GROUP BY s",                    "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
+                "SELECT count(*) FROM t ORDER BY 1", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",   "SELECT 1 ORDER BY count(*)",
+                "SELECT 1 FROM t, k",                "SELECT 1 FROM t JOIN k",                        "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",                 "SELECT 1 FROM (SELECT 2)",                      "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",                "SELECT a FROM computed",                        "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
                 "SELECT count(*) OVER () FROM t",
             };
             for (sources) |sql| {
@@ -411,6 +417,355 @@ test "query: with a LIMIT, a big table is read only as far as needed" {
                 errdefer std.debug.print("reads: {d}\n", .{reads});
                 try testing.expect(if (case[1]) reads > 1000 else reads < 20);
                 _ = try compare(arena, space, sqlite3, "big.db", opened.db, &.{case[0]}, .same);
+            }
+        }
+    }.run);
+}
+
+const ordered_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, x, c TEXT COLLATE NOCASE, r REAL);
+    \\INSERT INTO t VALUES (-4, x'00', 'b', 2), (1, 'b', 'B', NULL), (2, 'a', 'a', -1.5), (3, NULL, 'C', 2), (5, 7, 'A ', 1e300);
+    \\CREATE TABLE k(v, a TEXT, b INT, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    \\INSERT INTO k VALUES (1, 'x', 2), ('two', 'y', 1), (NULL, 'z', 1);
+    \\CREATE TABLE empty(a);
+    \\CREATE TABLE third(id INTEGER PRIMARY KEY, a, b);
+    \\INSERT INTO third VALUES (1, 1, 5), (2, 2, 4), (3, -9223372036854775808, 3), (4, 4, 2), (5, 5, 1);
+;
+
+test "query: ORDER BY has the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "ordered.db", ordered_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "ordered.db");
+            defer opened.deinit();
+            const known = [_]struct { []const u8, []const i64 }{
+                // NULL, numbers, text, and blobs.
+                .{ "ORDER BY x, id", &.{ 3, 5, 2, 1, -4 } },
+                .{ "ORDER BY x DESC, id", &.{ -4, 1, 2, 5, 3 } },
+                .{ "ORDER BY x DESC NULLS FIRST, id", &.{ 3, -4, 1, 2, 5 } },
+                .{ "ORDER BY x ASC NULLS LAST, id", &.{ 5, 2, 1, -4, 3 } },
+                // The collation of the column, unless another one is written.
+                .{ "ORDER BY c, id", &.{ 2, 5, -4, 1, 3 } },
+                .{ "ORDER BY c COLLATE BINARY, id", &.{ 5, 1, 3, 2, -4 } },
+                .{ "ORDER BY c COLLATE rtrim DESC, id", &.{ -4, 2, 3, 1, 5 } },
+                .{ "ORDER BY +c, id DESC", &.{ 2, 5, 1, -4, 3 } },
+                .{ "ORDER BY c || '', id", &.{ 5, 1, 3, 2, -4 } },
+                // Expressions, names, and numbers of columns.
+                .{ "ORDER BY abs(id), id", &.{ 1, 2, 3, -4, 5 } },
+                .{ "ORDER BY 2 DESC, 1", &.{ 5, -4, 3, 2, 1 } },
+                .{ "ORDER BY z NULLS LAST, 1 DESC", &.{ 2, 3, -4, 5, 1 } },
+                .{ "ORDER BY z + 0 IS NULL DESC, id", &.{ 1, -4, 2, 3, 5 } },
+                .{ "ORDER BY 1 + 1, id DESC", &.{ 5, 3, 2, 1, -4 } },
+                .{ "ORDER BY id", &.{ -4, 1, 2, 3, 5 } },
+                .{ "ORDER BY rowid DESC", &.{ 5, 3, 2, 1, -4 } },
+                .{ "ORDER BY -id", &.{ 5, 3, 2, 1, -4 } },
+                .{ "WHERE r > 0 ORDER BY c DESC, id", &.{ 3, -4, 5 } },
+                .{ "ORDER BY x, id LIMIT 2", &.{ 3, 5 } },
+                .{ "ORDER BY x, id LIMIT 2 OFFSET 2", &.{ 2, 1 } },
+                .{ "ORDER BY x, id LIMIT 9 OFFSET 4", &.{-4} },
+                .{ "ORDER BY x, id LIMIT -1 OFFSET 3", &.{ 1, -4 } },
+                .{ "ORDER BY x, id LIMIT 0", &.{} },
+                .{ "ORDER BY id DESC LIMIT 1, 2", &.{ 3, 2 } },
+                .{ "ORDER BY x, id LIMIT 9223372036854775807 OFFSET 1", &.{ 5, 2, 1, -4 } },
+            };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for (known) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id, r AS z, * FROM t {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try sources.append(arena, sql);
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqual(case[1].len, outcome.rows.len);
+                for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+            }
+            try sources.appendSlice(arena, &.{
+                "SELECT * FROM k ORDER BY a DESC",       "SELECT a FROM k ORDER BY b, a",                      "SELECT a FROM k ORDER BY b DESC, a DESC LIMIT 2", "SELECT v FROM k ORDER BY v NULLS LAST",
+                "SELECT a FROM empty ORDER BY a",        "SELECT 1 AS n ORDER BY n DESC LIMIT 1",              "SELECT -id AS id FROM t ORDER BY id",             "SELECT -id AS id FROM t ORDER BY id + 0",
+                "SELECT -id AS id FROM t ORDER BY t.id", "SELECT c COLLATE binary AS z FROM t ORDER BY z, id",
+            });
+            _ = try compare(arena, space, sqlite3, "ordered.db", opened.db, sources.items, .same);
+        }
+    }.run);
+}
+
+test "query: operators do not see a COLLATE that comes from an alias" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "alias.db",
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+                \\INSERT INTO t VALUES (1, 'a'), (2, 'B'), (3, 'A'), (4, 'b'), (5, 'a '), (6, 'A  ');
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "alias.db");
+            defer opened.deinit();
+            const nocase: []const i64 = &.{ 1, 3, 5, 6, 2, 4 };
+            const binary: []const i64 = &.{ 3, 6, 2, 1, 5, 4 };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, []const i64 }{
+                // The term is the alias, or has only these around it.
+                .{ "z", nocase },
+                .{ "2", nocase },
+                .{ "+z", nocase },
+                .{ "CAST(z AS TEXT)", nocase },
+                .{ "+CAST(+z AS TEXT)", nocase },
+                .{ "z COLLATE binary", binary },
+                .{ "(x COLLATE nocase) || ''", nocase },
+                .{ "substr(x COLLATE nocase, 1)", nocase },
+                .{ "z || ''", binary },
+                .{ "'' || z", binary },
+                .{ "+z || ''", binary },
+                .{ "substr(z, 1)", binary },
+                .{ "substr(z, 1, 1)", &.{ 3, 6, 2, 1, 5, 4 } },
+                .{ "coalesce(z, 1)", binary },
+                .{ "CASE WHEN 1 THEN z END", binary },
+                .{ "CASE z WHEN 5 THEN 1 ELSE x END", binary },
+                // If another `COLLATE` is seen, the first one counts, even if it is that of the alias.
+                .{ "z || ('' COLLATE binary)", nocase },
+                .{ "('' COLLATE binary) || z", binary },
+                .{ "+z || ('' COLLATE binary)", binary },
+                .{ "substr(z, 1, 9 COLLATE binary)", nocase },
+                .{ "CASE z WHEN 5 THEN 1 ELSE x || ('' COLLATE binary) END", nocase },
+            }) |case| for ([_]struct { []const u8, usize, usize }{ .{ "", 0, 6 }, .{ " LIMIT 2", 0, 2 }, .{ " LIMIT 3 OFFSET 1", 1, 3 } }) |limit| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t ORDER BY {s}, id{s}", .{ case[0], limit[0] });
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try sources.append(arena, sql);
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(null, outcome.refusal);
+                const expected = case[1][limit[1]..][0..limit[2]];
+                try testing.expectEqual(expected.len, outcome.rows.len);
+                for (expected, outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+            };
+            // Comparisons, in a condition and in a term.
+            for ([_][]const u8{
+                "z = 'A'",                "+z = 'A'",                      "z = 'A' COLLATE binary",        "+z = 'A' COLLATE binary",           "z || '' = 'A'",
+                "'A' = z || ''",          "z || ('' COLLATE rtrim) = 'A'", "('' COLLATE rtrim) || z = 'A'", "z IN ('A', 'q')",                   "+z IN ('A', 'q')",
+                "z || '' IN ('A', 'q')",  "z BETWEEN 'A' AND 'AB'",        "z || '' BETWEEN 'A' AND 'AB'",  "CASE z WHEN 'A' THEN 1 ELSE 0 END", "CASE z || '' WHEN 'A' THEN 1 ELSE 0 END",
+                "nullif(z, 'A') IS NULL", "nullif(z || '', 'A') IS NULL",  "max(z, 'A') = 'a'",             "max(z || '', 'A') = 'A'",           "x = z AND 'a' = z",
+            }) |condition| {
+                try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t WHERE {s} ORDER BY id", .{condition}));
+                try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t ORDER BY ({s}) DESC, id", .{condition}));
+            }
+            try testing.expect(try compare(arena, space, sqlite3, "alias.db", opened.db, sources.items, .same) > 300);
+
+            // An alias also stands for a constant, a word, and conditions.
+            if (is_old) return;
+            const others = [_][]const u8{
+                "SELECT id, true AS z FROM t WHERE 2 IS z",                           "SELECT id, true AS z FROM t WHERE 2 IS (z COLLATE nocase)",
+                "SELECT id, true COLLATE nocase AS z FROM t WHERE 2 IS z",            "SELECT id, true COLLATE nocase AS z FROM t WHERE 1 IS z",
+                "SELECT id, NULL AS z FROM t WHERE x IS z OR id = 1",                 "SELECT id, NULL AS z FROM t WHERE nullif(id, 2) IS z",
+                "SELECT id, 9223372036854775808 AS z FROM t ORDER BY typeof(-z), id", "SELECT id, 9223372036854775808 AS z FROM t WHERE typeof(-z) = 'integer'",
+                "SELECT id, x = 'a' AND id = 1 AS z FROM t WHERE z",                  "SELECT id, 'a' COLLATE nope AS z FROM t WHERE z || '' = 'a'",
+                "SELECT id, 'a' COLLATE nope AS z FROM t ORDER BY z || '', id",       "SELECT id, 'a' COLLATE nope AS z FROM t ORDER BY z, id",
+                "SELECT id, 'a' COLLATE nope AS z FROM t WHERE z = 'a'",              "SELECT id, 'a' COLLATE nope AS z FROM t WHERE +z = 'a'",
+                "SELECT id, 'a' COLLATE nope AS z FROM t WHERE x IS z",               "SELECT id, NULL AS z FROM t WHERE (x COLLATE nope) IS z",
+                "SELECT id, NULL AS z FROM t WHERE (x COLLATE nope) IS NULL",
+            };
+            _ = try compare(arena, space, sqlite3, "alias.db", opened.db, &others, .same);
+        }
+    }.run);
+}
+
+test "query: a statement with an ORDER BY is refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "ordered.db", ordered_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "ordered.db");
+            defer opened.deinit();
+            const failing = "abs(-9223372036854775808)";
+            const too_big = "0x10000000000000000";
+            const cases = [_]struct { ?Error, []const u8 }{
+                .{ error.OutOfRange, "SELECT id FROM t ORDER BY 2" },
+                .{ error.OutOfRange, "SELECT id FROM t ORDER BY id, 0" },
+                .{ error.OutOfRange, "SELECT 1 ORDER BY -1" },
+                .{ error.UnknownColumn, "SELECT id FROM t ORDER BY nope" },
+                .{ error.UnknownFunction, "SELECT id FROM t ORDER BY id, nope(1)" },
+                .{ error.UnknownFunction, "SELECT 1 ORDER BY nope(1)" },
+                .{ error.UnknownCollation, "SELECT a FROM empty ORDER BY a COLLATE nope" },
+                .{ error.UnknownCollation, "SELECT id FROM t ORDER BY id, x COLLATE nope" },
+                .{ error.UnknownCollation, "SELECT 1 ORDER BY 1 COLLATE nope" },
+                .{ error.Syntax, "SELECT id FROM t ORDER BY id NULLS" },
+                .{ error.DatatypeMismatch, "SELECT id FROM third ORDER BY b LIMIT 'x'" },
+                // A term that changes nothing has no code.
+                .{ error.HexTooBig, "SELECT a FROM empty ORDER BY " ++ too_big },
+                .{ null, "SELECT id FROM third ORDER BY id, " ++ too_big },
+                .{ null, "SELECT 1 ORDER BY " ++ too_big },
+                .{ null, "SELECT 1 ORDER BY " ++ failing },
+                .{ null, "SELECT a FROM empty ORDER BY " ++ failing },
+                .{ error.IntegerOverflow, "SELECT id FROM third ORDER BY " ++ failing },
+                .{ null, "SELECT id FROM third ORDER BY " ++ failing ++ " LIMIT 0" },
+                .{ error.IntegerOverflow, "SELECT id FROM third ORDER BY abs(a) LIMIT 1" },
+                .{ null, "SELECT id FROM third ORDER BY id DESC, abs(a)" },
+                .{ error.IntegerOverflow, "SELECT id FROM third ORDER BY +id, abs(a)" },
+                .{ error.IntegerOverflow, "SELECT id, abs(a) FROM third ORDER BY b" },
+                .{ null, "SELECT id, abs(a) FROM third WHERE id <> 3 ORDER BY b" },
+            };
+            var sources: [cases.len][]const u8 = undefined;
+            for (cases, &sources) |case, *source| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                source.* = case[1];
+                try testing.expectEqual(case[0], (try answer(arena, opened.db, case[1])).refusal);
+            }
+            _ = try compare(arena, space, sqlite3, "ordered.db", opened.db, &sources, .same);
+
+            // These are compared as statements alone. In an `INSERT`, sqlite3 computes the columns of every row before it looks at the limit.
+            for ([_]struct { []const u8, usize, ?Error }{
+                // By the rowid, the rows before the one that is refused are given, and by anything else, none are.
+                .{ "ORDER BY id", 2, error.IntegerOverflow },
+                .{ "ORDER BY rowid COLLATE nocase DESC NULLS FIRST, b", 2, error.IntegerOverflow },
+                .{ "WHERE id < 5 ORDER BY id DESC", 1, error.IntegerOverflow },
+                .{ "ORDER BY id DESC LIMIT 2", 2, null },
+                .{ "ORDER BY -id", 0, error.IntegerOverflow },
+                // With a limit, the columns are computed only for a row that is one of the first so far.
+                .{ "ORDER BY b LIMIT 1", 0, error.IntegerOverflow },
+                .{ "ORDER BY b DESC LIMIT 1", 1, null },
+                .{ "ORDER BY b DESC LIMIT 1 OFFSET 1", 1, null },
+                .{ "ORDER BY b DESC LIMIT 1 OFFSET 2", 0, error.IntegerOverflow },
+                .{ "ORDER BY 1 + 0 LIMIT 2", 2, null },
+                .{ "ORDER BY b DESC LIMIT 9223372036854775807 OFFSET 1", 0, error.IntegerOverflow },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id, abs(a) FROM third {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+                const expected = try statements.run(arena, space, sqlite3, "ordered.db", &.{.{ .sql = sql, .columns = 2 }}, &log.writer);
+                try testing.expectEqualDeep(expected[0].rows, outcome.rows);
+                if (outcome.refusal) |err| try expectReason(err, expected[0].refusal) else try testing.expectEqual(null, expected[0].refusal);
+            }
+        }
+    }.run);
+}
+
+/// Counts the bytes that are allocated at the same time.
+const PeakAllocator = struct {
+    child: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn change(self: *PeakAllocator, old: usize, new: usize) void {
+        self.live = self.live - old + new;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        const memory = self.child.rawAlloc(len, alignment, address) orelse return null;
+        self.change(0, len);
+        return memory;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, len, address)) return false;
+        self.change(memory.len, len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        const moved = self.child.rawRemap(memory, alignment, len, address) orelse return null;
+        self.change(memory.len, len);
+        return moved;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, address);
+        self.change(memory.len, 0);
+    }
+};
+
+test "query: sorting with a LIMIT needs memory for the rows that it gives, not for those of the table" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const body_len = 500;
+            for ([_]usize{ 1_000, 10_000 }) |row_count| {
+                const database = try std.fmt.allocPrint(arena, "rows-{d}.db", .{row_count});
+                try create(arena, space, sqlite3, database, try std.fmt.allocPrint(arena,
+                    \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, body);
+                    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {d})
+                    \\INSERT INTO t SELECT i, i * 7919 % 10007, printf('%.*c', {d}, 'x') FROM n;
+                , .{ row_count, body_len }));
+                var opened: Opened = undefined;
+                try opened.init(space, database);
+                defer opened.deinit();
+                // What is needed besides the sorted rows: at most 8 pages, and a few smaller things.
+                const other_size = 128 * 1024;
+                for ([_]struct { []const u8, usize }{
+                    .{ "SELECT id, body FROM t ORDER BY a, id", row_count },
+                    .{ "SELECT id, body FROM t ORDER BY a, id LIMIT 10", 10 },
+                    .{ "SELECT id, body FROM t ORDER BY a, id LIMIT 10 OFFSET 90", 100 },
+                    // Every row comes before all earlier ones.
+                    .{ "SELECT id, body FROM t ORDER BY -id LIMIT 10", 10 },
+                    .{ "SELECT id, body FROM t ORDER BY id DESC", 0 },
+                }) |case| {
+                    const sql, const held = case;
+                    var counted: PeakAllocator = .{ .child = testing.allocator };
+                    const db: *azito.Database = try .open(counted.allocator(), opened.file, .{ .cache_pages = 8 });
+                    defer db.close();
+                    var rows = try db.query(sql);
+                    defer rows.deinit();
+                    while (try rows.next()) |_| {}
+                    errdefer std.debug.print("{d} rows: {d} bytes for {s}\n", .{ row_count, counted.peak, sql });
+                    try testing.expect(counted.peak >= held * body_len);
+                    try testing.expect(counted.peak <= 2 * held * body_len + other_size);
+                    _ = try compare(arena, space, sqlite3, database, opened.db, &.{sql}, .same);
+                }
+            }
+        }
+    }.run);
+}
+
+test "query: an ORDER BY reads no more of a big table than it needs" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // More than 1000 pages. The blob of the second row takes more than 1000 others.
+            try create(arena, space, sqlite3, "wide-order.db",
+                \\PRAGMA page_size = 1024;
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, body);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i, i, zeroblob(400) FROM n;
+                \\CREATE TABLE few(id INTEGER PRIMARY KEY, a, body);
+                \\INSERT INTO few VALUES (1, 'a', x'01'), (2, 'b', zeroblob(1100000)), (3, 'c', x'03');
+            );
+            for ([_]struct { []const u8, bool }{
+                .{ "SELECT id FROM t ORDER BY a", true },
+                .{ "SELECT id FROM t ORDER BY a LIMIT 1", true },
+                // The table is read from one of its ends.
+                .{ "SELECT id, a FROM t ORDER BY id, a LIMIT 3", false },
+                .{ "SELECT id, a FROM t ORDER BY id DESC LIMIT 3", false },
+                .{ "SELECT id, a FROM t WHERE a < 2999 ORDER BY rowid DESC LIMIT 1 OFFSET 2", false },
+                .{ "SELECT id FROM t ORDER BY a LIMIT 0", false },
+                // The blob is read only for a row that can be one of the first.
+                .{ "SELECT body FROM few ORDER BY a LIMIT 1", false },
+                .{ "SELECT body FROM few ORDER BY a LIMIT 2", true },
+                .{ "SELECT id FROM few ORDER BY a DESC", false },
+                .{ "SELECT id FROM few ORDER BY id, body", false },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                var opened: Opened = undefined;
+                try opened.init(space, "wide-order.db");
+                defer opened.deinit();
+                var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+                const file = try counted.wrap(try opened.files.openReadOnly());
+                defer file.close();
+                const db: *azito.Database = try .open(testing.allocator, file, .{});
+                defer db.close();
+                const before = counted.count;
+                _ = try answer(arena, db, case[0]);
+                const reads = counted.count - before;
+                errdefer std.debug.print("reads: {d}\n", .{reads});
+                try testing.expect(if (case[1]) reads > 1000 else reads < 20);
+                _ = try compare(arena, space, sqlite3, "wide-order.db", opened.db, &.{case[0]}, .same);
             }
         }
     }.run);
@@ -685,6 +1040,8 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.refused_later > seeds.count / 2);
             try testing.expect(seen.limited_with_rows > 2 * seeds.count);
             try testing.expect(seen.refused_limit > seeds.count / 4);
+            try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
+            try testing.expect(seen.ordered_and_limited > seeds.count);
         }
     }.run);
 }
@@ -699,6 +1056,10 @@ const SeenAnswers = struct {
     limited_with_rows: usize = 0,
     /// How many of `refused_later` have a `LIMIT` or `OFFSET` that is not an integer.
     refused_limit: usize = 0,
+    /// How many statements with an `ORDER BY` gave more than one row.
+    ordered_with_rows: usize = 0,
+    /// How many of `ordered_with_rows` have a `LIMIT`.
+    ordered_and_limited: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -713,7 +1074,7 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         for (0..query.column_count) |i| try table.writer.print("{s}c{d}", .{ if (i == 0) "" else ", ", i });
         try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer{d}({s})", .{ n, table.written() }), .columns = 0 });
         try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer{d} {s}", .{ n, query.sql }), .columns = 0 });
-        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT * FROM answer{d}", .{n}), .columns = query.column_count });
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT * FROM answer{d} ORDER BY rowid", .{n}), .columns = query.column_count });
     }
     const database = try std.fmt.allocPrint(arena, "seed-{d}.db", .{seed});
     const answers = try statements.run(arena, space, sqlite3, database, list.items, log);
@@ -730,11 +1091,13 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         try testing.expectEqual(null, made.refusal);
         try testing.expectEqual(null, stored.refusal);
         const outcome = try answer(arena, opened.db, query.sql);
-        expectSameAnswer(arena, stored.rows, inserted.refusal, outcome) catch |err| {
+        const compared = if (query.is_ordered) expectSameOrder(arena, stored.rows, inserted.refusal, outcome) else expectSameAnswer(arena, stored.rows, inserted.refusal, outcome);
+        compared catch |err| {
             try log.print("{t}\nsql: {s}\nsqlite3: {?s}\n", .{ err, query.sql, inserted.refusal });
-            for (try sorted(arena, stored.rows)) |line| try log.print("  {s}\n", .{line});
+            const format = if (query.is_ordered) &formatRows else &sorted;
+            for (try format(arena, stored.rows)) |line| try log.print("  {s}\n", .{line});
             try log.print("azito: {?t}\n", .{outcome.refusal});
-            for (try sorted(arena, outcome.rows)) |line| try log.print("  {s}\n", .{line});
+            for (try format(arena, outcome.rows)) |line| try log.print("  {s}\n", .{line});
             return err;
         };
         const kind = if (outcome.column_count == null)
@@ -747,6 +1110,10 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             &seen.without_rows;
         kind.* += 1;
         if (query.has_limit and outcome.rows.len > 0 and outcome.refusal == null) seen.limited_with_rows += 1;
+        if (query.is_ordered and outcome.rows.len > 1 and outcome.refusal == null) {
+            seen.ordered_with_rows += 1;
+            if (query.has_limit) seen.ordered_and_limited += 1;
+        }
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
         };
@@ -754,9 +1121,7 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
     try space.dir.deleteFile(space.io, database);
 }
 
-/// Unlike `compare`, this does not accept that azito does not support a statement.
-///
-/// No supported statement can have an `ORDER BY`, so the order of the rows is never compared.
+/// Unlike `compare`, this does not accept that azito does not support a statement. The order of the rows can be another one.
 fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
     if (outcome.refusal) |err| return if (err == error.Unsupported) err else expectReason(err, refusal);
     if (refusal != null) return error.NotRefusedByAzito;
@@ -764,6 +1129,13 @@ fn expectSameAnswer(arena: Allocator, rows: []const []const statements.Value, re
     const found = try sorted(arena, outcome.rows);
     if (expected.len != found.len) return error.AnotherRowCount;
     for (expected, found) |a, b| if (!std.mem.eql(u8, a, b)) return error.AnotherRow;
+}
+
+/// Like `expectSameAnswer`, but for a statement whose `ORDER BY` leaves only one possible order.
+fn expectSameOrder(arena: Allocator, rows: []const []const statements.Value, refusal: ?[]const u8, outcome: Outcome) !void {
+    try expectSameAnswer(arena, rows, refusal, outcome);
+    if (outcome.refusal != null) return;
+    for (try formatRows(arena, rows), try formatRows(arena, outcome.rows)) |a, b| if (!std.mem.eql(u8, a, b)) return error.AnotherOrder;
 }
 
 test "query: a statement that azito does not support fails the comparison of a seed" {
@@ -806,4 +1178,18 @@ test "query: the comparison of a seed accepts another order of the rows, but no 
     try testing.expectError(error.AnotherRowCount, expectSameAnswer(arena, &.{ one, two }, null, found));
     try testing.expectError(error.NotRefusedByAzito, expectSameAnswer(arena, &.{}, "Error near line 1: integer overflow", found));
     try expectSameAnswer(arena, &.{}, "Error near line 1: integer overflow", .{ .refusal = error.IntegerOverflow });
+}
+
+test "query: the comparison of a seed does not accept another order of the rows if there is an ORDER BY" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const one: []const statements.Value = &.{.{ .integer = 1 }};
+    const two: []const statements.Value = &.{.{ .integer = 2 }};
+    const found: Outcome = .{ .column_count = 1, .rows = &.{ one, two } };
+    try expectSameOrder(arena, &.{ one, two }, null, found);
+    try testing.expectError(error.AnotherOrder, expectSameOrder(arena, &.{ two, one }, null, found));
+    try testing.expectError(error.AnotherRowCount, expectSameOrder(arena, &.{one}, null, found));
+    try testing.expectError(error.NotRefusedByAzito, expectSameOrder(arena, &.{}, "Error near line 1: integer overflow", found));
+    try expectSameOrder(arena, &.{}, "Error near line 1: integer overflow", .{ .refusal = error.IntegerOverflow });
 }

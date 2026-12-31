@@ -17,16 +17,13 @@
 //! * `IN` stops at the first match, but a list of more than two constants is always computed.
 //! * `coalesce` and `ifnull` stop at the first argument that is not NULL. Other functions compute all.
 //!
-//! Three rare cases still differ from sqlite3:
+//! Two rare cases still differ from sqlite3:
 //!
 //! * sqlite3 computes a constant with a function below a `COLLATE`, as in `1 + (abs(-1) COLLATE nocase)`,
 //!   before the first row, even if it is in a branch that is not taken. Here it is computed, and can be
 //!   refused, only when it is needed.
 //! * `x NOT IN ()` has the same tree as `NOT (x IN ())`. sqlite3 takes only the first as a written 1 in an
 //!   `OR`. Here neither is, so the other side of the `OR` is computed and can be refused.
-//! * An alias is already replaced by its expression in the tree. sqlite3 does not see a `COLLATE` in there
-//!   from outside an operator such as `||`: after `SELECT c COLLATE nocase AS z`, it does not use that
-//!   collation for `(z || '') = 'A'`. Here it is used, as if the expression had been written there.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -477,6 +474,28 @@ pub const Preparer = struct {
         return .{ .expression = prepared.expression, .is_constant = prepared.is_constant or prepared.known_truth != null };
     }
 
+    /// One term of an `ORDER BY`.
+    pub const Term = struct {
+        expression: Expression,
+        /// For comparing the values of two rows.
+        collation: Collation,
+    };
+
+    /// Prepares one term of an `ORDER BY`. sqlite3 does not make the code for a term that changes nothing, and
+    /// then it does not notice a number that is too big. For such a term, `is_computed` is false.
+    pub fn prepareTerm(self: *Preparer, resolved: *const Resolved, is_computed: bool) PrepareError!Term {
+        self.function_error = null;
+        const prepared = try self.part(resolved);
+        if (self.function_error) |err| return err;
+        // sqlite3 looks for the collation of every term before it makes the code for any of them.
+        const refusal = prepared.refusal;
+        prepared.refusal = null;
+        const collation = prepared.collationWith(null, prepared);
+        if (prepared.refusal) |err| return err;
+        if (is_computed) if (refusal) |err| return err;
+        return .{ .expression = prepared.expression, .collation = collation };
+    }
+
     /// What an operator needs to know about its operand.
     const Part = struct {
         expression: Expression,
@@ -498,7 +517,7 @@ pub const Preparer = struct {
 
         /// Adds what an operator takes over from one of its operands. What sqlite3 is told last is what it reports.
         fn include(self: *Part, operand: *const Part) void {
-            self.collations.written = self.collations.written orelse operand.collations.written;
+            self.collations.include(operand.collations);
             self.is_constant = self.is_constant and operand.is_constant;
             self.refusal = operand.refusal orelse self.refusal;
         }
@@ -507,7 +526,7 @@ pub const Preparer = struct {
         /// no such collation, `result` is refused.
         fn collationWith(self: *const Part, right: ?*const Part, result: *Part) Collation {
             const others: Collations = if (right) |other| other.collations else .{};
-            const name = self.collations.written orelse others.written orelse self.collations.column orelse others.column orelse return .binary;
+            const name = self.collations.written() orelse others.written() orelse self.collations.column orelse others.column orelse return .binary;
             return Collation.parse(name) catch |err| {
                 result.refusal = err;
                 return .binary;
@@ -521,11 +540,34 @@ pub const Preparer = struct {
 
     /// The names of collations that an expression has.
     const Collations = struct {
-        /// The first one after a `COLLATE` anywhere inside the expression. It counts more than that of a column on
-        /// either side of a comparison.
-        written: ?[]const u8 = null,
+        /// The first one after a `COLLATE` anywhere inside the expression.
+        first: ?[]const u8 = null,
+        /// Whether `first` counts. sqlite3 looks for the word `COLLATE` before it replaces the aliases, so in
+        /// `z || ''`, it does not see one that is only in the expression that `z` stands for. But if it sees one
+        /// anywhere, as in `z || ('' COLLATE rtrim)`, it takes the first, and that can be the one in `z`.
+        is_seen: bool = false,
+        /// Whether the expression is an alias. Then what is around it does not see a `COLLATE` in there.
+        is_alias: bool = false,
         /// That of the column, if the expression is one with at most a `+` or a `CAST` around it. The rowid has none.
+        /// An alias for something with a `COLLATE` counts as a column here.
         column: ?[]const u8 = null,
+
+        /// The one after a `COLLATE`. It counts more than that of a column on either side of a comparison.
+        fn written(self: Collations) ?[]const u8 {
+            return if (self.is_seen) self.first else null;
+        }
+
+        /// The one for the expression alone.
+        fn name(self: Collations) ?[]const u8 {
+            return self.written() orelse self.column;
+        }
+
+        /// Adds those of the next operand of an operator.
+        fn include(self: *Collations, operand: Collations) void {
+            const found = operand.written() orelse return;
+            self.first = self.first orelse found;
+            self.is_seen = self.is_seen or !operand.is_alias;
+        }
     };
 
     /// The result is in the arena and not on the stack, because a tree can be deep and this calls itself.
@@ -595,6 +637,11 @@ pub const Preparer = struct {
             .boolean => |value| return self.known(value, &.{}),
             .column => |index| .{ .column = index },
             .rowid => .rowid,
+            .alias => |expression| {
+                const result = try self.part(expression);
+                result.collations.is_alias = true;
+                return result;
+            },
         };
         const place = for (self.columns.items, 0..) |other, i| {
             if (std.meta.eql(source, other)) break i;
@@ -614,19 +661,20 @@ pub const Preparer = struct {
     fn collated(self: *Preparer, operand: *const Part, collation: []const u8) PrepareError!*Part {
         const result = try self.combine(operand.expression, &.{operand});
         result.affinity = operand.affinity;
-        result.collations.written = collation;
+        result.collations = .{ .first = collation, .is_seen = true };
         return result;
     }
 
     fn casted(self: *Preparer, operand: *const Part, target: Affinity) PrepareError!*Part {
         const result = try self.combine(.{ .cast = .{ .operand = &operand.expression, .target = target } }, &.{operand});
         result.affinity = target;
-        result.collations.column = operand.collations.column;
+        result.collations.column = operand.collations.name();
         return result;
     }
 
     fn unaryPart(self: *Preparer, unary: *const Resolved.Unary) PrepareError!*Part {
-        if (unary.operator == .negate and unary.operand.* == .number) return self.number(unary.operand.number, true);
+        const operand = resolve.withoutAlias(unary.operand);
+        if (unary.operator == .negate and operand.* == .number) return self.number(operand.number, true);
         return self.applyUnary(unary.operator, try self.part(unary.operand));
     }
 
@@ -634,7 +682,7 @@ pub const Preparer = struct {
         switch (operator) {
             .plus => {
                 const result = try self.combine(operand.expression, &.{operand});
-                result.collations.column = operand.collations.column;
+                result.collations.column = operand.collations.name();
                 result.is_literal = operand.is_literal;
                 return result;
             },
@@ -695,10 +743,12 @@ pub const Preparer = struct {
         return self.combine(.{ .arithmetic_binary = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
     }
 
-    /// The value of the word `true` or `false`, if the expression is one with at most a `COLLATE` around it.
+    /// The value of the word `true` or `false`, if the expression is one with at most a `COLLATE` around it. An
+    /// alias can stand for the word, but not for one with a `COLLATE`.
     fn writtenTruth(resolved: *const Resolved) ?bool {
         var inner = resolved;
         while (inner.* == .collate) inner = inner.collate.operand;
+        inner = resolve.withoutAlias(inner);
         return if (inner.* == .name and inner.name == .boolean) inner.name.boolean else null;
     }
 
@@ -836,7 +886,7 @@ pub const Preparer = struct {
     fn collationOf(arguments: []const *const Part, result: *Part) Collation {
         var unknown: ?Part.Refusal = null;
         const collation: Collation = for (arguments) |argument| {
-            const name = argument.collations.written orelse argument.collations.column orelse continue;
+            const name = argument.collations.name() orelse continue;
             // After one that does not exist, sqlite3 goes on to the next argument.
             break Collation.parse(name) catch |err| {
                 unknown = err;
@@ -1088,6 +1138,33 @@ test "evaluate: the first argument with a collation decides how nullif, min and 
     // These look up no collation, or only that of an earlier argument.
     try expectValue(.{ .integer = 1 }, "coalesce(1, 'a' COLLATE nope)");
     try expectValue(.{ .text = "1" }, "max(s, 0 COLLATE nope)");
+}
+
+test "evaluate: a term of ORDER BY has the collation of its column, unless one is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
+    var preparer: Preparer = .{ .arena = arena, .definition = &definition };
+    const rowid: Resolved = .{ .name = .rowid };
+    const c: Resolved = .{ .name = .{ .column = 4 } };
+    const e: Resolved = .{ .name = .{ .column = 6 } };
+    const too_big: Resolved = .{ .number = "0x10000000000000000" };
+    for ([_]struct { PrepareError!Collation, Resolved }{
+        .{ .binary, rowid },
+        .{ .nocase, c },
+        .{ .nocase, .{ .unary = .{ .operator = .plus, .operand = &c } } },
+        .{ .binary, .{ .unary = .{ .operator = .negate, .operand = &c } } },
+        .{ .rtrim, .{ .collate = .{ .operand = &c, .collation = "RTRIM" } } },
+        .{ .rtrim, .{ .collate = .{ .operand = &e, .collation = "rtrim" } } },
+        .{ error.UnknownCollation, e },
+        .{ error.UnknownCollation, .{ .collate = .{ .operand = &too_big, .collation = "nope" } } },
+        .{ error.UnknownFunction, .{ .call = .{ .name = .{ .text = "nope" }, .arguments = &.{} } } },
+    }) |case| for ([_]bool{ true, false }) |is_computed| {
+        if (preparer.prepareTerm(&case[1], is_computed)) |term| try testing.expectEqual(case[0], term.collation) else |err| try testing.expectError(err, case[0]);
+    };
+    try testing.expectError(error.HexTooBig, preparer.prepareTerm(&too_big, true));
+    _ = try preparer.prepareTerm(&too_big, false);
 }
 
 test "evaluate: each column is read once, at its place in the row" {

@@ -62,6 +62,8 @@ pub const record = @import("record.zig");
 pub const resolve = @import("resolve.zig");
 /// Reads `sqlite_schema`.
 pub const schema = @import("schema.zig");
+/// Puts the rows of an `ORDER BY` in order.
+pub const sort = @import("sort.zig");
 /// Reads SQL expressions into trees.
 pub const sql_expression = @import("sql_expression.zig");
 /// Reads `SELECT` statements into trees.
@@ -103,6 +105,7 @@ test {
     _ = @import("record.zig");
     _ = @import("resolve.zig");
     _ = @import("schema.zig");
+    _ = @import("sort.zig");
     _ = @import("sql_expression.zig");
     _ = @import("sql_select.zig");
     _ = @import("sql_token.zig");

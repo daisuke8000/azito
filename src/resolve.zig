@@ -54,20 +54,38 @@ pub const Reference = union(enum) {
     /// The word `true` or `false`. It is the number 1 or 0, but right after an `IS` or `IS NOT`, or
     /// with only a `COLLATE` around it there, it asks whether the left side is true or false.
     boolean: bool,
+    /// The name of a column of the result inside an expression. It counts as the expression of that column,
+    /// but a `COLLATE` in there does not count for the operators around the name.
+    alias: *const Expression,
 
-    /// Writes a column as `c` and its index, whatever its name is.
+    /// Writes a column as `c` and its index, whatever its name is, and an alias as what it stands for.
     pub fn format(self: Reference, out: *Io.Writer) Io.Writer.Error!void {
         switch (self) {
             .column => |index| try out.print("c{d}", .{index}),
             .rowid => try out.writeAll("rowid"),
             .boolean => |value| try out.writeAll(if (value) "TRUE" else "FALSE"),
+            .alias => |expression| try expression.format(out),
         }
     }
 };
 
-/// An expression without unknown names. An alias is replaced by what it stands for, so a tree can be
-/// up to twice as deep as `sql_expression.max_depth`, and trees share their parts.
+/// An expression without unknown names. An alias leads to what it stands for, so a tree can be up to
+/// twice as deep as `sql_expression.max_depth`, and trees share their parts.
 pub const Expression = Tree(Reference);
+
+/// What the expression stands for if it is an alias, or else the expression itself.
+pub fn withoutAlias(expression: *const Expression) *const Expression {
+    var inner = expression;
+    while (inner.* == .name and inner.name == .alias) inner = inner.name.alias;
+    return inner;
+}
+
+/// The expression without any `COLLATE` around it, looking through aliases too.
+pub fn withoutCollate(expression: *const Expression) *const Expression {
+    var inner = withoutAlias(expression);
+    while (inner.* == .collate) inner = withoutAlias(inner.collate.operand);
+    return inner;
+}
 
 /// A `SELECT` statement whose names are all known.
 pub const Query = struct {
@@ -246,7 +264,7 @@ const Resolver = struct {
             break :found &self.columns[@intCast(number - 1)];
         };
         const value = try self.valueOf(column);
-        return if (collation) |name| .{ .collate = .{ .operand = try self.keep(value), .collation = name } } else value;
+        return if (collation) |name| .{ .collate = .{ .operand = value, .collation = name } } else value.*;
     }
 
     /// The first column of the result with this name.
@@ -256,14 +274,14 @@ const Resolver = struct {
         return null;
     }
 
-    fn valueOf(self: *const Resolver, column: *const Query.Column) error{MisusedAlias}!Expression {
-        return if (column.has_aggregate and !self.allows_aggregate) error.MisusedAlias else column.expression;
+    fn valueOf(self: *const Resolver, column: *const Query.Column) error{MisusedAlias}!*const Expression {
+        return if (column.has_aggregate and !self.allows_aggregate) error.MisusedAlias else &column.expression;
     }
 
     /// Resolves a name inside an expression. Those of the table come first.
     fn nameValue(self: *const Resolver, name: Name) Error!Expression {
         if (self.tableReference(name)) |reference| return .{ .name = reference };
-        if (self.resultNamed(name)) |column| return self.valueOf(column);
+        if (self.resultNamed(name)) |column| return .{ .name = .{ .alias = try self.valueOf(column) } };
         if (name.table == null and name.column.quote == .none) {
             for ([_]bool{ true, false }) |value| {
                 if (eqlName(name.column.text, if (value) "true" else "false")) return .{ .name = .{ .boolean = value } };
@@ -665,7 +683,7 @@ test "resolve: the deepest trees can be put into each other" {
     const query = try resolveSource(arena.allocator(), "SELECT " ++ signs ++ "a AS n FROM t WHERE " ++ signs ++ "n");
     var depth: usize = 1;
     var next = &query.where.?;
-    while (next.* == .unary) : (next = next.unary.operand) depth += 1;
+    while (next.* == .unary) : (next = withoutAlias(next.unary.operand)) depth += 1;
     try testing.expectEqual(2 * max_depth - 1, depth);
     try testing.expectEqualDeep(Expression{ .name = .{ .column = 1 } }, next.*);
 }
