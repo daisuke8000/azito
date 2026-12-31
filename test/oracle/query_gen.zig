@@ -213,6 +213,7 @@ const Builder = struct {
     fn query(self: *Builder, tables: []const Table) !Query {
         if (self.chance(1, 12)) return self.queryWithoutTable();
         const from = &tables[self.below(tables.len)];
+        if (self.chance(1, 10)) return self.queryOfAlias(from);
         const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(10)) {
             0 => .unknown_column,
             1 => .unknown_table,
@@ -265,7 +266,9 @@ const Builder = struct {
                 2...4 => try out.writeAll(self.pick(names.items)),
                 5...6 => {
                     const given = try self.format("z{d}", .{i});
-                    try out.print("{s} AS {s}", .{ try self.expressions.source(), given });
+                    // What is around the alias does not see a `COLLATE` in there. Above a constant that is refused, it would be computed early.
+                    const collation = if (self.expressions.trouble == .computed) "" else self.pick(&order_collations);
+                    try out.print("({s}){s} AS {s}", .{ try self.expressions.source(), collation, given });
                     try aliases.append(self.arena, given);
                 },
                 else => try out.writeAll(try self.expressions.source()),
@@ -281,7 +284,6 @@ const Builder = struct {
         if (alias) |given| try out.print(" AS {s}", .{given});
         if (is_pinned or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
 
-        const table_names = try self.arena.dupe([]const u8, names.items);
         // From here on, nothing is refused for the values of a row.
         if (self.expressions.trouble == .computed) {
             self.expressions.trouble = .none;
@@ -299,8 +301,6 @@ const Builder = struct {
         }
         if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
         if (is_ordered) {
-            // Inside an expression, azito sees a `COLLATE` in the expression that an alias stands for, but sqlite3 does not.
-            self.expressions.columns = table_names;
             const has_expressions = mistake == .expression and self.expressions.trouble == .none;
             try out.writeAll(" ORDER BY ");
             const count = self.below(4);
@@ -360,6 +360,30 @@ const Builder = struct {
             },
             else => try out.print("({s})", .{try self.expressions.source()}),
         }
+    }
+
+    /// Makes a statement that sorts by a name for a column with a `COLLATE`. Where that name is in the term decides which collation counts.
+    /// Nothing leaves out rows or comes before the term, so that a wrong collation shows in the order.
+    fn queryOfAlias(self: *Builder, from: *const Table) !Query {
+        const written = self.pick(&.{ " COLLATE nocase", " COLLATE NOCASE", " COLLATE rtrim", " COLLATE binary" });
+        const other = self.pick(&order_collations);
+        const term = switch (self.below(8)) {
+            0 => "z",
+            1 => "+z",
+            2 => "CAST(z AS TEXT)",
+            3 => "z || ''",
+            4 => "substr(z, 1)",
+            5 => "CASE WHEN 1 THEN z END",
+            6 => try self.format("z || (''{s})", .{other}),
+            else => try self.format("(''{s}) || z", .{other}),
+        };
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        try out.print("SELECT {s}{s} AS z, {s} FROM {s} ORDER BY {s}{s}", .{ self.pick(from.columns), written, from.key[0], from.name, term, self.pick(&directions) });
+        for (from.key) |column| try out.print(", {s}", .{column});
+        const has_limit = self.chance(1, 3);
+        if (has_limit) try self.limit(out, false);
+        return .{ .sql = sql.written(), .column_count = 2, .has_limit = has_limit, .is_ordered = true };
     }
 
     /// Makes a statement whose values are all constants. It gives one row at most.

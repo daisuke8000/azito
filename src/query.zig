@@ -185,16 +185,14 @@ pub const Statement = struct {
 
     /// As in sqlite3, a `COLLATE` does not matter, but a `+` makes it another expression.
     fn isRowid(expression: *const resolve.Expression) bool {
-        var inner = expression;
-        while (inner.* == .collate) inner = inner.collate.operand;
+        const inner = resolve.withoutCollate(expression);
         return inner.* == .name and inner.name == .rowid;
     }
 
     /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
-    /// for them too.
+    /// and an alias for them too.
     fn splitCondition(arena: Allocator, conditions: *std.ArrayList(*const resolve.Expression), condition: *const resolve.Expression) Allocator.Error!void {
-        var inner = condition;
-        while (inner.* == .collate) inner = inner.collate.operand;
+        const inner = resolve.withoutCollate(condition);
         if (inner.* != .binary or inner.binary.operator != .@"and") return conditions.append(arena, condition);
         try splitCondition(arena, conditions, inner.binary.left);
         try splitCondition(arena, conditions, inner.binary.right);
@@ -783,6 +781,9 @@ test "query: ORDER BY sorts by expressions, names, and numbers of columns" {
         }
         try expectRows(rows[0..case[1].len], db, try std.fmt.bufPrint(&sql, "SELECT id, -id AS z FROM t {s}", .{case[0]}));
     }
+    // Only the term `z` itself has the collation that is written for the column of the result.
+    try expectRows(&.{ &.{textValue("A")}, &.{textValue("b")} }, db, "SELECT a COLLATE nocase AS z FROM t WHERE id IN (3, 4) ORDER BY z");
+    try expectRows(&.{ &.{textValue("b")}, &.{textValue("A")} }, db, "SELECT a COLLATE nocase AS z FROM t WHERE id IN (3, 4) ORDER BY substr(z, 1) < 'a', +z");
     // The values of a sorted row are its own, and not those of the row that was read last.
     try expectRows(&.{ &.{textValue("A")}, &.{textValue("b")} }, db, "SELECT a FROM t WHERE a > 'a' OR a = 'a' ORDER BY a");
     try expectRows(&.{}, db, "SELECT a FROM u ORDER BY a LIMIT 0");

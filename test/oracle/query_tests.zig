@@ -489,6 +489,83 @@ test "query: ORDER BY has the answers of sqlite3" {
     }.run);
 }
 
+test "query: operators do not see a COLLATE that comes from an alias" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "alias.db",
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+                \\INSERT INTO t VALUES (1, 'a'), (2, 'B'), (3, 'A'), (4, 'b'), (5, 'a '), (6, 'A  ');
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "alias.db");
+            defer opened.deinit();
+            const nocase: []const i64 = &.{ 1, 3, 5, 6, 2, 4 };
+            const binary: []const i64 = &.{ 3, 6, 2, 1, 5, 4 };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, []const i64 }{
+                // The term is the alias, or has only these around it.
+                .{ "z", nocase },
+                .{ "2", nocase },
+                .{ "+z", nocase },
+                .{ "CAST(z AS TEXT)", nocase },
+                .{ "+CAST(+z AS TEXT)", nocase },
+                .{ "z COLLATE binary", binary },
+                .{ "(x COLLATE nocase) || ''", nocase },
+                .{ "substr(x COLLATE nocase, 1)", nocase },
+                .{ "z || ''", binary },
+                .{ "'' || z", binary },
+                .{ "+z || ''", binary },
+                .{ "substr(z, 1)", binary },
+                .{ "substr(z, 1, 1)", &.{ 3, 6, 2, 1, 5, 4 } },
+                .{ "coalesce(z, 1)", binary },
+                .{ "CASE WHEN 1 THEN z END", binary },
+                .{ "CASE z WHEN 5 THEN 1 ELSE x END", binary },
+                // If another `COLLATE` is seen, the first one counts, even if it is that of the alias.
+                .{ "z || ('' COLLATE binary)", nocase },
+                .{ "('' COLLATE binary) || z", binary },
+                .{ "+z || ('' COLLATE binary)", binary },
+                .{ "substr(z, 1, 9 COLLATE binary)", nocase },
+                .{ "CASE z WHEN 5 THEN 1 ELSE x || ('' COLLATE binary) END", nocase },
+            }) |case| for ([_]struct { []const u8, usize, usize }{ .{ "", 0, 6 }, .{ " LIMIT 2", 0, 2 }, .{ " LIMIT 3 OFFSET 1", 1, 3 } }) |limit| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t ORDER BY {s}, id{s}", .{ case[0], limit[0] });
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try sources.append(arena, sql);
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(null, outcome.refusal);
+                const expected = case[1][limit[1]..][0..limit[2]];
+                try testing.expectEqual(expected.len, outcome.rows.len);
+                for (expected, outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+            };
+            // Comparisons, in a condition and in a term.
+            for ([_][]const u8{
+                "z = 'A'",                "+z = 'A'",                      "z = 'A' COLLATE binary",        "+z = 'A' COLLATE binary",           "z || '' = 'A'",
+                "'A' = z || ''",          "z || ('' COLLATE rtrim) = 'A'", "('' COLLATE rtrim) || z = 'A'", "z IN ('A', 'q')",                   "+z IN ('A', 'q')",
+                "z || '' IN ('A', 'q')",  "z BETWEEN 'A' AND 'AB'",        "z || '' BETWEEN 'A' AND 'AB'",  "CASE z WHEN 'A' THEN 1 ELSE 0 END", "CASE z || '' WHEN 'A' THEN 1 ELSE 0 END",
+                "nullif(z, 'A') IS NULL", "nullif(z || '', 'A') IS NULL",  "max(z, 'A') = 'a'",             "max(z || '', 'A') = 'A'",           "x = z AND 'a' = z",
+            }) |condition| {
+                try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t WHERE {s} ORDER BY id", .{condition}));
+                try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT id, x COLLATE nocase AS z FROM t ORDER BY ({s}) DESC, id", .{condition}));
+            }
+            try testing.expect(try compare(arena, space, sqlite3, "alias.db", opened.db, sources.items, .same) > 300);
+
+            // An alias also stands for a constant, a word, and conditions.
+            if (is_old) return;
+            const others = [_][]const u8{
+                "SELECT id, true AS z FROM t WHERE 2 IS z",                           "SELECT id, true AS z FROM t WHERE 2 IS (z COLLATE nocase)",
+                "SELECT id, true COLLATE nocase AS z FROM t WHERE 2 IS z",            "SELECT id, true COLLATE nocase AS z FROM t WHERE 1 IS z",
+                "SELECT id, NULL AS z FROM t WHERE x IS z OR id = 1",                 "SELECT id, NULL AS z FROM t WHERE nullif(id, 2) IS z",
+                "SELECT id, 9223372036854775808 AS z FROM t ORDER BY typeof(-z), id", "SELECT id, 9223372036854775808 AS z FROM t WHERE typeof(-z) = 'integer'",
+                "SELECT id, x = 'a' AND id = 1 AS z FROM t WHERE z",                  "SELECT id, 'a' COLLATE nope AS z FROM t WHERE z || '' = 'a'",
+                "SELECT id, 'a' COLLATE nope AS z FROM t ORDER BY z || '', id",       "SELECT id, 'a' COLLATE nope AS z FROM t ORDER BY z, id",
+                "SELECT id, 'a' COLLATE nope AS z FROM t WHERE z = 'a'",              "SELECT id, 'a' COLLATE nope AS z FROM t WHERE +z = 'a'",
+                "SELECT id, 'a' COLLATE nope AS z FROM t WHERE x IS z",               "SELECT id, NULL AS z FROM t WHERE (x COLLATE nope) IS z",
+                "SELECT id, NULL AS z FROM t WHERE (x COLLATE nope) IS NULL",
+            };
+            _ = try compare(arena, space, sqlite3, "alias.db", opened.db, &others, .same);
+        }
+    }.run);
+}
+
 test "query: a statement with an ORDER BY is refused only for what sqlite3 computes" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
