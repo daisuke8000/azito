@@ -13,6 +13,10 @@
 //!
 //! With both a `LIMIT` and an `ORDER BY`, nothing is refused for the values of a row. sqlite3 does not compute the columns of every row then, and
 //! which ones it does depends on how it searches, and on whether the statement is alone or part of an `INSERT`.
+//!
+//! Rows that are the same for a `DISTINCT` can still look different, such as 1 and 1.0. sqlite3 gives the one that it reads first, so the table has to
+//! be read in the same order. Such a statement has a `NOT INDEXED` and a `+` before each condition too, and sqlite3 cannot get the order of its
+//! `ORDER BY` by reading a `WITHOUT ROWID` table from its end.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -34,6 +38,7 @@ pub const Query = struct {
     has_limit: bool = false,
     /// Whether the statement has an `ORDER BY` that leaves only one possible order.
     is_ordered: bool = false,
+    is_distinct: bool = false,
 };
 
 pub const Script = struct {
@@ -226,7 +231,8 @@ const Builder = struct {
         const has_limit = mistake == .limit or self.chance(1, 3);
         const can_fail_later = mistake == .expression and mistake.expression == .computed;
         const is_ordered = mistake == .order or (self.chance(1, 2) and !(has_limit and can_fail_later));
-        const is_pinned = has_limit and !is_ordered;
+        const is_distinct = self.chance(1, 3);
+        const is_pinned = is_distinct or (has_limit and !is_ordered);
 
         // The table can have another name in the statement, and then the first one is not known.
         const alias: ?[]const u8 = if (self.chance(1, 3)) self.pick(&.{ "x", "\"an alias\"" }) else null;
@@ -247,11 +253,12 @@ const Builder = struct {
 
         var sql: Io.Writer.Allocating = .init(self.arena);
         const out = &sql.writer;
-        try out.writeAll("SELECT ");
+        try out.writeAll(if (is_distinct) "SELECT DISTINCT " else "SELECT ");
         var column_count: usize = 0;
         // The names of columns of the result. A condition can use them too.
         var aliases: std.ArrayList([]const u8) = .empty;
-        for (0..1 + self.below(4)) |i| {
+        // With many columns, two rows are hardly ever the same.
+        for (0..1 + self.below(if (is_distinct) 2 else 4)) |i| {
             if (i > 0) try out.writeAll(", ");
             column_count += 1;
             switch (self.below(10)) {
@@ -300,11 +307,16 @@ const Builder = struct {
             if (is_pinned) try out.writeAll(")");
         }
         if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
-        if (is_ordered) {
+        if (is_distinct and is_ordered and mistake != .order and self.chance(1, 3)) {
+            // This leaves only one order too, because no two rows are the same.
+            for (0..column_count) |i| try out.print("{s}{d}{s}", .{ if (i == 0) " ORDER BY " else ", ", i + 1, if (from.has_rowid and self.chance(1, 2)) self.pick(&directions) else "" });
+        } else if (is_ordered) {
             const has_expressions = mistake == .expression and self.expressions.trouble == .none;
             try out.writeAll(" ORDER BY ");
             const count = self.below(4);
             const bad_place = if (mistake == .order) self.below(count + 1) else null;
+            // No table is stored in this order, so sqlite3 has to sort the rows.
+            if (is_distinct and (count > 0 or !from.has_rowid)) try out.print("typeof({s}){s}, ", .{ self.pick(from.columns), self.pick(&directions) });
             for (0..count + 1) |i| {
                 if (i == bad_place) try out.print("{s}{s}, ", .{ self.pick(&bad_terms), self.pick(&directions) });
                 if (i < count) try out.print("{s}{s}{s}, ", .{ try self.orderValue(names.items, column_count, has_expressions), self.pick(&order_collations), self.pick(&directions) });
@@ -312,7 +324,7 @@ const Builder = struct {
             for (from.key, 0..) |column, i| try out.print("{s}{s}{s}", .{ if (i == 0) "" else ", ", column, self.pick(&directions) });
         }
         if (has_limit) try self.limit(out, mistake == .limit);
-        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered };
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_distinct = is_distinct };
     }
 
     /// Makes what comes before a `COLLATE` in a term of an `ORDER BY`.
@@ -379,11 +391,13 @@ const Builder = struct {
         };
         var sql: Io.Writer.Allocating = .init(self.arena);
         const out = &sql.writer;
-        try out.print("SELECT {s}{s} AS z, {s} FROM {s} ORDER BY {s}{s}", .{ self.pick(from.columns), written, from.key[0], from.name, term, self.pick(&directions) });
+        // With the rowid, all rows are different, so it does not matter in which order they are read.
+        const is_distinct = from.has_rowid and self.chance(1, 4);
+        try out.print("SELECT {s}{s}{s} AS z, {s} FROM {s} ORDER BY {s}{s}", .{ if (is_distinct) "DISTINCT " else "", self.pick(from.columns), written, from.key[0], from.name, term, self.pick(&directions) });
         for (from.key) |column| try out.print(", {s}", .{column});
         const has_limit = self.chance(1, 3);
         if (has_limit) try self.limit(out, false);
-        return .{ .sql = sql.written(), .column_count = 2, .has_limit = has_limit, .is_ordered = true };
+        return .{ .sql = sql.written(), .column_count = 2, .has_limit = has_limit, .is_ordered = true, .is_distinct = is_distinct };
     }
 
     /// Makes a statement whose values are all constants. It gives one row at most.
@@ -394,14 +408,16 @@ const Builder = struct {
         self.expressions.can_fail = false;
         var sql: Io.Writer.Allocating = .init(self.arena);
         const column_count = 1 + self.below(3);
-        for (0..column_count) |i| try sql.writer.print("{s}{s}", .{ if (i == 0) "SELECT " else ", ", try self.expressions.source() });
+        const is_distinct = self.chance(1, 4);
+        const start = if (is_distinct) "SELECT DISTINCT " else "SELECT ";
+        for (0..column_count) |i| try sql.writer.print("{s}{s}", .{ if (i == 0) start else ", ", try self.expressions.source() });
         if (self.chance(1, 2)) try sql.writer.print(" WHERE {s}", .{try self.expressions.source()});
         // There is nothing to sort, so sqlite3 does not even refuse a number that is too big here.
         const is_ordered = self.chance(1, 3);
         if (is_ordered) try sql.writer.print(" ORDER BY {d}{s}, coalesce({s}, 1)", .{ 1 + self.below(column_count), self.pick(&directions), try self.expressions.source() });
         const has_limit = self.chance(1, 3);
         if (has_limit) try self.limit(&sql.writer, false);
-        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered };
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_distinct = is_distinct };
     }
 
     fn format(self: *Builder, comptime text: []const u8, args: anytype) ![]const u8 {

@@ -370,7 +370,7 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
         .{ "SELECT 0x10000000000000000", "a hexadecimal number in the SQL does not fit in 64 bits" },
         .{ "SELECT 'a' LIKE 'b' ESCAPE 'cc'", "the text after ESCAPE must be a single character" },
         .{ "SELECT name FROM people ORDER BY 2", "a number in ORDER BY or GROUP BY is not that of a column of the answer" },
-        .{ "SELECT DISTINCT name FROM people", unsupported },
+        .{ "SELECT DISTINCT count(*) FROM people", unsupported },
         .{ "SELECT count(*) FROM people", unsupported },
         .{ "SELECT iif(age, 1, 0) FROM people", unsupported },
         .{ "SELECT 1 FROM people, empty", unsupported },

@@ -167,6 +167,7 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT 1 FROM \"{t}\"",
             "SELECT \"{a}\" || 'x', length(\"{z}\") FROM \"{t}\" WHERE \"{z}\" IS NOT NULL AND \"{a}\" <> 7",
             "SELECT \"{z}\" FROM \"{t}\" ORDER BY length(\"{z}\"), \"{a}\" DESC LIMIT 5",
+            "SELECT DISTINCT \"{z}\", \"{a}\" FROM \"{t}\"",
         }) |form| {
             var sql: []const u8 = try gpa.dupe(u8, form);
             defer gpa.free(sql);

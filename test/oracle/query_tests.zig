@@ -285,12 +285,12 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT DISTINCT s FROM t",          "SELECT s FROM t GROUP BY s",                    "SELECT count(*) FROM t",           "SELECT max(id) FROM t HAVING 1",
-                "SELECT count(*) FROM t ORDER BY 1", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",   "SELECT 1 ORDER BY count(*)",
-                "SELECT 1 FROM t, k",                "SELECT 1 FROM t JOIN k",                        "SELECT 1 FROM t LEFT JOIN k ON 1", "SELECT 1 FROM t NATURAL JOIN k",
-                "SELECT (SELECT 1)",                 "SELECT 1 FROM (SELECT 2)",                      "SELECT 1 UNION SELECT 2",          "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",                "SELECT a FROM computed",                        "SELECT 1 FROM sqlite_schema",      "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
-                "SELECT count(*) OVER () FROM t",
+                "SELECT DISTINCT count(*) FROM t",   "SELECT s FROM t GROUP BY s",                    "SELECT count(*) FROM t",              "SELECT max(id) FROM t HAVING 1",
+                "SELECT count(*) FROM t ORDER BY 1", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 1", "SELECT count(*) FROM t LIMIT 1",      "SELECT 1 ORDER BY count(*)",
+                "SELECT 1 FROM t, k",                "SELECT 1 FROM t JOIN k",                        "SELECT 1 FROM t LEFT JOIN k ON 1",    "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT (SELECT 1)",                 "SELECT 1 FROM (SELECT 2)",                      "SELECT 1 UNION SELECT 2",             "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",                "SELECT a FROM computed",                        "SELECT 1 FROM sqlite_schema",         "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT count(*) OVER () FROM t",    "SELECT count(DISTINCT s) FROM t",               "SELECT DISTINCT s FROM t GROUP BY s",
             };
             for (sources) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
@@ -485,6 +485,156 @@ test "query: ORDER BY has the answers of sqlite3" {
                 "SELECT -id AS id FROM t ORDER BY t.id", "SELECT c COLLATE binary AS z FROM t ORDER BY z, id",
             });
             _ = try compare(arena, space, sqlite3, "ordered.db", opened.db, sources.items, .same);
+        }
+    }.run);
+}
+
+const distinct_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, n, c TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, f REAL);
+    \\INSERT INTO t VALUES (1, 1, 'b', 'a', 1), (2, 1.0, 'Abc', 'a  ', 2), (3, NULL, NULL, 'A', 1), (4, NULL, 'abc', NULL, -0.0), (5, 2, 'ABC ', 'a ', 0);
+    \\INSERT INTO t VALUES (6, '1', 'B', '', NULL), (7, x'31', 'é', '  ', NULL), (8, 9007199254740993, 'É', NULL, 9e999), (9, 9007199254740992.0, 'abc', 'A ', 9e999);
+    \\CREATE TABLE k(v, a TEXT, b INT, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    \\INSERT INTO k VALUES (1, 'x', 2), ('two', 'y', 1), (NULL, 'z', 1), (1.0, 'x', 1);
+    \\CREATE TABLE empty(a);
+    \\CREATE TABLE third(id INTEGER PRIMARY KEY, a, b);
+    \\INSERT INTO third VALUES (1, 1, 5), (2, 1, 4), (3, 2, 2), (4, -9223372036854775808, 3), (5, 5, 1);
+;
+
+test "query: DISTINCT has the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "distinct.db", distinct_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "distinct.db");
+            defer opened.deinit();
+            // sqlite3 promises no order for these, so only the set of rows is compared. The number is how many there are.
+            const unordered = [_]struct { []const u8, usize }{
+                .{ "SELECT DISTINCT n FROM t", 7 },
+                .{ "SELECT DISTINCT c FROM t", 6 },
+                .{ "SELECT DISTINCT r FROM t", 4 },
+                .{ "SELECT DISTINCT f FROM t", 5 },
+                .{ "SELECT DISTINCT f + 0, typeof(f) FROM t", 5 },
+                // A COLLATE, and expressions with and without the collation of the column.
+                .{ "SELECT DISTINCT c COLLATE binary FROM t", 8 },
+                .{ "SELECT DISTINCT c COLLATE rtrim AS z FROM t", 8 },
+                .{ "SELECT DISTINCT +c, CAST(c AS TEXT) FROM t", 6 },
+                .{ "SELECT DISTINCT c || '' FROM t", 8 },
+                .{ "SELECT DISTINCT (c COLLATE nocase) || '' FROM t", 6 },
+                .{ "SELECT DISTINCT r COLLATE nocase FROM t", 6 },
+                .{ "SELECT DISTINCT typeof(n) FROM t", 5 },
+                .{ "SELECT DISTINCT n IS NULL, c IS NULL FROM t", 3 },
+                .{ "SELECT DISTINCT c, n FROM t WHERE id < 5", 4 },
+                .{ "SELECT DISTINCT n FROM t WHERE c = 'abc'", 3 },
+                .{ "SELECT DISTINCT 1 FROM t", 1 },
+                .{ "SELECT DISTINCT * FROM t", 9 },
+                .{ "SELECT DISTINCT b FROM k", 2 },
+                .{ "SELECT DISTINCT v FROM k", 3 },
+                .{ "SELECT DISTINCT a FROM empty", 0 },
+                .{ "SELECT DISTINCT 1, NULL", 1 },
+                .{ "SELECT DISTINCT 1 WHERE 0", 0 },
+                .{ "SELECT ALL n FROM t", 9 },
+            };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for (unordered) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                try sources.append(arena, case[0]);
+                const outcome = try answer(arena, opened.db, case[0]);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+            }
+            _ = try compare(arena, space, sqlite3, "distinct.db", opened.db, sources.items, .any);
+
+            const ordered = [_]struct { []const u8, usize }{
+                .{ "SELECT DISTINCT n FROM t ORDER BY n", 7 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY 1", 6 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY c DESC", 6 },
+                .{ "SELECT DISTINCT c AS z FROM t ORDER BY z COLLATE binary", 6 },
+                .{ "SELECT DISTINCT r, n IS NULL FROM t ORDER BY 2, 1 DESC NULLS FIRST", 6 },
+                // The place comes from the first of the rows that are the same.
+                .{ "SELECT DISTINCT c FROM t ORDER BY -id", 6 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY id", 6 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY id DESC", 6 },
+                .{ "SELECT DISTINCT typeof(n) FROM t ORDER BY length(n), id", 5 },
+                // The rows that are left out do not count for the limit.
+                .{ "SELECT DISTINCT c FROM t ORDER BY c LIMIT 2", 2 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY c LIMIT 2 OFFSET 1", 2 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY id LIMIT 3 OFFSET 2", 3 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY id DESC LIMIT 1, 9", 5 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY c DESC, id LIMIT -1 OFFSET 5", 1 },
+                .{ "SELECT DISTINCT c FROM t ORDER BY c LIMIT 0", 0 },
+                .{ "SELECT DISTINCT b FROM k ORDER BY b", 2 },
+                .{ "SELECT DISTINCT 1 AS n ORDER BY n LIMIT 1 OFFSET 1", 0 },
+            };
+            sources.clearRetainingCapacity();
+            for (ordered) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                try sources.append(arena, case[0]);
+                const outcome = try answer(arena, opened.db, case[0]);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+            }
+            // The tables have no index, so sqlite3 reads them in the same order, and these need no `ORDER BY`.
+            try sources.appendSlice(arena, &.{ "SELECT DISTINCT n FROM t NOT INDEXED LIMIT 2 OFFSET 1", "SELECT DISTINCT c FROM t NOT INDEXED WHERE +id > 1 LIMIT 3" });
+            _ = try compare(arena, space, sqlite3, "distinct.db", opened.db, sources.items, .same);
+
+            const first = try answer(arena, opened.db, "SELECT DISTINCT n FROM t WHERE n = 1");
+            try testing.expectEqualDeep(&[_][]const statements.Value{&.{.{ .integer = 1 }}}, first.rows);
+        }
+    }.run);
+}
+
+test "query: a statement with a DISTINCT is refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "distinct.db", distinct_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "distinct.db");
+            defer opened.deinit();
+            const failing = "abs(-9223372036854775808)";
+            const too_big = "0x10000000000000000";
+            // These are compared as statements alone, with the rows before the one that is refused.
+            for ([_]struct { []const u8, usize, ?Error }{
+                .{ "SELECT DISTINCT abs(a) FROM third", 2, error.IntegerOverflow },
+                .{ "SELECT DISTINCT abs(a) FROM third LIMIT 2", 2, null },
+                .{ "SELECT DISTINCT abs(a) FROM third LIMIT 3", 2, error.IntegerOverflow },
+                // The columns are computed for the rows that the offset skips, and for those that the limit leaves out.
+                .{ "SELECT DISTINCT abs(a) FROM third LIMIT 1 OFFSET 3", 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT id + abs(a) FROM third LIMIT 1 OFFSET 4", 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT abs(a) FROM third ORDER BY b LIMIT 1", 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT abs(a) FROM third ORDER BY 1", 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT abs(a) FROM third ORDER BY id DESC", 1, error.IntegerOverflow },
+                .{ "SELECT DISTINCT abs(a) FROM third WHERE id <> 4 ORDER BY id DESC", 3, null },
+                // A term is computed only for a row that was not there before.
+                .{ "SELECT DISTINCT 1 FROM third ORDER BY abs(a)", 1, null },
+                .{ "SELECT DISTINCT a > 0 FROM third ORDER BY abs(a)", 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT 1 FROM third WHERE abs(a)", 1, error.IntegerOverflow },
+                .{ "SELECT DISTINCT " ++ failing ++ " FROM empty", 0, null },
+                .{ "SELECT DISTINCT " ++ failing, 0, error.IntegerOverflow },
+                .{ "SELECT DISTINCT a FROM third LIMIT 'x'", 0, error.DatatypeMismatch },
+                // The collation of a column is looked for even if there are no rows.
+                .{ "SELECT DISTINCT a COLLATE nope FROM empty", 0, error.UnknownCollation },
+                .{ "SELECT DISTINCT id, a COLLATE nope FROM third LIMIT 0", 0, error.UnknownCollation },
+                .{ "SELECT DISTINCT 'a' COLLATE nope", 0, error.UnknownCollation },
+                .{ "SELECT DISTINCT 1 FROM empty ORDER BY a COLLATE nope", 0, error.UnknownCollation },
+                .{ "SELECT DISTINCT " ++ too_big ++ " FROM empty", 0, error.HexTooBig },
+                .{ "SELECT DISTINCT a > 0 FROM third ORDER BY id, " ++ too_big, 2, null },
+                .{ "SELECT DISTINCT 1 ORDER BY " ++ too_big, 1, null },
+                .{ "SELECT DISTINCT a FROM empty ORDER BY 2", 0, error.OutOfRange },
+                .{ "SELECT DISTINCT nope FROM empty", 0, error.UnknownColumn },
+            }) |case| {
+                const sql, const row_count, const refusal = case;
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(refusal, outcome.refusal);
+                try testing.expectEqual(row_count, outcome.rows.len);
+                const expected = try statements.run(arena, space, sqlite3, "distinct.db", &.{.{ .sql = sql, .columns = 1 + std.mem.count(u8, sql, "id, a COLLATE") }}, &log.writer);
+                try testing.expectEqualDeep(expected[0].rows, outcome.rows);
+                if (outcome.refusal) |err| try expectReason(err, expected[0].refusal) else try testing.expectEqual(null, expected[0].refusal);
+            }
         }
     }.run);
 }
@@ -1042,6 +1192,8 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.refused_limit > seeds.count / 4);
             try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
             try testing.expect(seen.ordered_and_limited > seeds.count);
+            try testing.expect(seen.distinct_with_rows > 2 * seeds.count);
+            try testing.expect(seen.distinct_shorter > seeds.count);
         }
     }.run);
 }
@@ -1060,6 +1212,10 @@ const SeenAnswers = struct {
     ordered_with_rows: usize = 0,
     /// How many of `ordered_with_rows` have a `LIMIT`.
     ordered_and_limited: usize = 0,
+    /// How many of `with_rows` have a `DISTINCT`.
+    distinct_with_rows: usize = 0,
+    /// How many of `distinct_with_rows` have fewer rows than without the `DISTINCT`.
+    distinct_shorter: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -1114,6 +1270,11 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             seen.ordered_with_rows += 1;
             if (query.has_limit) seen.ordered_and_limited += 1;
         }
+        if (query.is_distinct and outcome.rows.len > 0 and outcome.refusal == null) {
+            seen.distinct_with_rows += 1;
+            const without = try std.mem.replaceOwned(u8, arena, query.sql, "SELECT DISTINCT ", "SELECT ");
+            if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.distinct_shorter += 1;
+        }
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
         };
@@ -1142,7 +1303,7 @@ test "query: a statement that azito does not support fails the comparison of a s
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
             const supported: query_gen.Query = .{ .sql = "SELECT a FROM t", .column_count = 1 };
-            const unsupported: query_gen.Query = .{ .sql = "SELECT DISTINCT a FROM t", .column_count = 1 };
+            const unsupported: query_gen.Query = .{ .sql = "SELECT max(a) FROM t", .column_count = 1 };
             const setup = "CREATE TABLE t(a);\nINSERT INTO t VALUES (1), (1);\n";
             var seen: SeenAnswers = .{};
             var log: Io.Writer.Allocating = .init(arena);
@@ -1153,7 +1314,7 @@ test "query: a statement that azito does not support fails the comparison of a s
             const result = compareScript(arena, space, sqlite3, 77, .{ .setup = setup, .queries = &.{ supported, unsupported } }, &seen, &log.writer);
             try testing.expectError(error.Unsupported, result);
             errdefer std.debug.print("{s}", .{log.written()});
-            for ([_][]const u8{ "seed: 77\n", "sql: SELECT DISTINCT a FROM t\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
+            for ([_][]const u8{ "seed: 77\n", "sql: SELECT max(a) FROM t\n" }) |part| try testing.expect(std.mem.find(u8, log.written(), part) != null);
             try testing.expect(std.mem.find(u8, log.written(), supported.sql) == null);
         }
     }.run);

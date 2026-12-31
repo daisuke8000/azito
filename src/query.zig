@@ -11,19 +11,26 @@
 //! rowid, nothing is sorted: the table is read in that order, or from its last row to its first. The
 //! other terms do not matter then, because no two rows have the same rowid.
 //!
+//! For a `DISTINCT`, the columns of every row are computed, and those of each different row are kept in memory.
+//! Two rows are the same if all their values are, each compared as an `ORDER BY` of that column does. The first
+//! one that is read is given. A row that was there before does not count for the `OFFSET` and `LIMIT`, and the
+//! terms of the `ORDER BY` are not computed for it.
+//!
 //! If nothing is sorted, nothing is read or computed after the last row that a `LIMIT` lets through, so a
 //! mistake or damage after that row is not noticed. For the rows that an `OFFSET` skips, only the
-//! conditions are computed.
+//! conditions are computed, unless there is a `DISTINCT`.
 //!
-//! These are refused with `error.Unsupported`: `DISTINCT`, `GROUP BY`, `HAVING`, aggregate functions,
-//! `INDEXED BY`, tables that `Database.table` refuses so, files whose text is UTF-16, and what
-//! `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in another
-//! order.
+//! These are refused with `error.Unsupported`: `GROUP BY`, `HAVING`, aggregate functions, `INDEXED BY`,
+//! tables that `Database.table` refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`,
+//! and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in another order.
 //!
-//! No index is used, and this can be seen in three ways:
+//! No index is used, and this can be seen in four ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
+//! * Rows that are the same for a `DISTINCT` can still look different, such as 1 and 1.0, or `a` and `A` with
+//!   `NOCASE`. sqlite3 gives the first one that it reads, and with an index, or if it reads the table from its
+//!   end to sort by the primary key of a `WITHOUT ROWID` table, that can be another one.
 //! * If an index, the primary key of a `WITHOUT ROWID` table, or a condition such as `a = 1` already
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
@@ -40,11 +47,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Collation = @import("compare.zig").Collation;
 const Column = @import("create_table.zig").Column;
 const convert = @import("convert.zig");
 const Cursor = @import("database.zig").Cursor;
 const Database = @import("database.zig").Database;
 const Definition = @import("create_table.zig").Definition;
+const distinct = @import("distinct.zig");
 const Entry = @import("schema.zig").Entry;
 const evaluate = @import("evaluate.zig");
 const Expression = @import("evaluate.zig").Expression;
@@ -86,13 +95,15 @@ pub const Statement = struct {
     is_backward: bool,
     /// One for each column of the result.
     columns: []const Expression,
+    /// How to compare each of `columns` to find the rows that are the same. null if there is no `DISTINCT`.
+    distinct_collations: ?[]const Collation,
     /// How many values the expressions need from a row.
     value_count: usize,
     /// What `row_conditions` need.
     condition_needs: Needs,
-    /// What `keys` need besides that.
+    /// What `keys` need besides what was read before. With a `DISTINCT`, that includes what `columns` need.
     key_needs: Needs,
-    /// What `columns` need besides those.
+    /// What `columns` need besides what was read before. Without a `DISTINCT`, that includes what `keys` need.
     column_needs: Needs,
     limit: ?Limit,
 
@@ -114,7 +125,7 @@ pub const Statement = struct {
         var reader: sql_select.Reader = .init(arena, try arena.dupe(u8, sql));
         const select = try reader.next() orelse return error.NotOneStatement;
         if (try reader.next() != null) return error.NotOneStatement;
-        if (select.is_distinct or select.group_by.len > 0 or select.having != null) return error.Unsupported;
+        if (select.group_by.len > 0 or select.having != null) return error.Unsupported;
 
         const query = try resolve.resolve(arena, &select, entries);
         const definition = if (query.table) |table| table.definition else null;
@@ -135,6 +146,16 @@ pub const Statement = struct {
         }
         const condition_value_count = preparer.columns.items.len;
 
+        // With a `DISTINCT`, the columns are computed before the keys, so the values for them are read first.
+        const columns = try arena.alloc(Expression, query.columns.len);
+        const distinct_collations = if (query.is_distinct) try arena.alloc(Collation, query.columns.len) else null;
+        if (distinct_collations) |collations| for (columns, collations, query.columns) |*prepared, *collation, *column| {
+            const term = try preparer.prepareTerm(&column.expression, true);
+            prepared.* = term.expression;
+            collation.* = term.collation;
+        };
+        const distinct_value_count = preparer.columns.items.len;
+
         const starts_with_rowid = query.order_by.len > 0 and isRowid(&query.order_by[0].expression);
         // Without a table, there is only one row.
         const is_sorted = query.order_by.len > 0 and query.table != null and !starts_with_rowid;
@@ -149,8 +170,9 @@ pub const Statement = struct {
         }
         const key_value_count = preparer.columns.items.len;
 
-        const columns = try arena.alloc(Expression, query.columns.len);
-        for (columns, query.columns) |*prepared, *column| prepared.* = try preparer.prepare(&column.expression);
+        if (!query.is_distinct) for (columns, query.columns) |*prepared, *column| {
+            prepared.* = try preparer.prepare(&column.expression);
+        };
         const limit: ?Limit = if (query.limit) |*limit| .{
             .count = try preparer.prepare(&limit.count),
             .offset = if (limit.offset) |*offset| try preparer.prepare(offset) else null,
@@ -158,8 +180,9 @@ pub const Statement = struct {
 
         const sources = preparer.columns.items;
         const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
-        const key_needs: Needs = try .init(arena, definition, sources, condition_value_count, key_value_count);
-        const column_needs: Needs = try .init(arena, definition, sources, key_value_count, sources.len);
+        const key_needs: Needs = try .init(arena, definition, sources, distinct_value_count, key_value_count);
+        const column_start, const column_end = if (query.is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
+        const column_needs: Needs = try .init(arena, definition, sources, column_start, column_end);
         return .{
             .arena = arena_state,
             .table = if (query.table) |table| table.entry else null,
@@ -169,6 +192,7 @@ pub const Statement = struct {
             .key_terms = if (is_sorted) key_terms else &.{},
             .is_backward = starts_with_rowid and query.order_by[0].is_descending,
             .columns = columns,
+            .distinct_collations = distinct_collations,
             .value_count = sources.len,
             .condition_needs = condition_needs,
             .key_needs = key_needs,
@@ -284,10 +308,12 @@ pub const Rows = struct {
     arena: std.heap.ArenaAllocator,
     /// Holds the rows if they are sorted. It is there from the first `next` on.
     sorter: ?sort.Sorter = null,
+    /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
+    seen: ?distinct.Set = null,
     state: State = .start,
     /// How many more rows to give. null if there is no limit.
     remaining: ?u64 = null,
-    /// How many more rows to skip, of those for which the `WHERE` is true.
+    /// How many more rows to skip, of those for which the `WHERE` is true and that a `DISTINCT` keeps.
     to_skip: u64 = 0,
 
     const State = union(enum) {
@@ -315,6 +341,7 @@ pub const Rows = struct {
     pub fn deinit(self: *Rows) void {
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.sorter) |*sorter| sorter.deinit();
+        if (self.seen) |*seen| seen.deinit();
         self.arena.deinit();
         self.statement.deinit();
         self.* = undefined;
@@ -325,7 +352,8 @@ pub const Rows = struct {
         return self.statement.columns.len;
     }
 
-    /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns.
+    /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns. With a
+    /// `DISTINCT`, rows that are the same as an earlier one are left out.
     /// Returns null when there are no more, or when the `LIMIT` lets no more through. The values can be
     /// used until `next` or `deinit` is called. If the rows are sorted, the first call reads all of them.
     ///
@@ -348,6 +376,7 @@ pub const Rows = struct {
                 if (self.statement.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
                 if (!try areTrue(arena, self.statement.constant_conditions, &.{})) return null;
+                if (self.statement.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
                 if (self.statement.keys.len > 0) try self.sortRows();
             },
             .row => if (self.remaining == 0) return null,
@@ -378,13 +407,16 @@ pub const Rows = struct {
         const sorter = &self.sorter.?;
         while (try self.advance()) {
             const values = try self.readConditions() orelse continue;
-            const arena = self.arena.allocator();
+            const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse continue else null;
             try self.readNeeds(&statement.key_needs, values);
-            const keys = try compute(arena, statement.keys, values);
-            // As in sqlite3, the columns are not computed for a row that is left out.
+            const keys = try compute(self.arena.allocator(), statement.keys, values);
+            // As in sqlite3, the columns are not computed for a row that is left out, unless there is a `DISTINCT`.
             if (!sorter.accepts(keys)) continue;
-            try self.readNeeds(&statement.column_needs, values);
-            try sorter.add(keys, try compute(arena, statement.columns, values));
+            try sorter.add(keys, distinct_columns orelse try self.computeColumns(values));
+        }
+        if (self.seen) |*seen| {
+            seen.deinit();
+            self.seen = null;
         }
         // Nothing of the rows that were read is needed any more.
         _ = self.arena.reset(.free_all);
@@ -421,18 +453,29 @@ pub const Rows = struct {
         return if (is_first) cursor.first() else cursor.next();
     }
 
-    /// Computes the columns for the current row of the table. Returns null if a condition is not true, or
-    /// if the `OFFSET` skips the row.
+    /// Computes the columns for the current row of the table. Returns null if a condition is not true, if a
+    /// `DISTINCT` leaves out the row, or if the `OFFSET` skips it.
     fn readRow(self: *Rows) Error!?[]const Value {
         const values = try self.readConditions() orelse return null;
+        // A row that is there twice counts only once for the `OFFSET`.
+        const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse return null else null;
         if (self.to_skip > 0) {
             self.to_skip -= 1;
             return null;
         }
-        // Only now, so that a long value is not read for a row that is left out.
+        // Without a `DISTINCT`, only now, so that a long value is not read for a row that is left out.
+        return try toValues(self.arena.allocator(), distinct_columns orelse try self.computeColumns(values));
+    }
+
+    /// Computes the columns, and returns null if an earlier row had the same.
+    fn computeDistinct(self: *Rows, values: []record.Value) Error!?[]const record.Value {
+        const columns = try self.computeColumns(values);
+        return if (try self.seen.?.add(columns)) columns else null;
+    }
+
+    fn computeColumns(self: *Rows, values: []record.Value) Error![]const record.Value {
         try self.readNeeds(&self.statement.column_needs, values);
-        const arena = self.arena.allocator();
-        return try toValues(arena, try compute(arena, self.statement.columns, values));
+        return compute(self.arena.allocator(), self.statement.columns, values);
     }
 
     /// Forgets the previous row. Returns room for the values of the current one, with those that the conditions
@@ -595,10 +638,10 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT DISTINCT a FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",        "SELECT count(*) FROM t ORDER BY 1", "SELECT a FROM t LIMIT count(*)",
-            "SELECT count(*) FROM t",   "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",         "SELECT 1 FROM t JOIN u",            "SELECT (SELECT 1)",
-            "SELECT 1 UNION SELECT 2",  "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",     "INSERT INTO t VALUES (1)",          "SELECT a -> 1 FROM t",
-            "SELECT a FROM t WHERE ?1", "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)",
+            "SELECT DISTINCT max(a) FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",        "SELECT count(*) FROM t ORDER BY 1", "SELECT a FROM t LIMIT count(*)",
+            "SELECT count(*) FROM t",        "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",         "SELECT 1 FROM t JOIN u",            "SELECT (SELECT 1)",
+            "SELECT 1 UNION SELECT 2",       "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",     "INSERT INTO t VALUES (1)",          "SELECT a -> 1 FROM t",
+            "SELECT a FROM t WHERE ?1",      "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)", "SELECT count(DISTINCT a) FROM t",   "SELECT DISTINCT a FROM t GROUP BY a",
         } },
         .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
         .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },
@@ -825,6 +868,92 @@ test "query: a mistake in or beside an ORDER BY is found only in what is compute
         errdefer std.debug.print("sql: {s}\n", .{case[1]});
         try testing.expectError(case[0], db.query(case[1]));
     }
+}
+
+test "query: DISTINCT gives the first of the rows that are the same" {
+    var fixture: Fixture = undefined;
+    // 1, 1.0, NULL, `b`, `B`, NULL, and `b `.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a COLLATE nocase)",
+        .node = .{ .rows = &.{ "\x03\x00\x09", "\x03\x00\x07\x3f\xf0\x00\x00\x00\x00\x00\x00", "\x03\x00\x00", "\x03\x00\x0fb", "\x03\x00\x0fB", "\x03\x00\x00", "\x03\x00\x11b " } },
+    }, .{ .sql = "CREATE TABLE u(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const all = [_][]const Value{ &.{one}, &.{.null}, &.{textValue("b")}, &.{textValue("b ")} };
+    for ([_]struct { []const u8, []const []const Value }{
+        .{ "a FROM t", &all },
+        .{ "a FROM t LIMIT 2", all[0..2] },
+        // The rows that are left out do not count.
+        .{ "a FROM t LIMIT 2 OFFSET 1", all[1..3] },
+        .{ "a FROM t LIMIT -1 OFFSET 3", all[3..] },
+        .{ "a FROM t LIMIT 0", &.{} },
+        .{ "a FROM t WHERE id > 4", &.{ &.{textValue("B")}, &.{.null}, &.{textValue("b ")} } },
+        // The collation is that of an ORDER BY.
+        .{ "a COLLATE rtrim FROM t WHERE id > 3", &.{ &.{textValue("b")}, &.{textValue("B")}, &.{.null} } },
+        .{ "a || '' FROM t WHERE id > 3", &.{ &.{textValue("b")}, &.{textValue("B")}, &.{.null}, &.{textValue("b ")} } },
+        .{ "a FROM t ORDER BY a", &.{ all[1], all[0], all[2], all[3] } },
+        .{ "a FROM t ORDER BY a DESC LIMIT 2 OFFSET 1", &.{ all[2], all[0] } },
+        // The first of the rows that are the same decides its place.
+        .{ "a FROM t ORDER BY -id", &.{ all[3], all[2], all[1], all[0] } },
+        .{ "a FROM t ORDER BY id DESC", &.{ all[3], all[1], &.{textValue("B")}, &.{.{ .real = 1 }} } },
+        .{ "typeof(a) FROM t ORDER BY typeof(a) = 'null', id LIMIT 2", &.{ &.{textValue("integer")}, &.{textValue("real")} } },
+        .{ "a IS NULL, 5 FROM t", &.{ &.{ .{ .integer = 0 }, .{ .integer = 5 } }, &.{ one, .{ .integer = 5 } } } },
+        .{ "1", &.{&.{one}} },
+        .{ "1 LIMIT 1 OFFSET 1", &.{} },
+        .{ "a FROM u LIMIT 0", &.{} },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        try expectRows(case[1], db, try std.fmt.bufPrint(&sql, "SELECT DISTINCT {s}", .{case[0]}));
+    }
+    try expectFailure(error.Corrupt, db, "SELECT DISTINCT a FROM u");
+}
+
+test "query: DISTINCT computes the columns of every row up to the LIMIT, and the ORDER BY only of new rows" {
+    var fixture: Fixture = undefined;
+    // 1, 1, the smallest integer, and 0.
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(a)",
+        .node = .{ .rows = &.{ "\x02\x09", "\x02\x09", "\x02\x06\x80\x00\x00\x00\x00\x00\x00\x00", "\x02\x08" } },
+    }, .{ .sql = "CREATE TABLE u(a, b COLLATE nope)" } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: []const Value = &.{.{ .integer = 1 }};
+    try expectRows(&.{one}, db, "SELECT DISTINCT abs(a) FROM t LIMIT 1");
+    // Without the DISTINCT, the columns of a row that is skipped are not computed.
+    try expectFailure(error.IntegerOverflow, db, "SELECT DISTINCT abs(a) FROM t LIMIT 1 OFFSET 2");
+    try expectFailure(error.IntegerOverflow, db, "SELECT DISTINCT abs(a) FROM t ORDER BY +rowid LIMIT 1");
+    try expectRows(&.{one}, db, "SELECT DISTINCT 1 FROM t ORDER BY abs(a)");
+    try expectFailure(error.IntegerOverflow, db, "SELECT DISTINCT a FROM t ORDER BY abs(a)");
+    // The collation of a column is needed, even if there are no rows.
+    for ([_][]const u8{ "SELECT DISTINCT b FROM u", "SELECT DISTINCT rowid, a COLLATE nope FROM u LIMIT 0", "SELECT DISTINCT 1 COLLATE nope" }) |sql| {
+        errdefer std.debug.print("sql: {s}\n", .{sql});
+        try testing.expectError(error.UnknownCollation, db.query(sql));
+    }
+    try expectRows(&.{}, db, "SELECT b FROM u");
+}
+
+fn readDistinct(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "SELECT DISTINCT s || '!' COLLATE nocase FROM t", &.{ "C!", "b!" } },
+        .{ "SELECT DISTINCT s || '!' COLLATE nocase FROM t ORDER BY s", &.{ "C!", "b!" } },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |text| try testing.expectEqualStrings(text, (try rows.next()).?[0].text.bytes);
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: running out of memory in a DISTINCT is reported without a leak" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0fC", "\x02\x0fb", "\x02\x0fB" } } }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readDistinct, .{fixture.file});
 }
 
 fn readSorted(gpa: Allocator, file: Storage) !void {

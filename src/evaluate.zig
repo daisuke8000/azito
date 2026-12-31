@@ -474,15 +474,16 @@ pub const Preparer = struct {
         return .{ .expression = prepared.expression, .is_constant = prepared.is_constant or prepared.known_truth != null };
     }
 
-    /// One term of an `ORDER BY`.
+    /// One term of an `ORDER BY`, or one column of a `DISTINCT`.
     pub const Term = struct {
         expression: Expression,
         /// For comparing the values of two rows.
         collation: Collation,
     };
 
-    /// Prepares one term of an `ORDER BY`. sqlite3 does not make the code for a term that changes nothing, and
-    /// then it does not notice a number that is too big. For such a term, `is_computed` is false.
+    /// Prepares one term of an `ORDER BY`, or one column of a `DISTINCT`. sqlite3 does not make the code for a
+    /// term that changes nothing, and then it does not notice a number that is too big. For such a term,
+    /// `is_computed` is false. A column is always computed.
     pub fn prepareTerm(self: *Preparer, resolved: *const Resolved, is_computed: bool) PrepareError!Term {
         self.function_error = null;
         const prepared = try self.part(resolved);

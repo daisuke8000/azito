@@ -56,12 +56,13 @@ const help =
     \\  One row per line, with the values in the same form as dump without
     \\  --canonical. The SQL is one SELECT statement on one table, or on none:
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
-    \\  Joins, subqueries, aggregate functions, GROUP BY and DISTINCT are not supported
-    \\  yet. Neither are some other functions, the tables that dump cannot read, and
-    \\  files whose text is UTF-16.
+    \\  Joins, subqueries, aggregate functions and GROUP BY are not supported yet.
+    \\  Neither are some other functions, the tables that dump cannot read, and files
+    \\  whose text is UTF-16.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY sorts the rows in memory before the first one is printed,
-    \\  unless its first term is the rowid.
+    \\  unless its first term is the rowid. DISTINCT keeps every different row in
+    \\  memory, and gives the first of those that are the same.
     \\
     \\escapes
     \\  Names and text are printed as UTF-8. A backslash is \\, a tab is \t, a line

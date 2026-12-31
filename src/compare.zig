@@ -3,6 +3,7 @@
 //! The values are compared as they are. Converting them by the affinity of a column comes before this.
 
 const std = @import("std");
+const Hasher = std.hash.Wyhash;
 const Order = std.math.Order;
 const Value = @import("record.zig").Value;
 const testing = std.testing;
@@ -114,6 +115,58 @@ fn orderNocase(a: []const u8, b: []const u8) Order {
     return std.math.order(a.len, b.len);
 }
 
+/// Adds `value` to `hasher`, so that values for which `order` gives `.eq` with `collation` have the same hash.
+pub fn hash(hasher: *Hasher, value: Value, collation: Collation) void {
+    hasher.update(&.{@backingInt(Class.of(value))});
+    switch (Class.of(value)) {
+        .null => {},
+        .number => hashNumber(hasher, value),
+        .text => hashText(hasher, value.text, collation),
+        .blob => hashBytes(hasher, value.blob),
+    }
+}
+
+/// A real number that is equal to an integer has the hash of that integer. This includes -0.0.
+fn hashNumber(hasher: *Hasher, value: Value) void {
+    const integer = switch (value) {
+        .integer => |integer| integer,
+        .real => |real| whole: {
+            if (real >= -0x1p63 and real < 0x1p63 and @trunc(real) == real) break :whole @as(i64, @trunc(real));
+            return hasher.update(std.mem.asBytes(&real));
+        },
+        else => unreachable,
+    };
+    hasher.update(std.mem.asBytes(&integer));
+}
+
+fn hashText(hasher: *Hasher, text: []const u8, collation: Collation) void {
+    switch (collation) {
+        .binary => hashBytes(hasher, text),
+        .rtrim => hashBytes(hasher, std.mem.trimEnd(u8, text, " ")),
+        .nocase => {
+            // After a NUL, only the length counts, as in `orderNocase`.
+            var rest = text[0 .. std.mem.findScalar(u8, text, 0) orelse text.len];
+            var buffer: [64]u8 = undefined;
+            while (rest.len > 0) {
+                const len = @min(rest.len, buffer.len);
+                hasher.update(std.ascii.lowerString(&buffer, rest[0..len]));
+                rest = rest[len..];
+            }
+            hashLength(hasher, text.len);
+        },
+    }
+}
+
+/// The length keeps the bytes of one value apart from those of the next.
+fn hashBytes(hasher: *Hasher, bytes: []const u8) void {
+    hasher.update(bytes);
+    hashLength(hasher, bytes.len);
+}
+
+fn hashLength(hasher: *Hasher, len: usize) void {
+    hasher.update(std.mem.asBytes(&len));
+}
+
 /// Checks the order of `a` and `b` in both directions.
 fn expectOrder(expected: Order, a: Value, b: Value, collation: Collation) !void {
     errdefer std.debug.print("{any} and {any} with {t}\n", .{ a, b, collation });
@@ -202,6 +255,12 @@ test "compare: collations are found by name in any case, and no others" {
     }
 }
 
+fn hashOf(value: Value, collation: Collation) u64 {
+    var hasher: Hasher = .init(0);
+    hash(&hasher, value, collation);
+    return hasher.final();
+}
+
 test "compare: the order of any three values fits together" {
     const values = [_]Value{
         .null,                                .{ .real = std.math.nan(f64) },
@@ -228,6 +287,8 @@ test "compare: the order of any three values fits together" {
             for (values) |b| {
                 const ab = order(a, b, collation);
                 try expectOrder(ab, a, b, collation);
+                // Here no two values that differ have the same hash by chance.
+                try testing.expectEqual(ab == .eq, hashOf(a, collation) == hashOf(b, collation));
                 for (values) |c| {
                     errdefer std.debug.print("{any}, {any} and {any} with {t}\n", .{ a, b, c, collation });
                     const bc = order(b, c, collation);
