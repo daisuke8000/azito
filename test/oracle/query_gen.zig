@@ -119,11 +119,13 @@ const order_collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE
 const directions = [_][]const u8{ "", "", " ASC", " DESC", " DESC", " NULLS FIRST", " NULLS LAST", " ASC NULLS LAST", " DESC NULLS FIRST", " DESC NULLS LAST" };
 /// sqlite3 refuses these, wherever they are in an `ORDER BY`.
 const bad_terms = [_][]const u8{ "0", "99", "-1", "+(99)", "nope", "nope(1)", "1 COLLATE nope", "k COLLATE nope" };
-const aggregate_names = [_][]const u8{ "count", "count", "sum", "sum", "total", "avg", "min", "min", "max", "MAX" };
+const aggregate_names = [_][]const u8{ "count", "count", "sum", "sum", "total", "avg", "min", "min", "max", "MAX", "group_concat", "Group_Concat" };
+/// What `group_concat` can have as its second argument, besides a column.
+const separators = [_][]const u8{ "'-'", "', '", "''", "','", "NULL", "1.5", "x'2f'", "'é' COLLATE nocase" };
 /// sqlite3 refuses these in the result.
-const misused_calls = [_][]const u8{ "sum(count(*))", "max(abs(min(k)))", "count(1 + sum(a))", "max()", "min(*)", "sum()", "avg(a, b)", "total(*)", "count(a, b)", "sum(DISTINCT a, b)" };
+const misused_calls = [_][]const u8{ "sum(count(*))", "max(abs(min(k)))", "count(1 + sum(a))", "max()", "min(*)", "sum()", "avg(a, b)", "total(*)", "count(a, b)", "sum(DISTINCT a, b)", "count(DISTINCT)", "group_concat(DISTINCT a, b)", "group_concat(DISTINCT k, '-')", "group_concat()", "group_concat(a, b, k)", "group_concat(a, max(b))" };
 /// sqlite3 refuses these in the conditions, even beside a result with an aggregate function.
-const misused_conditions = [_][]const u8{ "count(*) > 0", "k = max(k)", "sum(a) IS NULL", "abs(total(b))", "avg()", "NOT count(DISTINCT a)" };
+const misused_conditions = [_][]const u8{ "count(*) > 0", "k = max(k)", "sum(a) IS NULL", "abs(total(b))", "avg()", "NOT count(DISTINCT a)", "group_concat(a, b) = '1'", "count(DISTINCT)" };
 /// These go into the tables besides the cells that `Expressions` makes.
 const more_cells = [_]Value{
     .{ .text = "é" },
@@ -703,13 +705,14 @@ const Builder = struct {
         // With no other function beside it, this needs only one row.
         if (has_rowid and self.chance(1, 6)) return self.pick(&.{ "max(rowid)", "min(rowid)", "max(oid)", "min(DISTINCT rowid)" });
         const argument = if (self.chance(2, 3)) self.pick(names) else try self.format("({s})", .{try self.expressions.source()});
-        return self.format("{s}({s}{s}{s}{s})", .{
-            self.pick(&aggregate_names),
-            self.pick(&.{ "", "", "", "DISTINCT ", "ALL " }),
-            if (has_rowid) "" else "+",
-            argument,
-            self.pick(&order_collations),
-        });
+        const sign = if (has_rowid) "" else "+";
+        const name = self.pick(&aggregate_names);
+        const quantifier = self.pick(&.{ "", "", "", "DISTINCT ", "ALL " });
+        const collation = self.pick(&order_collations);
+        // A `DISTINCT` allows only one argument.
+        const has_separator = std.ascii.eqlIgnoreCase(name, "group_concat") and !std.mem.eql(u8, quantifier, "DISTINCT ") and self.chance(2, 3);
+        const separator = if (!has_separator) "" else if (self.chance(1, 3)) try self.format(", {s}{s}", .{ sign, self.pick(names) }) else try self.format(", {s}", .{self.pick(&separators)});
+        return self.format("{s}({s}{s}{s}{s}{s})", .{ name, quantifier, sign, argument, collation, separator });
     }
 
     /// Makes a statement whose values are all constants. It gives one row at most.

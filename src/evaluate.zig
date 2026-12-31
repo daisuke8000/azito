@@ -75,9 +75,9 @@ pub const Source = union(enum) {
 /// A call of an aggregate function, which is computed from many rows.
 pub const Aggregate = struct {
     function: aggregate.Function,
-    /// Computed for each row. null if there is none, as in `count(*)`.
-    argument: ?Expression,
-    /// Whether equal values count only once.
+    /// Computed for each row. Empty if there are none, as in `count(*)`.
+    arguments: []const Expression,
+    /// Whether equal values count only once. Then there is one argument.
     is_distinct: bool,
     /// For `min`, `max`, and a `DISTINCT`, which compare the values.
     collation: Collation,
@@ -927,7 +927,6 @@ pub const Preparer = struct {
 
     /// For what is around it, the result is a value without a type. But a `COLLATE` in the argument counts, as in any call.
     fn aggregatePart(self: *Preparer, function: aggregate.Function, call: *const Resolved.Call) PrepareError!*Part {
-        if (call.is_distinct and call.arguments.len == 0) self.function_error = error.WrongArgumentCount;
         const aggregates = self.aggregates orelse {
             const misused = try self.combine(.{ .constant = .null }, try self.parts(call.arguments));
             misused.refusal = error.MisusedAggregate;
@@ -935,19 +934,20 @@ pub const Preparer = struct {
         };
         const preparer = aggregates.arguments;
         preparer.function_error = null;
-        // None of these functions takes more than one.
         const arguments = try preparer.parts(call.arguments);
         self.function_error = preparer.function_error orelse self.function_error;
 
         const holder = try self.combine(.{ .constant = .null }, arguments);
         const collation = if (call.is_distinct or function.isExtreme()) collationOf(arguments, holder) else .binary;
         aggregates.refusal = holder.refusal orelse aggregates.refusal;
+        // sqlite3 looks at this only after it has found all names and functions.
+        if (call.is_distinct and call.arguments.len != 1) aggregates.refusal = error.WrongArgumentCount;
         const index = for (aggregates.calls.items, 0..) |*other, i| {
             if (resolve.areSameCalls(call, other.resolved)) break i;
         } else aggregates.calls.items.len;
         if (index == aggregates.calls.items.len) try aggregates.calls.append(self.arena, .{
             .function = function,
-            .argument = if (arguments.len > 0) arguments[0].expression else null,
+            .arguments = try self.expressionsOf(arguments),
             .is_distinct = call.is_distinct,
             .collation = collation,
             .resolved = call,
@@ -1179,8 +1179,8 @@ test "evaluate: mistakes are found before a row is there" {
     try expectRefused(error.UnknownCollation, .value, &.{ "e = 1", "1 = e", "e BETWEEN 1 AND 2", "e IN (1)", "CASE e WHEN 1 THEN 2 END", "'a' = 'b' COLLATE nope", "0 = ('a' COLLATE nope || 'b')" });
     // A collation is looked up only if a comparison uses it.
     try expectTruths(true, &.{ "e IS NULL", "e IS NOT TRUE", "'a' COLLATE nocase = 'A' COLLATE nope", "'a' IN ('a' COLLATE nope, 'b')", "1 OR e = 1", "c = c OR (e COLLATE nocase = 1)" });
-    try expectRefused(error.MisusedAggregate, .value, &.{ "count(*)", "1 + max(i)", "sum(i) + max(i, 1)" });
-    try expectRefused(error.Unsupported, .value, &.{ "group_concat(i)", "'{}' -> 'a'", "'{}' ->> 'a'" });
+    try expectRefused(error.MisusedAggregate, .value, &.{ "count(*)", "1 + max(i)", "sum(i) + max(i, 1)", "group_concat(i)", "group_concat(DISTINCT i, s)" });
+    try expectRefused(error.Unsupported, .value, &.{ "json_group_array(i)", "'{}' -> 'a'", "'{}' ->> 'a'" });
     try expectRefused(error.InvalidEscape, .value, &.{ "'a' LIKE 'a' ESCAPE 'ab'", "NULL LIKE 'a' ESCAPE ''" });
 }
 

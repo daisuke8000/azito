@@ -110,7 +110,7 @@ const missing_names = [_][]const u8{
     "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "changes",
     "char", "concat", "concat_ws", "cos", "cosh", "cume_dist", "current_date",
     "current_time", "current_timestamp", "date", "datetime", "degrees", "dense_rank", "exp",
-    "first_value", "floor", "format", "glob", "group_concat", "if", "iif", "json",
+    "first_value", "floor", "format", "glob", "if", "iif", "json",
     "json_array", "json_array_insert", "json_array_length", "json_error_position", "json_extract",
     "json_group_array", "json_group_object", "json_insert", "json_object", "json_patch",
     "json_pretty", "json_quote", "json_remove", "json_replace", "json_set", "json_type",

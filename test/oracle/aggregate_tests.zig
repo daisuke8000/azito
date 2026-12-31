@@ -276,3 +276,148 @@ test "aggregate: the functions of random values have the answers of sqlite3" {
         }
     }.run);
 }
+
+const joined_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, i, c TEXT COLLATE NOCASE, r REAL, s);
+    \\INSERT INTO t VALUES (1, 10, 'a', 1, ', '), (2, 1, 'A', 1e300, '-'), (3, NULL, 'b', NULL, 'never'), (4, 2, 'c', -0.5, NULL), (5, 'x', 'C', 1, x'41ff'), (6, NULL, NULL, 9e999, '');
+    \\CREATE TABLE k(v, a TEXT, b INT, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    \\INSERT INTO k VALUES (1, 'x', 2), ('two', 'y', 1), (1.0, 'z', 1), ('Two', 'w', 3);
+    \\CREATE TABLE odd(a);
+    \\INSERT INTO odd VALUES (x''), (''), (x'00'), (char(0) || 'é'), (x'ff'), (NULL), (''), (9223372036854775807), (0.1);
+    \\CREATE TABLE empty(a, id INTEGER PRIMARY KEY);
+;
+
+test "aggregate: group_concat and DISTINCT have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions write some real numbers in another way.
+            if (is_old) return;
+            try query_tests.create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const one: statements.Value = .{ .integer = 1 };
+            const three: statements.Value = .{ .integer = 3 };
+            const known = [_]struct { []const u8, []const statements.Value }{
+                .{ "SELECT group_concat(i) FROM t", &.{.{ .text = "10,1,2,x" }} },
+                .{ "SELECT group_concat(i, '-') FROM t", &.{.{ .text = "10-1-2-x" }} },
+                .{ "SELECT count(DISTINCT c), count(DISTINCT c COLLATE binary) FROM t", &.{ three, .{ .integer = 5 } } },
+                .{ "SELECT group_concat(DISTINCT c) FROM t", &.{.{ .text = "a,b,c" }} },
+                .{ "SELECT group_concat(DISTINCT v), group_concat(DISTINCT v COLLATE nocase) FROM k NOT INDEXED", &.{ .{ .text = "two,1.0,Two" }, .{ .text = "two,1.0" } } },
+                // The separator is that of the row whose value comes after it.
+                .{ "SELECT group_concat(id, s) FROM t WHERE id < 5", &.{.{ .text = "1-2never34" }} },
+                .{ "SELECT group_concat(i, id) FROM t", &.{.{ .text = "1021425x" }} },
+                .{ "SELECT group_concat(r) FROM t", &.{.{ .text = "1.0,1.0e+300,-0.5,1.0,Inf" }} },
+                .{ "SELECT group_concat(a), group_concat(NULL) FROM empty", &.{ .null, .null } },
+                .{ "SELECT group_concat(''), group_concat(x'')", &.{ .{ .text = "" }, .{ .text = "" } } },
+                .{ "SELECT length(DISTINCT 1)", &.{one} },
+                .{ "SELECT max(DISTINCT 1, 3), length(DISTINCT 'ab')", &.{ three, .{ .integer = 2 } } },
+            };
+            var sources: std.ArrayList([]const u8) = .empty;
+            for (known) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const outcome = try answer(arena, opened.db, case[0]);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqualDeep(&[_][]const statements.Value{case[1]}, outcome.rows);
+                try sources.append(arena, case[0]);
+            }
+            try sources.appendSlice(arena, &.{
+                "SELECT group_concat(a), typeof(group_concat(a)), length(group_concat(a)) FROM odd",
+                "SELECT group_concat(DISTINCT a), group_concat(a, a), group_concat(a, x'00') FROM odd",
+                "SELECT group_concat(id, s), group_concat(s, id), group_concat(id, NULL), group_concat(id, 1.5), group_concat(id, '') FROM t",
+                "SELECT GROUP_CONCAT(ALL i), group_concat(i), group_concat(i, ','), group_concat(id, 'x') || group_concat(id, 'X') FROM t",
+                "SELECT id, group_concat(i) FROM t",
+                "SELECT id, group_concat(i), max(r), group_concat(DISTINCT r) FROM t",
+                "SELECT id, min(i), group_concat(DISTINCT c), sum(DISTINCT i) FROM t",
+                "SELECT group_concat(id) || '!', length(group_concat(i)), group_concat(id) + 1, group_concat(id) = 123456 FROM t",
+                "SELECT group_concat(id) FROM t WHERE id > 2 AND i IS NULL",
+                "SELECT group_concat(id) FROM t WHERE 0",
+                "SELECT group_concat(id) FROM t LIMIT 0",
+                "SELECT count(*) FROM t HAVING group_concat(i) = '10,1,2,x' ORDER BY group_concat(DISTINCT i)",
+                "SELECT c, group_concat(id), group_concat(DISTINCT c), count(DISTINCT r) FROM t GROUP BY c",
+                "SELECT c, group_concat(DISTINCT r) AS z FROM t GROUP BY c HAVING z IS NOT NULL ORDER BY z DESC, c",
+                "SELECT b, group_concat(a), group_concat(DISTINCT v), total(DISTINCT b) FROM k GROUP BY b",
+                "SELECT id, group_concat(i, s) FROM t GROUP BY id",
+                "SELECT group_concat(a, id) FROM empty GROUP BY a",
+                "SELECT DISTINCT group_concat(typeof(i)) FROM t GROUP BY id",
+                // The first COLLATE in the arguments counts, but not the one of a column.
+                "SELECT group_concat(c) = 'A,A,B,C,C', group_concat(c, ',' COLLATE nocase) = 'A,A,B,C,C' FROM t",
+                "SELECT group_concat(c COLLATE binary, ',' COLLATE nocase) = 'A,A,B,C,C', group_concat(c COLLATE nocase, ',' COLLATE binary) = 'A,A,B,C,C' FROM t",
+                "SELECT group_concat(c COLLATE nope) FROM t",
+                "SELECT abs(DISTINCT -3), coalesce(DISTINCT NULL, 2), upper(DISTINCT c), nullif(DISTINCT 1, 1) FROM t",
+                "SELECT id FROM t WHERE length(DISTINCT i) = 2 OR i IN (length(DISTINCT 'a'))",
+            });
+            for (sources.items) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(null, (try answer(arena, opened.db, sql)).refusal);
+            }
+            _ = try query_tests.compare(arena, space, sqlite3, "joined.db", opened.db, sources.items, .same);
+        }
+    }.run);
+}
+
+test "aggregate: a DISTINCT without exactly one argument is refused where sqlite3 does it" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try query_tests.create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const one_argument = "DISTINCT aggregates must have exactly one argument";
+            const failing = "abs(-9223372036854775808)";
+            const cases = [_]struct { query_tests.Error, []const u8, []const u8 }{
+                .{ error.WrongArgumentCount, one_argument, "SELECT count(DISTINCT) FROM t" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT count(DISTINCT)" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT group_concat(DISTINCT i, '-') FROM t" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT group_concat(DISTINCT a, ',') FROM empty" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT 0 AND group_concat(DISTINCT i, s) FROM t LIMIT 0" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT count(*) FROM t WHERE 0 ORDER BY group_concat(DISTINCT i, 1)" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT c FROM t GROUP BY c HAVING 0 AND count(DISTINCT)" },
+                .{ error.WrongArgumentCount, one_argument, "SELECT c FROM t GROUP BY c ORDER BY group_concat(DISTINCT i, 1)" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function count()", "SELECT count(DISTINCT id, i) FROM t" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function group_concat()", "SELECT group_concat(DISTINCT) FROM t" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function group_concat()", "SELECT group_concat() FROM t" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function group_concat()", "SELECT group_concat(*) FROM t" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function group_concat()", "SELECT group_concat(1, 2, 3) FROM t" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function length()", "SELECT length(DISTINCT)" },
+                .{ error.WrongArgumentCount, "wrong number of arguments to function abs()", "SELECT abs(DISTINCT 1, 2)" },
+                // Before it looks at the arguments, sqlite3 looks for all names, and whether there can be such a function.
+                .{ error.UnknownFunction, "no such function: nope", "SELECT count(DISTINCT), nope() FROM t" },
+                .{ error.UnknownFunction, "no such function: nope", "SELECT nope(DISTINCT 1)" },
+                .{ error.UnknownColumn, "no such column: nope", "SELECT group_concat(DISTINCT i, 1), nope FROM t" },
+                .{ error.MisusedAggregate, "misuse of aggregate", "SELECT count(*) FROM t WHERE count(DISTINCT)" },
+                .{ error.MisusedAggregate, "misuse of aggregate", "SELECT id FROM t WHERE group_concat(i)" },
+                .{ error.MisusedAggregate, "misuse of aggregate", "SELECT id FROM t ORDER BY group_concat(DISTINCT i, 1)" },
+                .{ error.MisusedAggregate, "misuse of aggregate", "SELECT sum(group_concat(DISTINCT i, 1)) FROM t" },
+                .{ error.MisusedAggregate, "misuse of aggregate", "SELECT group_concat(i, max(s)) FROM t" },
+                .{ error.HexTooBig, "hex literal too big", "SELECT 0 AND group_concat(i, 0x10000000000000000) FROM t" },
+                .{ error.UnknownCollation, "no such collation sequence: nope", "SELECT group_concat(DISTINCT i COLLATE nope) FROM t" },
+                // The separator is computed for every row, even for one whose value does not count.
+                .{ error.IntegerOverflow, "integer overflow", "SELECT group_concat(NULL, " ++ failing ++ ")" },
+                .{ error.IntegerOverflow, "integer overflow", "SELECT 0 AND group_concat(i, abs(-9223372036854775807 - id)) FROM t" },
+            };
+            var list: [cases.len]statements.Statement = undefined;
+            for (&list, cases) |*statement, case| statement.* = .{ .sql = case[2], .columns = 0 };
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const answers = try statements.run(arena, space, sqlite3, "joined.db", &list, &log.writer);
+            for (cases, answers) |case, expected| {
+                const err, const reason, const sql = case;
+                const outcome = try answer(arena, opened.db, sql);
+                errdefer std.debug.print("sql: {s}\nsqlite3: {?s}\nazito: {any}\n", .{ sql, expected.refusal, outcome });
+                try testing.expectEqual(err, outcome.refusal orelse return error.NotRefused);
+                try query_tests.expectReason(err, expected.refusal);
+                try testing.expect(std.mem.find(u8, expected.refusal.?, reason) != null);
+            }
+            // sqlite3 answers these, but azito does not yet.
+            const sources = [_][]const u8{
+                "SELECT group_concat(i ORDER BY id DESC) FROM t",      "SELECT group_concat(i, '-' ORDER BY s, id) FROM t", "SELECT group_concat(DISTINCT i ORDER BY i) FROM t",
+                "SELECT group_concat(i) FILTER (WHERE id > 2) FROM t", "SELECT count(DISTINCT c) FILTER (WHERE i) FROM t",
+            };
+            for (sources) |sql| try testing.expectError(error.Unsupported, opened.db.query(sql));
+            _ = try query_tests.compare(arena, space, sqlite3, "joined.db", opened.db, &sources, .same);
+        }
+    }.run);
+}

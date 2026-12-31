@@ -513,9 +513,10 @@ const Group = struct {
         var has_extreme = false;
         for (self.aggregation.calls, self.accumulators, self.seen) |*call, *accumulator, *seen| {
             has_extreme = has_extreme or call.function.isExtreme();
-            const argument = if (call.argument) |*argument| try evaluate.evaluate(scratch, argument, row) else null;
-            if (seen.*) |*set| if (!try set.add(&.{argument.?})) continue;
-            const is_new = try accumulator.add(self.gpa, argument);
+            const arguments = try scratch.alloc(record.Value, call.arguments.len);
+            for (arguments, call.arguments) |*value, *argument| value.* = try evaluate.evaluate(scratch, argument, row);
+            if (seen.*) |*set| if (!try set.add(arguments)) continue;
+            const is_new = try accumulator.add(self.gpa, arguments);
             if (call.function.isExtreme()) self.is_new_extreme = is_new;
         }
         defer self.has_row = true;
@@ -1261,10 +1262,11 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT count(*) FILTER (WHERE a) FROM t",  "SELECT count(a ORDER BY a) FROM t", "SELECT 1 FROM t, t AS u",  "SELECT 1 FROM t JOIN u",
-            "SELECT (SELECT 1)",                        "SELECT 1 UNION SELECT 2",           "SELECT a FROM u",          "SELECT 1 FROM sqlite_schema",
-            "INSERT INTO t VALUES (1)",                 "SELECT a -> 1 FROM t",              "SELECT a FROM t WHERE @a", "SELECT group_concat(a) FROM t",
-            "SELECT group_concat(a) FROM t GROUP BY a", "SELECT count(*) OVER () FROM t",    "SELECT sum(a) FROM u",     "SELECT 1 FROM u GROUP BY a",
+            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t, t AS u",                           "SELECT 1 FROM t JOIN u",
+            "SELECT (SELECT 1)",                            "SELECT 1 UNION SELECT 2",                  "SELECT a FROM u",                                   "SELECT 1 FROM sqlite_schema",
+            "INSERT INTO t VALUES (1)",                     "SELECT a -> 1 FROM t",                     "SELECT a FROM t WHERE @a",                          "SELECT json_group_array(a) FROM t",
+            "SELECT json_group_array(a) FROM t GROUP BY a", "SELECT group_concat(a ORDER BY a) FROM t", "SELECT group_concat(a, 1) FILTER (WHERE a) FROM t", "SELECT count(*) OVER () FROM t",
+            "SELECT sum(a) FROM u",                         "SELECT 1 FROM u GROUP BY a",
         } },
         .{ error.MisusedAggregate, &.{
             "SELECT a FROM t LIMIT count(*)",                "SELECT count(*) FROM t LIMIT 1 OFFSET max(1)", "SELECT a FROM t ORDER BY max(a)", "SELECT a FROM t ORDER BY rowid, count(*)",
@@ -1283,7 +1285,7 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
         .{ error.UnknownIndex, &.{"SELECT 1 FROM t INDEXED BY nope"} },
         .{ error.UnknownColumn, &.{ "SELECT nope FROM t", "SELECT a", "SELECT 1 FROM t WHERE nope", "SELECT a FROM t LIMIT a", "SELECT 1 AS z LIMIT 0 OFFSET z" } },
         .{ error.UnknownFunction, &.{ "SELECT nope(a) FROM t", "SELECT 1 FROM t WHERE 0 AND nope(1)" } },
-        .{ error.WrongArgumentCount, &.{ "SELECT abs() FROM t", "SELECT max()", "SELECT sum() FROM t", "SELECT 1 FROM t WHERE avg(a, 1)", "SELECT count(DISTINCT) FROM t", "SELECT total(*) FROM t" } },
+        .{ error.WrongArgumentCount, &.{ "SELECT abs() FROM t", "SELECT max()", "SELECT sum() FROM t", "SELECT 1 FROM t WHERE avg(a, 1)", "SELECT count(DISTINCT) FROM t", "SELECT total(*) FROM t", "SELECT group_concat() FROM t", "SELECT group_concat(a, 1, 2) FROM t", "SELECT group_concat(DISTINCT a, 1) FROM t", "SELECT 1 FROM t GROUP BY a HAVING 0 AND group_concat(DISTINCT a, 1)" } },
         .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()", "SELECT max(b) FROM t", "SELECT count(DISTINCT b) FROM t", "SELECT 1 FROM t GROUP BY b", "SELECT 1 FROM t GROUP BY a HAVING b = 1", "SELECT DISTINCT b FROM t GROUP BY a" } },
         .{ error.HexTooBig, &.{ "SELECT 0x10000000000000000 WHERE 0", "SELECT 1 OR sum(0x10000000000000000) FROM t", "SELECT 1 FROM t GROUP BY 0x10000000000000000", "SELECT 1 FROM t GROUP BY a HAVING 0x10000000000000000" } },
     }) |case| for (case[1]) |sql| {
@@ -1742,6 +1744,33 @@ test "query: aggregate functions make one row, with the other columns from one r
     try expectRows(&.{}, db, "SELECT count(*) FROM t LIMIT 1 OFFSET 1");
     try expectRows(&.{}, db, "SELECT count(*) FROM v LIMIT 0");
     try expectFailure(error.Corrupt, db, "SELECT count(*) FROM v");
+}
+
+test "query: group_concat and a DISTINCT join the values of the rows in the order of the table" {
+    var fixture: Fixture = undefined;
+    // 10, `b`, `-` | 1, `a`, `+` | NULL, `B`, NULL | 10, `A`, `/`
+    try fixture.init(&.{.{
+        .sql = "CREATE TABLE t(a, c COLLATE nocase, s)",
+        .node = .{ .rows = &.{ "\x04\x01\x0f\x0f\x0ab-", "\x04\x09\x0f\x0fa+", "\x04\x00\x0f\x00B", "\x04\x01\x0f\x0f\x0aA/" } },
+    }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, []const []const Value }{
+        .{ "group_concat(a), group_concat(DISTINCT a), group_concat(a, s) FROM t", &.{&.{ textValue("10,1,10"), textValue("10,1"), textValue("10+1/10") }} },
+        .{ "group_concat(c), group_concat(DISTINCT c), count(DISTINCT c) FROM t", &.{&.{ textValue("b,a,B,A"), textValue("b,a"), .{ .integer = 2 } }} },
+        .{ "group_concat(a) FROM t WHERE a IS NULL", &.{&.{.null}} },
+        .{ "c, group_concat(rowid, '') FROM t GROUP BY c HAVING group_concat(a) IS NOT NULL", &.{ &.{ textValue("a"), textValue("24") }, &.{ textValue("b"), textValue("13") } } },
+        // Two calls with other separators are not the same.
+        .{ "group_concat(a, 'x') || group_concat(a, 'X') FROM t", &.{&.{textValue("10x1x1010X1X10")}} },
+        .{ "group_concat(1, 2)", &.{&.{textValue("1")}} },
+    }) |case| {
+        const sql = try std.mem.concat(testing.allocator, u8, &.{ "SELECT ", case[0] });
+        defer testing.allocator.free(sql);
+        try expectRows(case[1], db, sql);
+    }
+    // The separator is computed even for a value that does not count.
+    try expectFailure(error.IntegerOverflow, db, "SELECT group_concat(NULL, " ++ failing ++ ") FROM t");
 }
 
 test "query: every aggregate function is computed, but the columns only for the row that is given" {

@@ -56,8 +56,9 @@ const help =
     \\  One row per line, with the values in the same form as dump without
     \\  --canonical. The SQL is one SELECT statement on one table, or on none:
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
-    \\  count, sum, total, avg, min and max make one row from all the rows, or one
-    \\  from each group of a GROUP BY. Joins and subqueries are not supported yet.
+    \\  count, sum, total, avg, min, max and group_concat make one row from all the
+    \\  rows, or one from each group of a GROUP BY. Joins and subqueries are not
+    \\  supported yet.
     \\  Neither are some other functions, the tables that dump cannot read, and
     \\  files whose text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.

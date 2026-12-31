@@ -1,6 +1,6 @@
 //! The aggregate functions of SQL, which make one value from the values of many rows, with the answers of sqlite3 3.55.
 //!
-//! An `Accumulator` takes the values one by one. It knows nothing about rows, a `DISTINCT`, or how the values are made.
+//! An `Accumulator` takes the arguments of one call again and again. It does not know where they come from, or whether there is a `DISTINCT`.
 //!
 //! NaN counts as NULL, because sqlite3 stores it so.
 
@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const compare = @import("compare.zig");
 const Collation = compare.Collation;
 const convert = @import("convert.zig");
+const max_length = @import("functions.zig").max_length;
 const Value = @import("record.zig").Value;
 const testing = std.testing;
 
@@ -23,6 +24,8 @@ pub const Function = enum {
     avg,
     min,
     max,
+    /// The values as one text, with the second argument before each but the first, or a comma. NULL if there are no values.
+    group_concat,
 
     /// Finds the function that is called `name` in SQL. The case of ASCII letters does not matter. Whether it is an
     /// aggregate function depends on the number of arguments too: with two or more, `min` and `max` are not.
@@ -37,6 +40,14 @@ pub const Function = enum {
     }
 };
 
+/// The reasons to refuse a result.
+pub const ResultError = error{
+    /// The sum is an integer that does not fit in 64 bits.
+    IntegerOverflow,
+    /// The joined text would not be shorter than `functions.max_length`.
+    TooBig,
+};
+
 /// The state of one call of an aggregate function between two rows.
 pub const Accumulator = union(Function) {
     count: i64,
@@ -45,12 +56,13 @@ pub const Accumulator = union(Function) {
     avg: Sum,
     min: Extreme,
     max: Extreme,
+    group_concat: Joined,
 
     /// `collation` matters only for `min` and `max`.
     pub fn init(function: Function, collation: Collation) Accumulator {
         return switch (function) {
             .count => .{ .count = 0 },
-            inline .sum, .total, .avg => |tag| @unionInit(Accumulator, @tagName(tag), .{}),
+            inline .sum, .total, .avg, .group_concat => |tag| @unionInit(Accumulator, @tagName(tag), .{}),
             inline .min, .max => |tag| @unionInit(Accumulator, @tagName(tag), .{ .collation = collation }),
         };
     }
@@ -60,34 +72,40 @@ pub const Accumulator = union(Function) {
         switch (self.*) {
             .count, .sum, .total, .avg => {},
             .min, .max => |*extreme| extreme.bytes.deinit(gpa),
+            .group_concat => |*joined| joined.bytes.deinit(gpa),
         }
         self.* = undefined;
     }
 
-    /// Takes the value of the next row. null means that the call has no argument, which only `count` allows.
+    /// Takes the arguments of the call for the next row. Only `count` allows that there are none, and only `group_concat`
+    /// allows two.
     ///
-    /// Returns whether the result of `min` or `max` is now this value. Until there is a value that is not NULL, that is
+    /// Returns whether the result of `min` or `max` is now this argument. Until there is a value that is not NULL, that is
     /// so for each NULL. For the other functions, the answer means nothing.
     ///
-    /// `gpa` holds a copy of a text or blob. After an error, only `deinit` can be called.
-    pub fn add(self: *Accumulator, gpa: Allocator, argument: ?Value) Allocator.Error!bool {
+    /// `gpa` holds copies of texts and blobs. After an error, only `deinit` can be called.
+    pub fn add(self: *Accumulator, gpa: Allocator, arguments: []const Value) Allocator.Error!bool {
         switch (self.*) {
             .count => |*count| {
                 // No file has so many rows that this could overflow.
-                if (argument == null or !compare.isNull(argument.?)) count.* += 1;
+                if (arguments.len == 0 or !compare.isNull(arguments[0])) count.* += 1;
                 return false;
             },
             .sum, .total, .avg => |*sum| {
-                sum.add(argument.?);
+                sum.add(arguments[0]);
                 return false;
             },
-            .min => |*extreme| return extreme.add(gpa, argument.?, .lt),
-            .max => |*extreme| return extreme.add(gpa, argument.?, .gt),
+            .min => |*extreme| return extreme.add(gpa, arguments[0], .lt),
+            .max => |*extreme| return extreme.add(gpa, arguments[0], .gt),
+            .group_concat => |*joined| {
+                try joined.add(gpa, arguments[0], if (arguments.len > 1) arguments[1] else .{ .text = "," });
+                return false;
+            },
         }
     }
 
     /// The result for all values so far. It is valid until the next `add` or `deinit`.
-    pub fn result(self: *const Accumulator) error{IntegerOverflow}!Value {
+    pub fn result(self: *const Accumulator) ResultError!Value {
         return switch (self.*) {
             .count => |count| .{ .integer = count },
             .sum => |*sum| {
@@ -99,6 +117,10 @@ pub const Accumulator = union(Function) {
             .total => |*sum| realValue(sum.toReal()),
             .avg => |*sum| if (sum.count == 0) .null else realValue(sum.toReal() / @as(f64, @floatFromInt(sum.count))),
             .min, .max => |*extreme| extreme.best,
+            .group_concat => |*joined| {
+                if (joined.is_too_big) return error.TooBig;
+                return if (joined.has_value) .{ .text = joined.bytes.items } else .null;
+            },
         };
     }
 };
@@ -206,15 +228,52 @@ const Extreme = struct {
     }
 };
 
+const Joined = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    /// Whether there was a value that is not NULL. All of them can be empty.
+    has_value: bool = false,
+    /// Whether the text got too long. Then `bytes` is empty, and stays so. As in sqlite3, this is an error only when the result
+    /// is needed.
+    is_too_big: bool = false,
+
+    fn add(self: *Joined, gpa: Allocator, value: Value, separator: Value) Allocator.Error!void {
+        if (compare.isNull(value)) return;
+        // It belongs to the same row as the value after it.
+        if (self.has_value) try self.append(gpa, separator);
+        self.has_value = true;
+        try self.append(gpa, value);
+    }
+
+    /// Adds the text of `value`. NULL has none.
+    fn append(self: *Joined, gpa: Allocator, value: Value) Allocator.Error!void {
+        if (self.is_too_big) return;
+        // Only the text of a number needs memory.
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const text = switch (try convert.cast(arena.allocator(), value, .text)) {
+            .null => return,
+            .text => |text| text,
+            .integer, .real, .blob => unreachable,
+        };
+        // sqlite3 needs one more byte for the NUL at the end.
+        if (@as(u64, self.bytes.items.len) + text.len + 1 > max_length) {
+            self.bytes.clearAndFree(gpa);
+            self.is_too_big = true;
+            return;
+        }
+        try self.bytes.appendSlice(gpa, text);
+    }
+};
+
 const max_integer = std.math.maxInt(i64);
 const infinity = std.math.inf(f64);
 
 /// Compares real numbers bit by bit, so that -0.0 and 0.0 differ.
-fn expectResult(expected: error{IntegerOverflow}!Value, function: Function, values: []const Value) !void {
+fn expectResult(expected: ResultError!Value, function: Function, values: []const Value) !void {
     errdefer std.debug.print("{t} of {any}\n", .{ function, values });
     var accumulator: Accumulator = .init(function, .binary);
     defer accumulator.deinit(testing.allocator);
-    for (values) |value| _ = try accumulator.add(testing.allocator, value);
+    for (values) |value| _ = try accumulator.add(testing.allocator, &.{value});
     const wanted = expected catch |err| return testing.expectError(err, accumulator.result());
     const actual = try accumulator.result();
     if (wanted == .real and actual == .real) return testing.expectEqual(@as(u64, @bitCast(wanted.real)), @as(u64, @bitCast(actual.real)));
@@ -224,19 +283,19 @@ fn expectResult(expected: error{IntegerOverflow}!Value, function: Function, valu
 test "aggregate: a function is found by its name in any case" {
     try testing.expectEqual(.count, Function.find("COUNT"));
     try testing.expectEqual(.avg, Function.find("Avg"));
-    for ([_][]const u8{ "", "coun", "count ", "group_concat", "abs" }) |name| try testing.expectEqual(null, Function.find(name));
+    for ([_][]const u8{ "", "coun", "count ", "string_agg", "abs" }) |name| try testing.expectEqual(null, Function.find(name));
 }
 
 test "aggregate: without values, or with only NULL, there is a count and a total" {
     const nan: Value = .{ .real = std.math.nan(f64) };
     for ([_]struct { Function, Value }{
-        .{ .count, .{ .integer = 0 } }, .{ .sum, .null }, .{ .total, .{ .real = 0 } }, .{ .avg, .null }, .{ .min, .null }, .{ .max, .null },
+        .{ .count, .{ .integer = 0 } }, .{ .sum, .null }, .{ .total, .{ .real = 0 } }, .{ .avg, .null }, .{ .min, .null }, .{ .max, .null }, .{ .group_concat, .null },
     }) |case| for ([_][]const Value{ &.{}, &.{.null}, &.{ .null, nan, .null } }) |values| try expectResult(case[1], case[0], values);
 }
 
 test "aggregate: count takes a call without an argument for every row" {
     var accumulator: Accumulator = .init(.count, .binary);
-    for (0..3) |_| _ = try accumulator.add(testing.failing_allocator, null);
+    for (0..3) |_| _ = try accumulator.add(testing.failing_allocator, &.{});
     try testing.expectEqualDeep(Value{ .integer = 3 }, try accumulator.result());
     try expectResult(.{ .integer = 2 }, .count, &.{ .{ .text = "" }, .null, .{ .integer = 0 } });
 }
@@ -308,9 +367,74 @@ test "aggregate: min and max keep the first of equal values, and tell when the r
                 },
                 .null, .integer, .real => {},
             }
-            try testing.expectEqual(is_new, try accumulator.add(testing.allocator, given));
+            try testing.expectEqual(is_new, try accumulator.add(testing.allocator, &.{given}));
             buffer = @splat('~');
         }
         try testing.expectEqualDeep(expected, try accumulator.result());
     }
+}
+
+/// Joins the first of each two values, with the second one before it.
+fn expectJoined(expected: Value, rows: []const [2]Value) !void {
+    errdefer std.debug.print("{any}\n", .{rows});
+    var accumulator: Accumulator = .init(.group_concat, .binary);
+    defer accumulator.deinit(testing.allocator);
+    for (rows) |*row| try testing.expect(!try accumulator.add(testing.allocator, row));
+    try testing.expectEqualDeep(expected, try accumulator.result());
+}
+
+test "aggregate: group_concat joins the texts of the values that are not NULL" {
+    const one: Value = .{ .integer = 1 };
+    const empty: Value = .{ .text = "" };
+    for ([_]struct { []const Value, []const u8 }{
+        .{ &.{one}, "1" },
+        .{ &.{ .null, .{ .integer = -10 }, .null, .{ .text = "x" }, .{ .real = std.math.nan(f64) } }, "-10,x" },
+        .{ &.{ one, .{ .real = 1 }, .{ .real = -0.0 }, .{ .real = 1e300 }, .{ .real = -infinity } }, "1,1.0,0.0,1.0e+300,-Inf" },
+        .{ &.{ .{ .blob = "a\x00\xff" }, .{ .text = "\x00b" } }, "a\x00\xff,\x00b" },
+        .{ &.{empty}, "" },
+        .{ &.{ empty, .{ .blob = "" }, empty }, ",," },
+    }) |case| try expectResult(.{ .text = case[1] }, .group_concat, case[0]);
+}
+
+test "aggregate: group_concat takes the separator of the row whose value comes after it" {
+    const a: Value = .{ .text = "a" };
+    const b: Value = .{ .text = "b" };
+    const dash: Value = .{ .text = "-" };
+    const plus: Value = .{ .text = "+" };
+    try expectJoined(.{ .text = "a+b" }, &.{ .{ a, dash }, .{ b, plus } });
+    try expectJoined(.{ .text = "a-b" }, &.{ .{ .null, plus }, .{ a, plus }, .{ .null, plus }, .{ b, dash } });
+    try expectJoined(.{ .text = "aba" }, &.{ .{ a, dash }, .{ b, .null }, .{ a, .{ .text = "" } } });
+    try expectJoined(.{ .text = "a1b1.5a\xff" ++ "b" }, &.{ .{ a, dash }, .{ b, .{ .integer = 1 } }, .{ a, .{ .real = 1.5 } }, .{ b, .{ .blob = "\xff" } } });
+    try expectJoined(.null, &.{ .{ .null, dash }, .{ .null, dash } });
+}
+
+test "aggregate: group_concat refuses a text over the length limit when the result is needed" {
+    // Only the length is looked at, never the bytes.
+    const start: [*]const u8 = "";
+    const row = [_]Value{ .{ .blob = start[0..max_length] }, .null };
+    var accumulator: Accumulator = .init(.group_concat, .binary);
+    for (0..2) |_| _ = try accumulator.add(testing.failing_allocator, &row);
+    // What comes later does not make it good again.
+    _ = try accumulator.add(testing.failing_allocator, &.{.{ .text = "a" }});
+    try testing.expectError(error.TooBig, accumulator.result());
+    // One byte less is accepted, and gets as far as asking for memory.
+    var other: Accumulator = .init(.group_concat, .binary);
+    try testing.expectError(error.OutOfMemory, other.add(testing.failing_allocator, &.{.{ .blob = start[0 .. max_length - 1] }}));
+
+    // The separator counts too, and what was joined before is freed.
+    var joined: Accumulator = .init(.group_concat, .binary);
+    defer joined.deinit(testing.allocator);
+    for ([_]Value{ .{ .text = "ab" }, .{ .blob = start[0 .. max_length - 3] } }) |value| _ = try joined.add(testing.allocator, &.{value});
+    try testing.expectError(error.TooBig, joined.result());
+}
+
+test "aggregate: running out of memory in group_concat is reported without a leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            var accumulator: Accumulator = .init(.group_concat, .binary);
+            defer accumulator.deinit(gpa);
+            for (0..100) |_| _ = try accumulator.add(gpa, &.{ .{ .real = 1.5 }, .{ .integer = 7 } });
+            try testing.expectEqual(100 * 3 + 99, (try accumulator.result()).text.len);
+        }
+    }.run, .{});
 }

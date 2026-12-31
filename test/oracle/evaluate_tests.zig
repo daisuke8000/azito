@@ -590,7 +590,8 @@ pub const Generator = struct {
                     // The others are refused only for values that are much longer than those made here.
                     if (self.can_fail or !std.mem.eql(u8, function.name, "abs")) break function;
                 };
-                try out.print("{s}(", .{function.name});
+                // A `DISTINCT` changes nothing in these.
+                try out.print("{s}({s}", .{ function.name, self.pick(&.{ "", "", "", "", "DISTINCT " }) });
                 for (0..self.random.intRangeAtMost(usize, function.min_arguments, @min(function.max_arguments, 4))) |i| {
                     if (i > 0) try out.writeAll(", ");
                     try self.operand(out, depth);
