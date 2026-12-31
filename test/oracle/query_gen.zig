@@ -5,6 +5,9 @@
 //!
 //! In a `WHERE`, nothing is refused for the values of a row. sqlite3 can skip a row with an index before it computes the other conditions, so
 //! whether it refuses such a statement depends on how it searches. In the columns of the result, both compute the same rows.
+//!
+//! With a `LIMIT`, the answer depends on the order of the rows. sqlite3 keeps the order of the table only if it uses neither an index nor the
+//! rowid to search. So such a statement always has a `NOT INDEXED`, and a `+` before each condition.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -23,6 +26,7 @@ pub const Query = struct {
     sql: []const u8,
     /// How many values each row has, if sqlite3 does not refuse the statement.
     column_count: usize,
+    has_limit: bool = false,
 };
 
 pub const Script = struct {
@@ -69,6 +73,11 @@ const defaults = [_][]const u8{ "NULL", "0", "-7", "1.5", "'1'", "'Abc '", "''",
 const comparisons = [_][]const u8{ " = ", " = ", " == ", " <> ", " != ", " < ", " <= ", " > ", " >= ", " IS ", " IS NOT " };
 const patterns = [_][]const u8{ "'a%'", "'A%'", "'%c'", "'1%'", "'_'", "'%'", "''", "'é%'", "'abc'" };
 const globs = [_][]const u8{ "'a*'", "'A*'", "'*c'", "'1*'", "'?'", "'*'", "'[a-c]*'", "'abc'" };
+/// Values for `LIMIT` that sqlite3 takes as an integer.
+const limits = [_][]const u8{ "1", "2", "3", "5", "10", "0", "-1", "'2'", "4.0", "' 3 '", "'1e0'", "1 + 1", "1 || 0", "CAST('2x' AS INT)", "true", "9223372036854775807", "-9223372036854775808" };
+const offsets = [_][]const u8{ "0", "1", "2", "4", "7", "-5", "'1'", "2.0", "3 - 1", "false", "-0.0", "+'3'", "9223372036854775807" };
+/// sqlite3 refuses these when it computes them.
+const bad_limits = [_][]const u8{ "1.5", "NULL", "'x'", "''", "x'31'", "'2x'", "9e999", "1 / 0", "9223372036854775808" };
 /// These go into the tables besides the cells that `Expressions` makes.
 const more_cells = [_]Value{
     .{ .text = "é" },
@@ -91,6 +100,8 @@ const Mistake = union(enum) {
     expression: Expressions.Trouble,
     unknown_column,
     unknown_table,
+    /// The value of the `LIMIT` or `OFFSET` is not an integer.
+    limit,
 };
 
 const Builder = struct {
@@ -185,12 +196,15 @@ const Builder = struct {
     fn query(self: *Builder, tables: []const Table) !Query {
         if (self.chance(1, 12)) return self.queryWithoutTable();
         const from = &tables[self.below(tables.len)];
-        const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(8)) {
+        const mistake: Mistake = if (self.chance(3, 4)) .{ .expression = .none } else switch (self.below(9)) {
             0 => .unknown_column,
             1 => .unknown_table,
             2, 3, 4 => .{ .expression = .computed },
+            5 => .limit,
             else => .{ .expression = self.random.enumValue(Expressions.Trouble) },
         };
+
+        const has_limit = mistake == .limit or self.chance(1, 3);
 
         // The table can have another name in the statement, and then the first one is not known.
         const alias: ?[]const u8 = if (self.chance(1, 3)) self.pick(&.{ "x", "\"an alias\"" }) else null;
@@ -244,7 +258,7 @@ const Builder = struct {
 
         try out.print(" FROM {s}{s}", .{ self.pick(&.{ "", "", "main." }), if (mistake == .unknown_table) "nope" else from.name });
         if (alias) |given| try out.print(" AS {s}", .{given});
-        if (self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
+        if (has_limit or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
 
         // From here on, nothing is refused for the values of a row.
         if (self.expressions.trouble == .computed) {
@@ -257,10 +271,23 @@ const Builder = struct {
         const condition_count = self.below(4);
         for (0..condition_count) |i| {
             try out.writeAll(if (i == 0) " WHERE " else " AND ");
+            if (has_limit) try out.writeAll("+(");
             try self.condition(out, names.items, from.literals);
+            if (has_limit) try out.writeAll(")");
         }
         if (mistake == .unknown_column and in_condition) try out.print(" {s} nope = 1", .{if (condition_count == 0) "WHERE" else "AND"});
-        return .{ .sql = sql.written(), .column_count = column_count };
+        if (has_limit) try self.limit(out, mistake == .limit);
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit };
+    }
+
+    /// Writes a `LIMIT` in one of its three forms. If `is_bad`, one of its values is not an integer.
+    fn limit(self: *Builder, out: *Io.Writer, is_bad: bool) !void {
+        const has_offset = self.chance(2, 3);
+        const is_bad_offset = has_offset and self.chance(1, 2);
+        const count = self.pick(if (is_bad and !is_bad_offset) &bad_limits else &limits);
+        if (!has_offset) return out.print(" LIMIT {s}", .{count});
+        const offset = self.pick(if (is_bad and is_bad_offset) &bad_limits else &offsets);
+        if (self.chance(1, 3)) try out.print(" LIMIT {s}, {s}", .{ offset, count }) else try out.print(" LIMIT {s} OFFSET {s}", .{ count, offset });
     }
 
     /// Writes one of the conditions between the `AND`s of a `WHERE`. Most have a form for which sqlite3 can use an index or the rowid.
@@ -300,15 +327,17 @@ const Builder = struct {
         const column_count = 1 + self.below(3);
         for (0..column_count) |i| try sql.writer.print("{s}{s}", .{ if (i == 0) "SELECT " else ", ", try self.expressions.source() });
         if (self.chance(1, 2)) try sql.writer.print(" WHERE {s}", .{try self.expressions.source()});
-        return .{ .sql = sql.written(), .column_count = column_count };
+        const has_limit = self.chance(1, 3);
+        if (has_limit) try self.limit(&sql.writer, false);
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit };
     }
 
     fn format(self: *Builder, comptime text: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(self.arena, text, args);
     }
 
-    fn below(self: *Builder, limit: usize) usize {
-        return self.random.uintLessThan(usize, limit);
+    fn below(self: *Builder, end: usize) usize {
+        return self.random.uintLessThan(usize, end);
     }
 
     fn chance(self: *Builder, numerator: usize, denominator: usize) bool {

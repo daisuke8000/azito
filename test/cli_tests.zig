@@ -382,6 +382,18 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
     try expectFailure(arena, dir, &.{ "query", "none.db", "SELECT 1" }, "azito: none.db: no such file\n");
 }
 
+test "cli: query refuses a LIMIT or OFFSET that is not an integer" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(testing.io, "test/fixtures", .{});
+    defer dir.close(testing.io);
+    for ([_][]const u8{ "SELECT name FROM people LIMIT 1.5", "SELECT name FROM people LIMIT 1 OFFSET 'x'" }) |sql| {
+        errdefer std.debug.print("sql: {s}\n", .{sql});
+        try expectFailure(arena, dir, &.{ "query", "reserved-0.db", sql }, "azito: reserved-0.db: the value of LIMIT or OFFSET is not an integer\n");
+    }
+}
+
 test "cli: query prints the rows before a value that cannot be computed" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

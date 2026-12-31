@@ -56,9 +56,9 @@ const help =
     \\  One row per line, with the values in the same form as dump without
     \\  --canonical. The SQL is one SELECT statement on one table, or on none:
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
-    \\  Joins, subqueries, aggregate functions, GROUP BY, ORDER BY, LIMIT and DISTINCT
-    \\  are not supported yet. Neither are some other functions, the tables that dump
-    \\  cannot read, and files whose text is UTF-16.
+    \\  Joins, subqueries, aggregate functions, GROUP BY, ORDER BY and DISTINCT are not
+    \\  supported yet. Neither are some other functions, the tables that dump cannot
+    \\  read, and files whose text is UTF-16.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails.
     \\
@@ -458,6 +458,7 @@ fn explain(err: Error) []const u8 {
         error.OutOfRange => "a number in ORDER BY or GROUP BY is not that of a column of the answer",
         error.WrongArgumentCount => "a function has the wrong number of arguments",
         error.HexTooBig => "a hexadecimal number in the SQL does not fit in 64 bits",
+        error.DatatypeMismatch => "the value of LIMIT or OFFSET is not an integer",
         error.IntegerOverflow => "the result of a function does not fit in a 64-bit integer",
         error.TooBig => "a computed text or blob is too big",
         error.PatternTooLong => "a LIKE or GLOB pattern is too long",
