@@ -44,6 +44,11 @@ pub fn order(a: Value, b: Value, collation: Collation) Order {
     };
 }
 
+/// NaN counts as NULL, because sqlite3 stores it so.
+pub fn isNull(value: Value) bool {
+    return Class.of(value) == .null;
+}
+
 /// Values of different classes are in the order of the classes.
 const Class = enum(u2) {
     null,
