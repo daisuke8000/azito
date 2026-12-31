@@ -54,7 +54,7 @@
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: `INDEXED BY`, tables that `Database.table` refuses so, files
+//! These are refused with `error.Unsupported`: more than one table, `INDEXED BY`, tables that `Database.table` refuses so, files
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
@@ -199,8 +199,11 @@ pub const Plan = struct {
         // In the arena, because the calls of aggregate functions point into it.
         const query = try arena.create(resolve.Query);
         query.* = try resolve.resolve(arena, select, entries);
-        const definition = if (query.table) |table| table.definition else null;
-        if (query.table) |table| {
+        // The names in the statement are known here, so a mistake in them is found first.
+        if (query.tables.len > 1) return error.Unsupported;
+        const source_table = if (query.tables.len == 1) &query.tables[0] else null;
+        const definition = if (source_table) |table| table.definition else null;
+        if (source_table) |table| {
             if (table.definition.hasGenerated()) return error.Unsupported;
             // sqlite3 refuses the statement if it cannot use the index, and that is not known here.
             if (table.index == .only) return error.Unsupported;
@@ -259,7 +262,7 @@ pub const Plan = struct {
             !one.is_ordered
         else
             // Without a table, or with only one group, there is only one row.
-            !is_aggregated and query.table != null and !starts_with_rowid;
+            !is_aggregated and source_table != null and !starts_with_rowid;
         const keys = try arena.alloc(Expression, order_by.len);
         const key_terms = try arena.alloc(sort.Term, order_by.len);
         for (keys, key_terms, order_by) |*key, *term, *resolved| {
@@ -290,7 +293,7 @@ pub const Plan = struct {
         const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definition, sources, column_start, column_end);
         return .{
             .arena = arena_state,
-            .source = .init(if (query.table) |table| table.entry else null, prepared_conditions, is_backward, sources.len),
+            .source = .init(if (source_table) |table| table.entry else null, prepared_conditions, is_backward, sources.len),
             .keys = if (is_sorted) keys else &.{},
             .key_terms = if (is_sorted) key_terms else &.{},
             .columns = columns,

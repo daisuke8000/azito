@@ -56,7 +56,7 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     TooManyAggregates,
     /// There is an aggregate function where there can be none.
     MisusedAggregate,
-    /// There is a function that only sqlite3 has, `->`, or `->>`.
+    /// There is a function that only sqlite3 has, `->`, `->>`, or a column of another table than the first.
     Unsupported,
 };
 
@@ -963,8 +963,9 @@ pub const Preparer = struct {
     fn referencePart(self: *Preparer, reference: resolve.Reference) PrepareError!*Part {
         const source: Source = switch (reference) {
             .boolean => |value| return self.known(value, &.{}),
-            .column => |index| .{ .column = index },
-            .rowid => .rowid,
+            .column => |column| if (column.table == 0) .{ .column = column.index } else return error.Unsupported,
+            .rowid => |table| if (table == 0) .rowid else return error.Unsupported,
+            .merged => return error.Unsupported,
             .alias => |expression| {
                 const result = try self.part(expression);
                 result.collations.is_alias = true;
@@ -1296,7 +1297,7 @@ fn evaluateSource(arena: Allocator, source: []const u8, purpose: Purpose) !Value
     var reader: @import("sql_select.zig").Reader = .init(arena, try std.mem.concat(arena, u8, &.{ "SELECT ", source, " FROM t" }));
     const select = (try reader.next()).?;
     const query = try resolve.resolve(arena, &select, &.{entry});
-    var preparer: Preparer = .{ .arena = arena, .definition = query.table.?.definition };
+    var preparer: Preparer = .{ .arena = arena, .definition = query.tables[0].definition };
     const expression = try preparer.prepare(&query.columns[0].expression);
     const row = try arena.alloc(Value, preparer.columns.items.len);
     for (row, preparer.columns.items) |*value, column| value.* = testValue(column);
@@ -1513,9 +1514,9 @@ test "evaluate: a term of ORDER BY has the collation of its column, unless one i
     const arena = arena_state.allocator();
     const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
     var preparer: Preparer = .{ .arena = arena, .definition = &definition };
-    const rowid: Resolved = .{ .name = .rowid };
-    const c: Resolved = .{ .name = .{ .column = 4 } };
-    const e: Resolved = .{ .name = .{ .column = 6 } };
+    const rowid: Resolved = .{ .name = .{ .rowid = 0 } };
+    const c: Resolved = .{ .name = .{ .column = .{ .index = 4 } } };
+    const e: Resolved = .{ .name = .{ .column = .{ .index = 6 } } };
     const too_big: Resolved = .{ .number = "0x10000000000000000" };
     for ([_]struct { PrepareError!Collation, Resolved }{
         .{ .binary, rowid },
@@ -1540,8 +1541,8 @@ test "evaluate: each column is read once, at its place in the row" {
     const arena = arena_state.allocator();
     const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
     var preparer: Preparer = .{ .arena = arena, .definition = &definition };
-    const column: Resolved = .{ .name = .{ .column = 2 } };
-    const rowid: Resolved = .{ .name = .rowid };
+    const column: Resolved = .{ .name = .{ .column = .{ .index = 2 } } };
+    const rowid: Resolved = .{ .name = .{ .rowid = 0 } };
     const first = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &column, .right = &rowid } });
     const second = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &rowid, .right = &column } });
     try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = 2 }, .rowid }), preparer.columns.items);
@@ -1558,7 +1559,7 @@ test "evaluate: calls of aggregate functions are collected, and each of them onl
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
-    const c: Resolved = .{ .name = .{ .column = 4 } };
+    const c: Resolved = .{ .name = .{ .column = .{ .index = 4 } } };
     const written: Resolved = .{ .collate = .{ .operand = &c, .collation = "rtrim" } };
     const count: Resolved = .{ .call = .{ .name = .{ .text = "count" }, .has_star = true } };
     const max: Resolved = .{ .call = .{ .name = .{ .text = "max" }, .arguments = &.{c} } };

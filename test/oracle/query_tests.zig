@@ -62,6 +62,11 @@ fn reasonOf(err: Error) ![]const u8 {
         error.MissingTable => "no tables specified",
         error.UnknownIndex => "no such index: ",
         error.UnknownColumn => "no such column: ",
+        // The second word is another one for a name after `USING`.
+        error.AmbiguousColumn => "ambiguous ",
+        error.UnknownJoinColumn => "cannot join using column ",
+        error.TableNotJoinedYet => "ON clause references tables to its right",
+        error.TooManyTables => "at most 64 tables in a join",
         error.Syntax => "syntax error",
         error.Unreadable => "unrecognized token",
         error.VariableOutOfRange => "variable number must be between ?1 and ?",
@@ -156,7 +161,7 @@ pub fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, data
 }
 
 /// The rows as text, in the order of the text.
-fn sorted(arena: Allocator, rows: []const []const statements.Value) ![][]const u8 {
+pub fn sorted(arena: Allocator, rows: []const []const statements.Value) ![][]const u8 {
     const lines = try formatRows(arena, rows);
     std.mem.sortUnstable([]const u8, lines, {}, struct {
         fn isBefore(_: void, a: []const u8, b: []const u8) bool {
@@ -409,6 +414,39 @@ test "query: a table in parentheses is answered, joins are unsupported, and mist
                 const result = try sqlite3.run(space, "joined.db", &.{sql}, .{});
                 defer result.deinit(space.gpa);
                 try testing.expect(!result.term.success());
+            }
+        }
+    }.run);
+}
+
+test "query: a mistake in the names of joined tables is refused for the reason of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "joined.db",
+                \\CREATE TABLE a(id INTEGER PRIMARY KEY, k, x TEXT COLLATE NOCASE);
+                \\CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, y TEXT);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const more: [64][]const u8 = @splat(", a");
+            const too_many = try std.mem.concat(arena, u8, &.{ "SELECT 1 FROM b", try std.mem.concat(arena, u8, &more) });
+            for ([_]struct { anyerror, []const u8 }{
+                .{ error.AmbiguousColumn, "SELECT id FROM a, b" },                                 .{ error.AmbiguousColumn, "SELECT * FROM a, a" },
+                .{ error.AmbiguousColumn, "SELECT a.id FROM a, a" },                               .{ error.UnknownColumn, "SELECT z.id FROM a, b" },
+                .{ error.UnknownTable, "SELECT z.* FROM a, b" },                                   .{ error.UnknownJoinColumn, "SELECT 1 FROM a JOIN b USING (x)" },
+                .{ error.TableNotJoinedYet, "SELECT 1 FROM a LEFT JOIN b ON c.k = b.k JOIN a c" }, .{ error.TooManyTables, too_many },
+                // Older versions take the rowid of one of them.
+                .{ error.AmbiguousColumn, "SELECT rowid FROM a, b" },
+            }, 0..) |case, i| {
+                const expected, const sql = case;
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectError(expected, opened.db.query(sql));
+                if (i < 8 or !is_old) _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{sql}, .same);
+            }
+            // Without a mistake, they are only not supported.
+            for ([_][]const u8{ "SELECT * FROM a p, a q", "SELECT k FROM a JOIN b USING (k)", "SELECT 1 FROM a JOIN b ON c.k = b.k JOIN a c" }) |sql| {
+                try testing.expectError(error.Unsupported, opened.db.query(sql));
             }
         }
     }.run);
