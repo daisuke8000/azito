@@ -22,6 +22,7 @@ const help =
     \\  azito tables <file>                    list the tables
     \\  azito dump [--canonical] <file> <table>
     \\                                         print the rows of a table
+    \\  azito query <file> "<SQL>"             print the answer to a SELECT statement
     \\  azito check <file>                     look for damage in the file
     \\  azito --help
     \\  azito --version
@@ -51,6 +52,16 @@ const help =
     \\    text      text:the text itself, escaped as below
     \\    blob      blob:00FF
     \\
+    \\query
+    \\  One row per line, with the values in the same form as dump without
+    \\  --canonical. The SQL is one SELECT statement on one table, or on none:
+    \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
+    \\  Joins, subqueries, aggregate functions, GROUP BY, ORDER BY, LIMIT and DISTINCT
+    \\  are not supported yet. Neither are some other functions, the tables that dump
+    \\  cannot read, and files whose text is UTF-16.
+    \\  If a value cannot be computed, the rows before it are printed and the command
+    \\  fails.
+    \\
     \\escapes
     \\  Names and text are printed as UTF-8. A backslash is \\, a tab is \t, a line
     \\  feed is \n and a carriage return is \r. Any other ASCII control character,
@@ -68,7 +79,8 @@ const help =
     \\exit status
     \\  0  success
     \\  1  check found problems
-    \\  2  wrong usage, or the command could not finish; the reason is on stderr
+    \\  2  wrong usage or SQL, or the command could not finish; the reason is on
+    \\     stderr
     \\
     \\A shared lock is held while the file is read. Other programs can still read it
     \\but cannot commit changes to it. Changes that are not committed yet are not
@@ -78,9 +90,9 @@ const help =
     \\A file in WAL mode is read only while no other program has it open. It is locked
     \\completely until the command ends, so other programs cannot even read it. That
     \\takes permission to write to the file, although nothing is written. Without it,
-    \\other programs can change the file while it is read, and then dump can print
-    \\wrong rows and check can report damage that is not there. A warning on stderr
-    \\tells when this is possible.
+    \\other programs can change the file while it is read, and then dump and query can
+    \\print wrong rows and check can report damage that is not there. A warning on
+    \\stderr tells when this is possible.
     \\
     \\A file whose latest changes are still in its -wal or -journal file is refused.
     \\
@@ -89,6 +101,7 @@ const help =
 const usage =
     \\usage: azito tables <file>
     \\       azito dump [--canonical] <file> <table>
+    \\       azito query <file> "<SQL>"
     \\       azito check <file>
     \\       azito --help | --version
     \\
@@ -114,6 +127,7 @@ const Command = union(enum) {
     version,
     tables: struct { path: []const u8 },
     dump: struct { path: []const u8, table: []const u8, form: Form },
+    query: struct { path: []const u8, sql: []const u8 },
     check: struct { path: []const u8 },
 
     /// null if they do not match the usage.
@@ -125,6 +139,7 @@ const Command = union(enum) {
         if (std.mem.eql(u8, name, "--version") and rest.len == 0) return .version;
         if (std.mem.eql(u8, name, "tables") and rest.len == 1) return .{ .tables = .{ .path = rest[0] } };
         if (std.mem.eql(u8, name, "check") and rest.len == 1) return .{ .check = .{ .path = rest[0] } };
+        if (std.mem.eql(u8, name, "query") and rest.len == 2) return .{ .query = .{ .path = rest[0], .sql = rest[1] } };
         if (std.mem.eql(u8, name, "dump")) {
             const is_canonical = rest.len > 0 and std.mem.eql(u8, rest[0], "--canonical");
             const operands = rest[@intFromBool(is_canonical)..];
@@ -158,7 +173,7 @@ fn runCommand(context: Context, args: []const []const u8) Io.Writer.Error!u8 {
             try context.out.print("azito {s}\n", .{azito.version});
             return 0;
         },
-        inline .tables, .dump, .check => |operands| operands.path,
+        inline .tables, .dump, .query, .check => |operands| operands.path,
     };
     var unread_sibling: ?[]const u8 = null;
     const result = runOnFile(context, command, path, &unread_sibling);
@@ -183,7 +198,11 @@ fn finish(context: Context, path: []const u8, result: Error!u8, unread_sibling: 
 
 /// Everything that can happen when reading a file.
 const Error = azito.Database.OpenError || azito.Database.TableError || azito.Database.CursorError ||
-    azito.database.Cursor.Error || Io.Writer.Error || error{WalInUse};
+    azito.database.Cursor.Error || azito.Database.QueryError || azito.query.Rows.Error || Io.Writer.Error || error{
+    WalInUse,
+    /// `error.Unsupported` for a statement. The statement can be the reason too, not only the file.
+    UnsupportedStatement,
+};
 
 /// If the command ends because a sibling file could not be read, puts its suffix in
 /// `unread_sibling`.
@@ -215,7 +234,7 @@ fn readFile(context: Context, command: Command, opened: Storage, unread_sibling:
         try context.log.writeAll("azito: ");
         switch (command) {
             .help, .version => unreachable, // Handled earlier.
-            inline .tables, .dump, .check => |operands| try writeEscaped(context.log, operands.path),
+            inline .tables, .dump, .query, .check => |operands| try writeEscaped(context.log, operands.path),
         }
         try context.log.writeAll(": warning: the file is in WAL mode and cannot be opened for writing, so it was not locked; the output is wrong if another program changed the file meanwhile\n");
     }
@@ -250,6 +269,10 @@ fn readLocked(context: Context, command: Command, opened: Storage, report: *azit
             try context.out.writeByte('\n');
         },
         .dump => |operands| try printRows(context, try db.table(operands.table), operands.form),
+        .query => |operands| printAnswer(context, db, operands.sql) catch |err| return switch (err) {
+            error.Unsupported => error.UnsupportedStatement,
+            else => |e| e,
+        },
         .help, .version, .check => unreachable, // Handled earlier.
     }
     return 0;
@@ -292,14 +315,25 @@ fn printRows(context: Context, table: azito.database.Table, form: Form) Error!vo
     var arena: std.heap.ArenaAllocator = .init(context.gpa);
     defer arena.deinit();
     var found = try cursor.first();
-    while (found) : (found = try cursor.next()) {
-        for (try cursor.readRow(), 0..) |value, i| {
-            if (i > 0) try context.out.writeByte('\t');
-            _ = arena.reset(.{ .retain_with_limit = 64 * 1024 }); // It can still be used even if nothing could be retained.
-            try writeValue(arena.allocator(), context.out, value, form);
-        }
-        try context.out.writeByte('\n');
+    while (found) : (found = try cursor.next()) try writeRow(&arena, context.out, try cursor.readRow(), form);
+}
+
+fn printAnswer(context: Context, db: *azito.Database, sql: []const u8) Error!void {
+    var rows = try db.query(sql);
+    defer rows.deinit();
+    var arena: std.heap.ArenaAllocator = .init(context.gpa);
+    defer arena.deinit();
+    while (try rows.next()) |row| try writeRow(&arena, context.out, row, .plain);
+}
+
+/// Resets `arena` for each value.
+fn writeRow(arena: *std.heap.ArenaAllocator, out: *Io.Writer, row: []const Value, form: Form) (Allocator.Error || Io.Writer.Error)!void {
+    for (row, 0..) |value, i| {
+        if (i > 0) try out.writeByte('\t');
+        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 }); // It can still be used even if nothing could be retained.
+        try writeValue(arena.allocator(), out, value, form);
     }
+    try out.writeByte('\n');
 }
 
 fn writeValue(arena: Allocator, out: *Io.Writer, value: Value, form: Form) (Allocator.Error || Io.Writer.Error)!void {
@@ -409,7 +443,25 @@ fn explain(err: Error) []const u8 {
         error.NotADatabase => "not an SQLite database",
         error.Corrupt => "the database is damaged; azito check may show where",
         error.Unsupported => "this file or table uses a feature that azito cannot read yet",
-        error.NoSuchTable => "no such table",
+        error.UnsupportedStatement => "azito cannot answer this statement yet; azito --help tells what is not supported",
+        error.Syntax => "syntax error in the SQL",
+        error.Unreadable => "the SQL has a quote that is not closed, or a character or number that cannot be read",
+        error.NotOneStatement => "the SQL must be exactly one statement",
+        error.TooDeep => "the expressions in the SQL are nested too deeply",
+        error.NoSuchTable, error.UnknownTable => "no such table",
+        error.UnknownColumn => "no such column",
+        error.UnknownFunction => "no such function",
+        error.UnknownIndex => "no such index",
+        error.UnknownCollation => "no such collation",
+        error.MissingTable => "SELECT * needs a table after FROM",
+        error.MisusedAlias => "an aggregate function is used where there can be none",
+        error.OutOfRange => "a number in ORDER BY or GROUP BY is not that of a column of the answer",
+        error.WrongArgumentCount => "a function has the wrong number of arguments",
+        error.HexTooBig => "a hexadecimal number in the SQL does not fit in 64 bits",
+        error.IntegerOverflow => "the result of a function does not fit in a 64-bit integer",
+        error.TooBig => "a computed text or blob is too big",
+        error.PatternTooLong => "a LIKE or GLOB pattern is too long",
+        error.InvalidEscape => "the text after ESCAPE must be a single character",
         error.HotJournal => "an unfinished write is left in the -journal file; open the database with sqlite3 and read from it to undo the write, for example with PRAGMA schema_version",
         error.WalMode => "another program has the file open in WAL mode, or its -wal file is not empty; close that program, or run PRAGMA wal_checkpoint(TRUNCATE) with sqlite3 first",
         error.WalInUse => "changes are left in the -wal file; run PRAGMA wal_checkpoint(TRUNCATE) with sqlite3 first",
@@ -445,6 +497,18 @@ test "cli: arguments that do not fit the usage are refused" {
         try testing.expectEqualStrings("", out.written());
         try testing.expectEqualStrings(usage, log.written());
     }
+}
+
+test "cli: query takes a file and one text of SQL" {
+    for ([_][]const []const u8{
+        &.{"query"},
+        &.{ "query", "a.db" },
+        &.{ "query", "a.db", "SELECT", "1" },
+        &.{ "query", "--canonical", "a.db", "SELECT 1" },
+    }) |args| try testing.expectEqual(null, Command.parse(args));
+    const command = Command.parse(&.{ "query", "a.db", "SELECT 1" }).?;
+    try testing.expectEqualStrings("a.db", command.query.path);
+    try testing.expectEqualStrings("SELECT 1", command.query.sql);
 }
 
 /// Checks that `value` written in `form` gives the text `expected`.
@@ -707,4 +771,27 @@ test "cli: a neighbor that may not be opened is named, whichever it is" {
             try watched.expectLog(args, exit_failure, "azito: db: cannot open or read its " ++ suffix ++ " file: permission denied\n");
         }
     }
+}
+
+test "cli: query looks for unfinished writes and reads the file under one lock" {
+    var watched: Watched = undefined;
+    try watched.init();
+    defer watched.deinit();
+    for ([_][]const u8{ "SELECT * FROM people", "SELECT 1" }) |sql| {
+        try testing.expectEqual(0, try try watched.expectEvents(&.{ "query", "db", sql }, &.{ .lock, .journal, .wal, .read, .unlock }));
+    }
+    try testing.expectError(error.Syntax, try watched.expectEvents(&.{ "query", "db", "SELECT" }, &.{ .lock, .journal, .wal, .read, .unlock }));
+    try Watched.writeJournal(watched.raw, "old!");
+    try testing.expectError(error.HotJournal, try watched.expectEvents(&.{ "query", "db", "SELECT 1" }, &.{ .lock, .journal, .reserved, .journal, .unlock }));
+}
+
+test "cli: query warns about a WAL file read without the exclusive lock, however it ends" {
+    var watched: Watched = undefined;
+    try watched.init();
+    defer watched.deinit();
+    try watched.raw.writeAt(&.{ 2, 2 }, 18);
+    Watched.exclusive_answer = error.AccessDenied;
+    const warning = "azito: db: warning: the file is in WAL mode and cannot be opened for writing, so it was not locked; the output is wrong if another program changed the file meanwhile\n";
+    try watched.expectLog(&.{ "query", "db", "SELECT * FROM people" }, 0, warning);
+    try watched.expectLog(&.{ "query", "db", "SELECT nope FROM people" }, exit_failure, warning ++ "azito: db: no such column\n");
 }

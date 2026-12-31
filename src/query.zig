@@ -454,6 +454,18 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     };
 }
 
+test "query: a function that only sqlite3 has is not supported, rather than unknown" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)" }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_][]const u8{ "SELECT coalesce(a, 1) FROM t", "SELECT MAX(a, 1) FROM t", "SELECT 1 FROM t WHERE sum()", "SELECT 1 OR char(65)" }) |sql| {
+        errdefer std.debug.print("sql: {s}\n", .{sql});
+        try testing.expectError(error.Unsupported, db.query(sql));
+    }
+}
+
 test "query: only what the expressions need is read from a row" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a, b, c, d DEFAULT CURRENT_TIME)" }, .{ .sql = "CREATE TABLE u(a)" }, .{ .sql = "CREATE TABLE v(a)" } });

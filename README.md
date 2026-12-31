@@ -18,6 +18,9 @@ bob	30
 Alice	\N
 carol	25
 BOB	\N
+$ ./zig-out/bin/azito query test/fixtures/reserved-0.db "SELECT upper(name), age + 1 FROM people WHERE age > 18"
+BOB	31
+CAROL	26
 ```
 
 ## Roadmap

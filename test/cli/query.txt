@@ -1,0 +1,37 @@
+$ azito query reserved-0.db "SELECT * FROM people"
+bob	30
+Alice	\N
+carol	25
+BOB	\N
+$ azito query reserved-0.db "SELECT upper(name), age + 1 FROM people WHERE age > 18"
+BOB	31
+CAROL	26
+$ azito query reserved-0.db "SELECT rowid, name FROM people WHERE name = 'bob'"
+1	bob
+4	BOB
+$ azito query reserved-0.db "SELECT id, v, typeof(v) FROM 'values' WHERE id BETWEEN 13 AND 23"
+13	9223372036854775807	integer
+14	-9223372036854775808	integer
+15	1.5	real
+16	-0.25	real
+17	Inf	real
+18	-Inf	real
+19		text
+20	x''	blob
+21	aé漢😀	text
+22	x'00FF'	blob
+23	a\x00b	text
+$ azito query reserved-0.db "SELECT * FROM empty"
+$ azito query reserved-0.db "SELECT 1 + 2, 1.0, NULL, '', x'00ff', CAST(x'61090a0d5c001b62' AS TEXT), '\N';"
+3	1.0	\N		x'00FF'	a\t\n\r\\\x00\x1Bb	\\N
+$ azito query without-rowid.db "SELECT * FROM mixed"
+6	c	x'00'
+5	c	text
+4	b	2.5
+3	A	1
+2	B	1
+1	a	1
+$ azito query without-rowid.db "SELECT word, n * 2 FROM words WHERE n < 4"
+word-037-abcdefghijklmnop	2
+word-074-abcdefghijklmnop	4
+word-111-abcdefghijklmnop	6
