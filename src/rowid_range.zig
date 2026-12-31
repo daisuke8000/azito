@@ -109,6 +109,13 @@ pub fn setTimings(searches: []Search, is_backward: bool) void {
     if (firstOf(searches, if (is_backward) .from else .to)) |search| search.timing = .at_first_row;
 }
 
+/// Whether sqlite3 looks for one rowid after the other, as for `rowid IN (1, 9)`. Then it comes to all of them, even if it
+/// needs only the first or last row.
+pub fn areListed(searches: []const Search) bool {
+    for (searches) |*search| if (search.set.isListed()) return true;
+    return false;
+}
+
 /// What a condition `rowid = value` tells about the other conditions.
 pub const Known = struct {
     /// Which of the conditions it is.
@@ -177,6 +184,15 @@ pub const Set = union(enum) {
             .in => |items| if (items.len == 1) .equal else .list,
             .both => .other,
             .either => |sides| if (sides[0].isEqualities() and sides[1].isEqualities()) .list else .other,
+        };
+    }
+
+    fn isListed(self: Set) bool {
+        return switch (self) {
+            .comparison => |comparison| comparison.operator == .equal or comparison.operator == .is,
+            .in => true,
+            .both => |sides| sides[0].isListed() or sides[1].isListed(),
+            .either => |sides| sides[0].isListed() and sides[1].isListed(),
         };
     }
 

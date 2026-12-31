@@ -55,3 +55,9 @@ carol
 $ azito query reserved-0.db "SELECT DISTINCT age IS NULL FROM people ORDER BY 1 DESC"
 1
 0
+$ azito query reserved-0.db "SELECT count(*), count(age), sum(age), total(age), avg(age), min(name), max(age) FROM people"
+4	2	55	55.0	27.5	Alice	30
+$ azito query reserved-0.db "SELECT name, min(age) FROM people WHERE age > 0"
+carol	25
+$ azito query reserved-0.db "SELECT count(*), max(name), count(*) + 1 FROM people WHERE name = 'nobody'"
+0	\N	1

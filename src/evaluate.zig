@@ -29,6 +29,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Order = std.math.Order;
 const Affinity = @import("create_table.zig").Affinity;
+const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
 const compare = @import("compare.zig");
 const Collation = compare.Collation;
@@ -51,7 +52,9 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     HexTooBig,
     /// A comparison needs a collation that does not exist.
     UnknownCollation,
-    /// There is an aggregate function, another function that only sqlite3 has, `->`, or `->>`.
+    /// There is an aggregate function where there can be none.
+    MisusedAggregate,
+    /// There is a function that only sqlite3 has, `->`, or `->>`.
     Unsupported,
 };
 
@@ -63,6 +66,32 @@ pub const Source = union(enum) {
     /// The index of the column in `Definition.columns`.
     column: usize,
     rowid,
+    /// The result of an aggregate function, by its index in `Aggregates.calls`.
+    aggregate: usize,
+};
+
+/// A call of an aggregate function, which is computed from many rows.
+pub const Aggregate = struct {
+    function: aggregate.Function,
+    /// Computed for each row. null if there is none, as in `count(*)`.
+    argument: ?Expression,
+    /// Whether equal values count only once.
+    is_distinct: bool,
+    /// For `min`, `max`, and a `DISTINCT`, which compare the values.
+    collation: Collation,
+    /// What this was made from.
+    resolved: *const Resolved.Call,
+};
+
+/// The calls of aggregate functions in the expressions of a statement. sqlite3 computes all of them, even if the value of
+/// one turns out not to matter. Calls that are the same are here only once.
+pub const Aggregates = struct {
+    /// Prepares the arguments, so that they can be computed from a row of the table.
+    arguments: *Preparer,
+    /// In the order in which sqlite3 computes them.
+    calls: std.ArrayList(Aggregate) = .empty,
+    /// Why sqlite3 refuses an argument. This counts even if the value of the function does not matter.
+    refusal: ?PrepareError = null,
 };
 
 /// An expression that can be computed. `Preparer` makes it.
@@ -459,6 +488,8 @@ pub const Preparer = struct {
     variables: []const Value = &.{},
     /// What a row has to hold for `evaluate`, in order. Each `prepare` adds what it needs.
     columns: std.ArrayList(Source) = .empty,
+    /// Where to add the calls of aggregate functions. null if there can be none.
+    aggregates: ?*Aggregates = null,
     /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
     function_error: ?functions.FindError = null,
 
@@ -508,7 +539,9 @@ pub const Preparer = struct {
         prepared.refusal = null;
         const collation = prepared.collationWith(null, prepared);
         if (prepared.refusal) |err| return err;
-        if (is_computed) if (refusal) |err| return err;
+        // sqlite3 does not see that a term without a column changes nothing, so it notices an aggregate function in there.
+        const is_noticed = refusal == @as(?Part.Refusal, error.MisusedAggregate) and prepared.is_constant and self.definition != null;
+        if (refusal) |err| if (is_computed or is_noticed) return err;
         return .{ .expression = prepared.expression, .collation = collation };
     }
 
@@ -529,7 +562,7 @@ pub const Preparer = struct {
         /// The `refusal` that there would be if the operands of a known truth mattered.
         unused_refusal: ?Refusal = null,
 
-        const Refusal = error{ HexTooBig, UnknownCollation };
+        const Refusal = error{ HexTooBig, UnknownCollation, MisusedAggregate };
 
         /// Adds what an operator takes over from one of its operands. What sqlite3 is told last is what it reports.
         fn include(self: *Part, operand: *const Part) void {
@@ -661,11 +694,7 @@ pub const Preparer = struct {
                 return result;
             },
         };
-        const place = for (self.columns.items, 0..) |other, i| {
-            if (std.meta.eql(source, other)) break i;
-        } else self.columns.items.len;
-        if (place == self.columns.items.len) try self.columns.append(self.arena, source);
-        const result = try self.combine(.{ .column = place }, &.{});
+        const result = try self.combine(.{ .column = try self.placeOf(source) }, &.{});
         result.is_constant = false;
         result.affinity = .integer;
         if (source == .column) {
@@ -674,6 +703,13 @@ pub const Preparer = struct {
             result.collations.column = column.collation;
         }
         return result;
+    }
+
+    /// The place of the value in the row. Adds it if it is not there yet.
+    fn placeOf(self: *Preparer, source: Source) Allocator.Error!usize {
+        for (self.columns.items, 0..) |other, i| if (std.meta.eql(source, other)) return i;
+        try self.columns.append(self.arena, source);
+        return self.columns.items.len - 1;
     }
 
     fn collated(self: *Preparer, operand: *const Part, collation: []const u8) PrepareError!*Part {
@@ -873,13 +909,48 @@ pub const Preparer = struct {
 
     fn callPart(self: *Preparer, call: *const Resolved.Call) PrepareError!*Part {
         // `DISTINCT` changes nothing for a function that is not an aggregate one.
-        if (resolve.isAggregate(call.name.text, call.arguments.len)) return error.Unsupported;
+        if (resolve.isAggregate(call.name.text, call.arguments.len)) {
+            return self.aggregatePart(aggregate.Function.find(call.name.text) orelse return error.Unsupported, call);
+        }
         if (functions.isMissing(call.name.text)) return error.Unsupported;
         const function = functions.find(call.name.text, call.arguments.len) catch |err| {
             self.function_error = err;
             return self.combine(.{ .constant = .null }, try self.parts(call.arguments));
         };
         return self.applyCall(function, try self.parts(call.arguments));
+    }
+
+    /// For what is around it, the result is a value without a type. But a `COLLATE` in the argument counts, as in any call.
+    fn aggregatePart(self: *Preparer, function: aggregate.Function, call: *const Resolved.Call) PrepareError!*Part {
+        if (call.is_distinct and call.arguments.len == 0) self.function_error = error.WrongArgumentCount;
+        const aggregates = self.aggregates orelse {
+            const misused = try self.combine(.{ .constant = .null }, try self.parts(call.arguments));
+            misused.refusal = error.MisusedAggregate;
+            return misused;
+        };
+        const preparer = aggregates.arguments;
+        preparer.function_error = null;
+        // None of these functions takes more than one.
+        const arguments = try preparer.parts(call.arguments);
+        self.function_error = preparer.function_error orelse self.function_error;
+
+        const holder = try self.combine(.{ .constant = .null }, arguments);
+        const collation = if (call.is_distinct or function.isExtreme()) collationOf(arguments, holder) else .binary;
+        aggregates.refusal = holder.refusal orelse aggregates.refusal;
+        const index = for (aggregates.calls.items, 0..) |*other, i| {
+            if (resolve.isSame(&.{ .call = call.* }, &.{ .call = other.resolved.* })) break i;
+        } else aggregates.calls.items.len;
+        if (index == aggregates.calls.items.len) try aggregates.calls.append(self.arena, .{
+            .function = function,
+            .argument = if (arguments.len > 0) arguments[0].expression else null,
+            .is_distinct = call.is_distinct,
+            .collation = collation,
+            .resolved = call,
+        });
+        const result = try self.combine(.{ .column = try self.placeOf(.{ .aggregate = index }) }, arguments);
+        result.is_constant = false;
+        result.refusal = null;
+        return result;
     }
 
     fn applyCall(self: *Preparer, function: *const functions.Function, arguments: []const *const Part) PrepareError!*Part {
@@ -927,6 +998,7 @@ fn testValue(source: Source) Value {
     return switch (source) {
         .rowid => .{ .integer = 7 },
         .column => |index| ([_]Value{ .null, .{ .integer = 1 }, .{ .text = "1" }, .{ .integer = 1 }, .{ .text = "abc" }, .{ .real = 1 }, .null })[index],
+        .aggregate => unreachable, // Without `Preparer.aggregates`, there are none.
     };
 }
 
@@ -1102,7 +1174,8 @@ test "evaluate: mistakes are found before a row is there" {
     try expectRefused(error.UnknownCollation, .value, &.{ "e = 1", "1 = e", "e BETWEEN 1 AND 2", "e IN (1)", "CASE e WHEN 1 THEN 2 END", "'a' = 'b' COLLATE nope", "0 = ('a' COLLATE nope || 'b')" });
     // A collation is looked up only if a comparison uses it.
     try expectTruths(true, &.{ "e IS NULL", "e IS NOT TRUE", "'a' COLLATE nocase = 'A' COLLATE nope", "'a' IN ('a' COLLATE nope, 'b')", "1 OR e = 1", "c = c OR (e COLLATE nocase = 1)" });
-    try expectRefused(error.Unsupported, .value, &.{ "count(*)", "1 + max(i)", "'{}' -> 'a'", "'{}' ->> 'a'" });
+    try expectRefused(error.MisusedAggregate, .value, &.{ "count(*)", "1 + max(i)", "sum(i) + max(i, 1)" });
+    try expectRefused(error.Unsupported, .value, &.{ "group_concat(i)", "'{}' -> 'a'", "'{}' ->> 'a'" });
     try expectRefused(error.InvalidEscape, .value, &.{ "'a' LIKE 'a' ESCAPE 'ab'", "NULL LIKE 'a' ESCAPE ''" });
 }
 
@@ -1190,6 +1263,38 @@ test "evaluate: each column is read once, at its place in the row" {
     const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
     try testing.expectEqualDeep(Value{ .text = "a5" }, try evaluate(arena, &first, &row));
     try testing.expectEqualDeep(Value{ .text = "5a" }, try evaluate(arena, &second, &row));
+}
+
+test "evaluate: calls of aggregate functions are collected, and each of them only once" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
+    const c: Resolved = .{ .name = .{ .column = 4 } };
+    const written: Resolved = .{ .collate = .{ .operand = &c, .collation = "rtrim" } };
+    const count: Resolved = .{ .call = .{ .name = .{ .text = "count" }, .has_star = true } };
+    const max: Resolved = .{ .call = .{ .name = .{ .text = "max" }, .arguments = &.{c} } };
+    const min: Resolved = .{ .call = .{ .name = .{ .text = "MIN" }, .arguments = &.{written} } };
+    const same_max: Resolved = .{ .call = .{ .name = .{ .text = "Max" }, .arguments = &.{.{ .name = .{ .alias = &c } }} } };
+
+    var rows: Preparer = .{ .arena = arena, .definition = &definition };
+    var aggregates: Aggregates = .{ .arguments = &rows };
+    var results: Preparer = .{ .arena = arena, .definition = &definition, .aggregates = &aggregates };
+    _ = try results.prepare(&.{ .binary = .{ .operator = .concat, .left = &max, .right = &c } });
+    _ = try results.prepare(&.{ .binary = .{ .operator = .concat, .left = &count, .right = &same_max } });
+    // Around a function, only a written collation counts, and not that of the column.
+    try testing.expectEqual(.binary, (try results.prepareTerm(&max, true)).collation);
+    try testing.expectEqual(.rtrim, (try results.prepareTerm(&min, true)).collation);
+
+    try testing.expectEqualDeep(@as([]const Source, &.{.{ .column = 4 }}), rows.columns.items);
+    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .aggregate = 0 }, .{ .column = 4 }, .{ .aggregate = 1 }, .{ .aggregate = 2 } }), results.columns.items);
+    for ([_]struct { aggregate.Function, Collation }{ .{ .max, .nocase }, .{ .count, .binary }, .{ .min, .rtrim } }, aggregates.calls.items) |expected, call| {
+        try testing.expectEqual(expected, .{ call.function, call.collation });
+    }
+    // An argument is always computed, so a mistake in it counts even if the value does not matter.
+    const too_big: Resolved = .{ .call = .{ .name = .{ .text = "sum" }, .arguments = &.{.{ .number = "0x10000000000000000" }} } };
+    _ = try results.prepare(&.{ .binary = .{ .operator = .@"or", .left = &.{ .number = "1" }, .right = &too_big } });
+    try testing.expectEqual(error.HexTooBig, aggregates.refusal.?);
 }
 
 test "evaluate: a variable has the value that is there when it is computed" {

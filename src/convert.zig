@@ -132,6 +132,14 @@ pub fn wholeNumber(text: []const u8) ?Value {
     return exactInteger(number.toReal());
 }
 
+/// The integer that `text` is, if there is nothing else in it but white space around the integer. Returns null if it does
+/// not fit in 64 bits, or if it is written with a decimal point or an exponent. A NUL ends the text.
+pub fn wholeInteger(text: []const u8) ?i64 {
+    const number = Number.read(text) orelse return null;
+    const rest = std.mem.trimStart(u8, number.rest, whitespace);
+    return if (rest.len == 0 or rest[0] == 0) number.toInteger() else null;
+}
+
 /// Turns a real number into an integer if that does not change its value. sqlite3 keeps -0.0 and
 /// the real numbers equal to the largest or smallest integer as real numbers.
 pub fn exactInteger(real: f64) Value {
@@ -422,4 +430,16 @@ test "convert: NULL and NaN become NULL whatever the type" {
             try expectSame(.null, try cast(testing.allocator, value, affinity));
         }
     }
+}
+
+test "convert: only text that is an integer and nothing else is a whole integer" {
+    for ([_]struct { []const u8, ?i64 }{
+        .{ "3", 3 },                      .{ " +3\t", 3 },
+        .{ "-0", 0 },                     .{ "3\x004", 3 },
+        .{ "3 \x00", 3 },                 .{ "9223372036854775807", std.math.maxInt(i64) },
+        .{ "9223372036854775808", null }, .{ "3.0", null },
+        .{ "3e0", null },                 .{ "3 4", null },
+        .{ "3x", null },                  .{ "0x3", null },
+        .{ "inf", null },                 .{ "", null },
+    }) |case| try testing.expectEqual(case[1], wholeInteger(case[0]));
 }

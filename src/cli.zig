@@ -56,9 +56,10 @@ const help =
     \\  One row per line, with the values in the same form as dump without
     \\  --canonical. The SQL is one SELECT statement on one table, or on none:
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
-    \\  Joins, subqueries, aggregate functions and GROUP BY are not supported yet.
-    \\  Neither are some other functions, the tables that dump cannot read, and files
-    \\  whose text is UTF-16. A variable, such as ?1 or :name, is NULL.
+    \\  count, sum, total, avg, min and max make one row from all the rows. Joins,
+    \\  subqueries and GROUP BY are not supported yet. Neither are some other
+    \\  functions, the tables that dump cannot read, and files whose text is UTF-16.
+    \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY sorts the rows in memory before the first one is printed,
     \\  unless its first term is the rowid. DISTINCT keeps every different row in
@@ -457,7 +458,7 @@ fn explain(err: Error) []const u8 {
         error.UnknownIndex => "no such index",
         error.UnknownCollation => "no such collation",
         error.MissingTable => "SELECT * needs a table after FROM",
-        error.MisusedAlias => "an aggregate function is used where there can be none",
+        error.MisusedAlias, error.MisusedAggregate => "an aggregate function is used where there can be none",
         error.OutOfRange => "a number in ORDER BY or GROUP BY is not that of a column of the answer",
         error.WrongArgumentCount => "a function has the wrong number of arguments",
         error.HexTooBig => "a hexadecimal number in the SQL does not fit in 64 bits",

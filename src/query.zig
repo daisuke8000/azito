@@ -24,22 +24,33 @@
 //! mistake or damage after that row is not noticed. For the rows that an `OFFSET` skips, only the
 //! conditions are computed, unless there is a `DISTINCT`.
 //!
+//! With an aggregate function in a column, there is one row for all rows that the conditions keep, even if there are
+//! none. All of the functions are computed, also those of the `ORDER BY`, which changes nothing else, and those of a
+//! row that the `OFFSET` skips. The columns of the table that are outside of these functions have the values of one
+//! row, or NULL if there is none. That is the first row, or if there is a `min` or `max`, the first one that has its
+//! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. If the only function is the
+//! `min` or `max` of the rowid, only the first or the last row is read, unless the conditions list the rowids, as in
+//! `rowid IN (1, 9)`.
+//!
 //! A variable counts as a constant whose value is known only when the statement runs. sqlite3 answers a few statements
 //! in another way if a number is written in the place of the variable, and this does the same. `ORDER BY ?1` sorts by
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: `GROUP BY`, `HAVING`, aggregate functions, `INDEXED BY`,
-//! tables that `Database.table` refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`,
-//! and `evaluate` refuse so. In UTF-16, sqlite3 puts some texts in another order.
+//! These are refused with `error.Unsupported`: `GROUP BY`, `HAVING`, `INDEXED BY`, tables that `Database.table`
+//! refuses so, files whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16,
+//! sqlite3 puts some texts in another order.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in four ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in five ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
 //! * Rows that are the same for a `DISTINCT` can still look different, such as 1 and 1.0, or `a` and `A` with
 //!   `NOCASE`. sqlite3 gives the first one that it reads, and with an index, or if it reads the table from its
 //!   end to sort by the primary key of a `WITHOUT ROWID` table, that can be another one.
+//! * Beside an aggregate function, the first row can be another one for the same reason. The sum of real numbers can
+//!   depend on their order too. For a `min` or `max` alone, sqlite3 can read only one end of the index, or of a
+//!   `WITHOUT ROWID` table, and then it does not notice what would be refused in the other rows.
 //! * If an index, the primary key of a `WITHOUT ROWID` table, or a condition such as `a = 1` already
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
@@ -58,10 +69,14 @@
 //! condition, it computes that one before the first row. Here it is computed in its place, so it can be
 //! refused in a statement that sqlite3 answers, or the other way round. The rows are the same.
 //!
+//! Without an aggregate function in a column, one in the `ORDER BY` is refused even if a condition such as `rowid = 1` lets
+//! only one row through. sqlite3 does not look at the order then.
+//!
 //! Of several mistakes in one statement, sqlite3 can name another one.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const aggregate = @import("aggregate.zig");
 const Collation = @import("compare.zig").Collation;
 const Column = @import("create_table.zig").Column;
 const convert = @import("convert.zig");
@@ -139,6 +154,9 @@ pub const Plan = struct {
     key_needs: Needs,
     /// What `columns` need besides what was read before. Without a `DISTINCT`, that includes what `keys` need.
     column_needs: Needs,
+    /// What to compute from all rows, if there is an aggregate function. Then nothing is sorted, `columns` need no value of
+    /// a row but those of `Aggregation.sources`, and `distinct_collations` is null.
+    aggregation: ?Aggregation,
     limit: ?Limit,
 
     /// Neither of these needs a value of a row.
@@ -183,9 +201,17 @@ pub const Plan = struct {
         }
         const condition_value_count = preparer.columns.items.len;
 
-        // With a `DISTINCT`, the columns are computed before the keys, so the values for them are read first.
         const columns = try arena.alloc(Expression, query.columns.len);
-        const distinct_collations = if (query.is_distinct) try arena.alloc(Collation, query.columns.len) else null;
+        const has_aggregate = for (query.columns) |*column| {
+            if (column.has_aggregate) break true;
+        } else false;
+        const aggregation: ?Aggregation = if (has_aggregate) try .init(arena, &query, &preparer, searches.items, columns) else null;
+        // There is only one row, so nothing is left to do for these.
+        const is_distinct = query.is_distinct and !has_aggregate;
+        const order_by = if (has_aggregate) &.{} else query.order_by;
+
+        // With a `DISTINCT`, the columns are computed before the keys, so the values for them are read first.
+        const distinct_collations = if (is_distinct) try arena.alloc(Collation, query.columns.len) else null;
         if (distinct_collations) |collations| for (columns, collations, query.columns) |*prepared, *collation, *column| {
             const term = try preparer.prepareTerm(&column.expression, true);
             prepared.* = term.expression;
@@ -193,21 +219,21 @@ pub const Plan = struct {
         };
         const distinct_value_count = preparer.columns.items.len;
 
-        const starts_with_rowid = query.order_by.len > 0 and rowid_range.isRowid(&query.order_by[0].expression);
+        const starts_with_rowid = order_by.len > 0 and rowid_range.isRowid(&order_by[0].expression);
         // Without a table, there is only one row.
-        const is_sorted = query.order_by.len > 0 and query.table != null and !starts_with_rowid;
+        const is_sorted = order_by.len > 0 and query.table != null and !starts_with_rowid;
         // A term that is not computed can still have a mistake, but no value is read for it.
         var unused: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
-        const keys = try arena.alloc(Expression, query.order_by.len);
-        const key_terms = try arena.alloc(sort.Term, query.order_by.len);
-        for (keys, key_terms, query.order_by) |*key, *term, *resolved| {
+        const keys = try arena.alloc(Expression, order_by.len);
+        const key_terms = try arena.alloc(sort.Term, order_by.len);
+        for (keys, key_terms, order_by) |*key, *term, *resolved| {
             const prepared = try (if (is_sorted) &preparer else &unused).prepareTerm(&resolved.expression, is_sorted);
             key.* = prepared.expression;
             term.* = .{ .collation = prepared.collation, .is_descending = resolved.is_descending, .nulls = resolved.nulls };
         }
         const key_value_count = preparer.columns.items.len;
 
-        if (!query.is_distinct) for (columns, query.columns) |*prepared, *column| {
+        if (!is_distinct and !has_aggregate) for (columns, query.columns) |*prepared, *column| {
             prepared.* = try preparer.prepare(&column.expression);
         };
         const limit: ?Limit = if (query.limit) |*limit| .{
@@ -215,13 +241,13 @@ pub const Plan = struct {
             .offset = if (limit.offset) |*offset| try preparer.prepare(offset) else null,
         } else null;
 
-        const is_backward = starts_with_rowid and query.order_by[0].is_descending;
+        const is_backward = if (aggregation) |*one| one.is_backward else starts_with_rowid and order_by[0].is_descending;
         rowid_range.setTimings(searches.items, is_backward);
 
         const sources = preparer.columns.items;
         const condition_needs: Needs = try .init(arena, definition, sources, 0, condition_value_count);
         const key_needs: Needs = try .init(arena, definition, sources, distinct_value_count, key_value_count);
-        const column_start, const column_end = if (query.is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
+        const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
         const column_needs: Needs = try .init(arena, definition, sources, column_start, column_end);
         return .{
             .arena = arena_state,
@@ -238,6 +264,7 @@ pub const Plan = struct {
             .condition_needs = condition_needs,
             .key_needs = key_needs,
             .column_needs = column_needs,
+            .aggregation = aggregation,
             .limit = limit,
         };
     }
@@ -255,6 +282,134 @@ pub const Plan = struct {
         if (inner.* != .binary or inner.binary.operator != .@"and") return conditions.append(arena, condition);
         try splitCondition(arena, conditions, inner.binary.left);
         try splitCondition(arena, conditions, inner.binary.right);
+    }
+};
+
+/// How to make one row from all rows.
+const Aggregation = struct {
+    /// There is at least one.
+    calls: []const evaluate.Aggregate,
+    /// What the arguments of `calls` need besides what `Plan.row_conditions` do.
+    argument_needs: Needs,
+    /// The values that `Plan.columns` are computed from, by their places.
+    sources: []const evaluate.Source,
+    /// Those of `sources` that come from one row of the table.
+    row_needs: Needs,
+    /// Whether the table is read from its last row to its first.
+    is_backward: bool,
+    /// Whether the first row decides everything, because it has the smallest or largest rowid.
+    needs_one_row: bool,
+
+    /// Also prepares the columns of `query`, and adds the values that the arguments need to `rows`. That has prepared the
+    /// conditions, and `searches` is what these say about the rowid.
+    fn init(arena: Allocator, query: *const resolve.Query, rows: *evaluate.Preparer, searches: []const rowid_range.Search, columns: []Expression) PlanError!Aggregation {
+        const first_place = rows.columns.items.len;
+        var aggregates: evaluate.Aggregates = .{ .arguments = rows };
+        var results: evaluate.Preparer = .{ .arena = arena, .definition = rows.definition, .variables = rows.variables, .aggregates = &aggregates };
+        for (columns, query.columns) |*prepared, *column| {
+            // The collations of a `DISTINCT` have to be there, even if there is nothing to compare.
+            prepared.* = if (query.is_distinct) (try results.prepareTerm(&column.expression, true)).expression else try results.prepare(&column.expression);
+        }
+        // What is needed only for the order is not computed, except for the aggregate functions.
+        var unused = results;
+        unused.columns = .empty;
+        for (query.order_by) |*term| _ = try unused.prepareTerm(&term.expression, false);
+        if (aggregates.refusal) |err| return err;
+
+        const calls = aggregates.calls.items;
+        const is_extreme_rowid = calls.len == 1 and calls[0].function.isExtreme() and rowid_range.isRowid(&calls[0].resolved.arguments[0]);
+        return .{
+            .calls = calls,
+            .argument_needs = try .init(arena, rows.definition, rows.columns.items, first_place, rows.columns.items.len),
+            .sources = results.columns.items,
+            .row_needs = try .init(arena, rows.definition, results.columns.items, 0, results.columns.items.len),
+            .is_backward = is_extreme_rowid and calls[0].function == .max,
+            .needs_one_row = is_extreme_rowid and !rowid_range.areListed(searches),
+        };
+    }
+};
+
+/// What is known from the rows that were read so far, if there is an aggregate function.
+const Group = struct {
+    gpa: Allocator,
+    aggregation: *const Aggregation,
+    /// Owns the slices here, but not what is in them.
+    arena: std.heap.ArenaAllocator,
+    /// One for each of `Aggregation.calls`.
+    accumulators: []aggregate.Accumulator = &.{},
+    /// The different values so far. One for each of `Aggregation.calls`, null if that has no `DISTINCT`.
+    seen: []?distinct.Set = &.{},
+    /// One for each of `Aggregation.sources`. Those of the table are NULL until there is a row.
+    values: []record.Value = &.{},
+    /// Owns the texts and blobs in `values` that come from the table.
+    row_arena: std.heap.ArenaAllocator,
+    has_row: bool = false,
+    /// What the last `min` or `max` said about its value. As in sqlite3, this stays as it was when a `DISTINCT` leaves out
+    /// the value.
+    is_new_extreme: bool = true,
+
+    /// Call `start` after this, and `deinit` in any case.
+    fn init(gpa: Allocator, aggregation: *const Aggregation) Group {
+        return .{ .gpa = gpa, .aggregation = aggregation, .arena = .init(gpa), .row_arena = .init(gpa) };
+    }
+
+    fn start(self: *Group) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        const calls = self.aggregation.calls;
+        const accumulators = try arena.alloc(aggregate.Accumulator, calls.len);
+        const seen = try arena.alloc(?distinct.Set, calls.len);
+        for (accumulators, seen, calls) |*accumulator, *set, *call| {
+            accumulator.* = .init(call.function, call.collation);
+            set.* = if (call.is_distinct) .init(self.gpa, (&call.collation)[0..1]) else null;
+        }
+        self.accumulators = accumulators;
+        self.seen = seen;
+        self.values = try arena.alloc(record.Value, self.aggregation.sources.len);
+        @memset(self.values, .null);
+    }
+
+    fn deinit(self: *Group) void {
+        for (self.accumulators) |*accumulator| accumulator.deinit(self.gpa);
+        for (self.seen) |*set| if (set.*) |*one| one.deinit();
+        self.row_arena.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Takes the arguments from `row`, which has the values that they need. `scratch` holds what it takes to compute them.
+    /// Returns whether the values beside the functions have to be those of this row.
+    fn add(self: *Group, scratch: Allocator, row: []const record.Value) evaluate.Error!bool {
+        var has_extreme = false;
+        for (self.aggregation.calls, self.accumulators, self.seen) |*call, *accumulator, *seen| {
+            has_extreme = has_extreme or call.function.isExtreme();
+            const argument = if (call.argument) |*argument| try evaluate.evaluate(scratch, argument, row) else null;
+            if (seen.*) |*set| if (!try set.add(&.{argument.?})) continue;
+            const is_new = try accumulator.add(self.gpa, argument);
+            if (call.function.isExtreme()) self.is_new_extreme = is_new;
+        }
+        defer self.has_row = true;
+        return if (has_extreme) self.is_new_extreme else !self.has_row;
+    }
+
+    /// Copies the values beside the functions from the current row of `cursor`.
+    fn takeRow(self: *Group, scratch: Allocator, cursor: *const Cursor) Cursor.Error!void {
+        const needs = &self.aggregation.row_needs;
+        try needs.read(scratch, cursor, self.values);
+        _ = self.row_arena.reset(.{ .retain_with_limit = Rows.retained_size });
+        for (needs.stored) |stored| switch (self.values[stored.place]) {
+            .text, .blob => |*content| content.* = try self.row_arena.allocator().dupe(u8, content.*),
+            .null, .integer, .real => {},
+        };
+    }
+
+    /// Puts the results of the functions into `values`. They are valid until `deinit`.
+    fn finish(self: *Group) error{IntegerOverflow}!void {
+        for (self.accumulators, 0..) |*accumulator, index| {
+            const result = try accumulator.result();
+            for (self.aggregation.sources, self.values) |source, *value| {
+                if (source == .aggregate and source.aggregate == index) value.* = result;
+            }
+        }
     }
 };
 
@@ -279,6 +434,7 @@ const Needs = struct {
         var rowid_place: ?usize = null;
         for (sources[start..end], start..) |source, place| switch (source) {
             .rowid => rowid_place = place,
+            .aggregate => {}, // It is computed, not read.
             .column => |index| try stored.append(arena, .{
                 // When the primary key of a `WITHOUT ROWID` table stores the same column twice, this is
                 // the first one. Only a generated column can be missing, and such a table was refused.
@@ -390,6 +546,8 @@ pub const Rows = struct {
     sorter: ?sort.Sorter = null,
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
     seen: ?distinct.Set = null,
+    /// Holds what is computed from all rows, if there is an aggregate function. It is there from the first `next` on.
+    group: ?Group = null,
     state: State = .start,
     /// Where the rows are, if the conditions limit the rowid. It is there from the first `next` on.
     walk: ?Walk = null,
@@ -429,6 +587,7 @@ pub const Rows = struct {
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.sorter) |*sorter| sorter.deinit();
         if (self.seen) |*seen| seen.deinit();
+        if (self.group) |*group| group.deinit();
         self.arena.deinit();
         self.walk_arena.deinit();
         self.statement.is_running = false;
@@ -444,7 +603,8 @@ pub const Rows = struct {
     /// Moves to the next row for which the `WHERE` is true, and returns the values of its columns. With a
     /// `DISTINCT`, rows that are the same as an earlier one are left out.
     /// Returns null when there are no more, or when the `LIMIT` lets no more through. The values can be
-    /// used until `next` or `deinit` is called. If the rows are sorted, the first call reads all of them.
+    /// used until `next` or `deinit` is called. If the rows are sorted, or if there is an aggregate function, the first call
+    /// reads all of them.
     ///
     /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
     /// again gives the same error.
@@ -464,6 +624,7 @@ pub const Rows = struct {
                 // sqlite3 computes the limit first. If that is 0, it computes nothing else.
                 if (self.plan.limit) |*limit| try self.startLimit(arena, limit);
                 if (self.remaining == 0) return null;
+                if (self.plan.aggregation) |*aggregation| return self.aggregateRows(aggregation);
                 if (!try areTrue(arena, self.plan.constant_conditions, &.{})) return null;
                 try self.startWalk(arena);
                 if (self.plan.distinct_collations) |collations| self.seen = .init(self.arena.child_allocator, collations);
@@ -486,6 +647,33 @@ pub const Rows = struct {
         }
         while (try self.advance()) if (try self.readRow()) |row| return row;
         return null;
+    }
+
+    /// Reads the whole table, and gives the only row of a statement with aggregate functions. Returns null if the `OFFSET`
+    /// skips it.
+    fn aggregateRows(self: *Rows, aggregation: *const Aggregation) Error!?[]const Value {
+        self.group = .init(self.arena.child_allocator, aggregation);
+        const group = &self.group.?;
+        try group.start();
+        // If these are not true, there are no rows, but the functions still have results.
+        if (try areTrue(self.arena.allocator(), self.plan.constant_conditions, &.{})) {
+            try self.startWalk(self.arena.allocator());
+            while (try self.advance()) {
+                const values = try self.readConditions() orelse continue;
+                try self.readNeeds(&aggregation.argument_needs, values);
+                const is_taken = try group.add(self.arena.allocator(), values);
+                if (is_taken) if (self.cursor) |*cursor| try group.takeRow(self.arena.allocator(), cursor);
+                if (aggregation.needs_one_row) break;
+            }
+        }
+        _ = self.arena.reset(.free_all);
+        try group.finish();
+        // No other row follows, whatever the limit is.
+        self.state = .row;
+        self.remaining = 0;
+        if (self.to_skip > 0) return null;
+        const arena = self.arena.allocator();
+        return try toValues(arena, try compute(arena, self.plan.columns, group.values));
     }
 
     /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
@@ -811,11 +999,18 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT DISTINCT max(a) FROM t", "SELECT a FROM t GROUP BY a",     "SELECT 1 FROM t HAVING 1",        "SELECT count(*) FROM t ORDER BY 1", "SELECT a FROM t LIMIT count(*)",
-            "SELECT count(*) FROM t",        "SELECT 1 + max(a) FROM t",       "SELECT 1 FROM t, t AS u",         "SELECT 1 FROM t JOIN u",            "SELECT (SELECT 1)",
-            "SELECT 1 UNION SELECT 2",       "SELECT a FROM u",                "SELECT 1 FROM sqlite_schema",     "INSERT INTO t VALUES (1)",          "SELECT a -> 1 FROM t",
-            "SELECT a FROM t WHERE @a",      "SELECT count(*) FROM t LIMIT 1", "SELECT a FROM t ORDER BY max(a)", "SELECT count(DISTINCT a) FROM t",   "SELECT DISTINCT a FROM t GROUP BY a",
+            "SELECT count(*) FROM t GROUP BY a",       "SELECT a FROM t GROUP BY a",        "SELECT 1 FROM t HAVING 1", "SELECT max(a) FROM t HAVING 1",
+            "SELECT count(*) FILTER (WHERE a) FROM t", "SELECT count(a ORDER BY a) FROM t", "SELECT 1 FROM t, t AS u",  "SELECT 1 FROM t JOIN u",
+            "SELECT (SELECT 1)",                       "SELECT 1 UNION SELECT 2",           "SELECT a FROM u",          "SELECT 1 FROM sqlite_schema",
+            "INSERT INTO t VALUES (1)",                "SELECT a -> 1 FROM t",              "SELECT a FROM t WHERE @a", "SELECT group_concat(a) FROM t",
+            "SELECT DISTINCT a FROM t GROUP BY a",     "SELECT count(*) OVER () FROM t",    "SELECT sum(a) FROM u",
         } },
+        .{ error.MisusedAggregate, &.{
+            "SELECT a FROM t LIMIT count(*)",            "SELECT count(*) FROM t LIMIT 1 OFFSET max(1)", "SELECT a FROM t ORDER BY max(a)", "SELECT a FROM t ORDER BY rowid, count(*)",
+            "SELECT 1 FROM t WHERE count(*) > 0",        "SELECT count(*) FROM t WHERE count(*) > 0",    "SELECT sum(count(*)) FROM t",     "SELECT 1 FROM t WHERE count(*) OR 1",
+            "SELECT count(*) FROM t WHERE sum(a) IN ()", "SELECT count(*) FROM t ORDER BY sum(max(a))",
+        } },
+        .{ error.MisusedAlias, &.{"SELECT count(*) AS n FROM t ORDER BY sum(n)"} },
         .{ error.NotOneStatement, &.{ "", " ; -- a", "SELECT 1; SELECT 2" } },
         .{ error.Syntax, &.{ "SELECT", "SELECT 1; SELECT", "SELECT 1 FROM t WHERE" } },
         .{ error.Unreadable, &.{"SELECT 'a"} },
@@ -824,9 +1019,9 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
         .{ error.UnknownIndex, &.{"SELECT 1 FROM t INDEXED BY nope"} },
         .{ error.UnknownColumn, &.{ "SELECT nope FROM t", "SELECT a", "SELECT 1 FROM t WHERE nope", "SELECT a FROM t LIMIT a", "SELECT 1 AS z LIMIT 0 OFFSET z" } },
         .{ error.UnknownFunction, &.{ "SELECT nope(a) FROM t", "SELECT 1 FROM t WHERE 0 AND nope(1)" } },
-        .{ error.WrongArgumentCount, &.{"SELECT abs() FROM t"} },
-        .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()" } },
-        .{ error.HexTooBig, &.{"SELECT 0x10000000000000000 WHERE 0"} },
+        .{ error.WrongArgumentCount, &.{ "SELECT abs() FROM t", "SELECT max()", "SELECT sum() FROM t", "SELECT 1 FROM t WHERE avg(a, 1)", "SELECT count(DISTINCT) FROM t", "SELECT total(*) FROM t" } },
+        .{ error.UnknownCollation, &.{ "SELECT b = 1 FROM t", "SELECT 1 FROM t WHERE a AND b > 1", "SELECT 1 FROM t WHERE abs(b = 1) IN ()", "SELECT max(b) FROM t", "SELECT count(DISTINCT b) FROM t" } },
+        .{ error.HexTooBig, &.{ "SELECT 0x10000000000000000 WHERE 0", "SELECT 1 OR sum(0x10000000000000000) FROM t" } },
     }) |case| for (case[1]) |sql| {
         errdefer std.debug.print("sql: {s}\n", .{sql});
         try testing.expectError(case[0], db.query(sql));
@@ -840,7 +1035,7 @@ test "query: a function that only sqlite3 has is not supported, rather than unkn
     defer fixture.deinit();
     const db: *Database = try .open(testing.allocator, fixture.file, .{});
     defer db.close();
-    for ([_][]const u8{ "SELECT iif(a, 1, 2) FROM t", "SELECT PRINTF(a, 1) FROM t", "SELECT 1 FROM t WHERE sum()", "SELECT 1 OR char(65)" }) |sql| {
+    for ([_][]const u8{ "SELECT iif(a, 1, 2) FROM t", "SELECT PRINTF(a, 1) FROM t", "SELECT 1 FROM t WHERE string_agg()", "SELECT 1 OR char(65)" }) |sql| {
         errdefer std.debug.print("sql: {s}\n", .{sql});
         try testing.expectError(error.Unsupported, db.query(sql));
     }
@@ -1238,6 +1433,118 @@ test "query: DISTINCT computes the columns of every row up to the LIMIT, and the
         try testing.expectError(error.UnknownCollation, db.query(sql));
     }
     try expectRows(&.{}, db, "SELECT b FROM u");
+}
+
+test "query: aggregate functions make one row, with the other columns from one row of the table" {
+    var fixture: Fixture = undefined;
+    // `b`, 7 | `c`, 9 | `C`, 1 | NULL, NULL | `a`, 1
+    try fixture.init(&.{ .{
+        .sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a COLLATE nocase, n)",
+        .node = .{ .rows = &.{ "\x04\x00\x0f\x01b\x07", "\x04\x00\x0f\x01c\x09", "\x04\x00\x0f\x09C", "\x04\x00\x00\x00", "\x04\x00\x0f\x09a" } },
+    }, .{ .sql = "CREATE TABLE u(a, id INTEGER PRIMARY KEY)" }, .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const zero: Value = .{ .integer = 0 };
+    const one: Value = .{ .integer = 1 };
+    const three: Value = .{ .integer = 3 };
+    for ([_]struct { []const u8, []const Value }{
+        .{ "count(*), count(), count(a), count(DISTINCT a), sum(n), total(DISTINCT n), avg(n) FROM t", &.{ .{ .integer = 5 }, .{ .integer = 5 }, .{ .integer = 4 }, three, .{ .integer = 18 }, .{ .real = 17 }, .{ .real = 4.5 } } },
+        .{ "id, count(*) FROM t", &.{ one, .{ .integer = 5 } } },
+        .{ "id, a, max(a) FROM t", &.{ .{ .integer = 2 }, textValue("c"), textValue("c") } },
+        .{ "id, a || '!', min(n) FROM t", &.{ three, textValue("C!"), one } },
+        // The last one counts, even if it is only in the ORDER BY. The one that was there before does not come again.
+        .{ "id, max(n), min(n) FROM t", &.{ three, .{ .integer = 9 }, one } },
+        .{ "id, max(n), min(n), MAX(n) FROM t", &.{ three, .{ .integer = 9 }, one, .{ .integer = 9 } } },
+        .{ "id, count(*) FROM t ORDER BY max(n)", &.{ .{ .integer = 2 }, .{ .integer = 5 } } },
+        // With only NULL, that is the last row.
+        .{ "id, max(NULL) FROM t", &.{ .{ .integer = 5 }, .null } },
+        .{ "id, max(id) FROM t WHERE n", &.{ .{ .integer = 5 }, .{ .integer = 5 } } },
+        .{ "a, min(id) FROM t WHERE id > 1", &.{ textValue("c"), .{ .integer = 2 } } },
+        .{ "max(id), n FROM t WHERE id IN (3, 1)", &.{ three, one } },
+        .{ "count(*) + 1, sum(n) IS NULL, a, id IS NULL FROM t WHERE id > 9", &.{ one, one, .null, one } },
+        .{ "*, count(*) FROM u", &.{ .null, .null, zero } },
+        .{ "count(*), max(a) FROM v WHERE 0", &.{ zero, .null } },
+        .{ "count(*), sum('2'), max(3)", &.{ one, .{ .integer = 2 }, three } },
+        .{ "count(*), sum('2') WHERE 0", &.{ zero, .null } },
+        .{ "DISTINCT count(*) FROM t ORDER BY 1 LIMIT 5", &.{.{ .integer = 5 }} },
+        .{ "count(*) FROM t WHERE count(*) OR 1", &.{.{ .integer = 5 }} },
+        .{ "max(a) = 'C', max(a COLLATE nocase) = 'C' FROM t", &.{ zero, one } },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        try expectRows(&.{case[1]}, db, try std.fmt.bufPrint(&sql, "SELECT {s}", .{case[0]}));
+    }
+    // The only row is skipped, or nothing is read at all.
+    try expectRows(&.{}, db, "SELECT count(*) FROM t LIMIT 1 OFFSET 1");
+    try expectRows(&.{}, db, "SELECT count(*) FROM v LIMIT 0");
+    try expectFailure(error.Corrupt, db, "SELECT count(*) FROM v");
+}
+
+test "query: every aggregate function is computed, but the columns only for the row that is given" {
+    var fixture: Fixture = undefined;
+    // The largest integer, and 1.
+    try fixture.init(&.{ .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x06\x7f\xff\xff\xff\xff\xff\xff\xff", "\x02\x09" } } }, .{ .sql = "CREATE TABLE u(a)" } });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_][]const u8{
+        "SELECT sum(a) FROM t",                            "SELECT 0 AND sum(a) FROM t",             "SELECT sum(a) IN () FROM t",                "SELECT count(*) FROM t ORDER BY sum(a)",
+        "SELECT count(*), sum(a) FROM t LIMIT 1 OFFSET 1", "SELECT count(" ++ failing ++ ") FROM t", "SELECT count(*), " ++ failing ++ " FROM u",
+    }) |sql| try expectFailure(error.IntegerOverflow, db, sql);
+    try expectRows(&.{}, db, "SELECT count(*), " ++ failing ++ " FROM t LIMIT 1 OFFSET 1");
+    try expectRows(&.{&.{.{ .integer = 2 }}}, db, "SELECT count(*) FROM t ORDER BY " ++ failing);
+    try expectRows(&.{&.{.{ .integer = 0 }}}, db, "SELECT count(" ++ failing ++ ") FROM u");
+}
+
+test "query: the smallest or largest rowid alone is found without reading the other rows" {
+    var fixture: Fixture = undefined;
+    // 1, a row that is damaged, 3, and 4.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x7f", "\x02\x01\x03", "\x02\x01\x04" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    for ([_]struct { []const u8, i64, i64 }{
+        .{ "a, max(rowid) FROM t WHERE a", 4, 4 },
+        .{ "a, min(rowid) FROM t WHERE a", 1, 1 },
+        .{ "a, max(DISTINCT rowid COLLATE nocase) FROM t WHERE a < 4", 3, 3 },
+        .{ "a, max(rowid) FROM t WHERE a AND rowid < 4", 3, 3 },
+        .{ "max(rowid), max(rowid) FROM t WHERE a ORDER BY a", 4, 4 },
+        .{ "a, min(rowid) FROM t WHERE a AND rowid IN (3, 4)", 3, 3 },
+    }) |case| {
+        var sql: [128]u8 = undefined;
+        try expectRows(&.{&.{ .{ .integer = case[1] }, .{ .integer = case[2] } }}, db, try std.fmt.bufPrint(&sql, "SELECT {s}", .{case[0]}));
+    }
+    for ([_][]const u8{
+        "SELECT a, max(rowid), count(*) FROM t WHERE a",           "SELECT a, max(+rowid) FROM t WHERE a", "SELECT max(rowid) FROM t WHERE a ORDER BY count(*)",
+        "SELECT max(rowid) FROM t WHERE a AND rowid IN (1, 2, 4)", "SELECT min(rowid) FROM t WHERE a > 1", "SELECT max(rowid) FROM t WHERE a AND (rowid = 4 OR (rowid = 2 AND a))",
+    }) |sql| try expectFailure(error.Corrupt, db, sql);
+}
+
+fn readAggregates(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    var rows = try db.query("SELECT s || '?', max(s) || '!', count(DISTINCT s COLLATE nocase), min(s) FROM t WHERE s ORDER BY total(s)");
+    defer rows.deinit();
+    const row = (try rows.next()).?;
+    for ([_][]const u8{ "1?", "2b!" }, row[0..2]) |text, value| try testing.expectEqualStrings(text, value.text.bytes);
+    try testing.expectEqual(3, row[2].integer);
+    for (0..2) |_| try testing.expectEqual(null, try rows.next());
+}
+
+test "query: failed reads and running out of memory in an aggregate function are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    // `2`, `1`, `2b`, and `2B`.
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0f2", "\x02\x0f1", "\x02\x112b", "\x02\x112B" } } }});
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readAggregates, .{WatchedLock.wrap(fixture.file)});
+    for (1..6) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        const result = readAggregates(testing.allocator, WatchedLock.wrap(file));
+        if (n < 5) try testing.expectError(error.InputOutput, result) else try result;
+    }
 }
 
 fn readDistinct(gpa: Allocator, file: Storage) !void {

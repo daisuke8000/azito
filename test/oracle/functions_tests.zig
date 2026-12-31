@@ -633,7 +633,7 @@ test "functions: every function that sqlite3 is built with is there or known to 
                 errdefer std.debug.print("{s}\n", .{name});
                 const is_known = for (&functions.table) |*function| {
                     if (std.mem.eql(u8, name, function.name)) break true;
-                } else false;
+                } else azito.aggregate.Function.find(name) != null;
                 try testing.expect(is_known != functions.isMissing(name));
             }
             try testing.expect(count > functions.table.len);
