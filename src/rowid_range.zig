@@ -125,14 +125,14 @@ pub const Known = struct {
 };
 
 /// Computes the last `rowid = value`. Returns null if there is none.
-pub fn knownValue(arena: Allocator, searches: []const Search) evaluate.Error!?Known {
+pub fn knownValue(memory: *evaluate.Memory, searches: []const Search) evaluate.Error!?Known {
     const search = &searches[lastEqual(searches) orelse return null];
     const value = switch (search.set) {
         .comparison => |*comparison| &comparison.value,
         .in => |items| &items[0],
         .both, .either => unreachable, // These are of another kind.
     };
-    return .{ .condition = search.condition, .value = try convert.applyAffinity(arena, try evaluate.evaluate(arena, value, &.{}), .numeric) };
+    return .{ .condition = search.condition, .value = try convert.applyAffinity(memory.uncounted(), try evaluate.evaluate(memory, value, &.{}), .numeric) };
 }
 
 fn lastEqual(searches: []const Search) ?usize {
@@ -206,32 +206,39 @@ pub const Set = union(enum) {
     }
 
     /// Computes the values and returns the rowids in ascending order. There is at least one other rowid between any
-    /// two ranges. `arena` holds what it takes to compute the values. The caller frees the result with `gpa`. A set can be
+    /// two ranges. Nothing stays in `memory`. The caller frees the result with `gpa`. A set can be
     /// deep with a long list at its end, so the ranges of its parts are not kept.
-    pub fn ranges(self: Set, gpa: Allocator, arena: Allocator) evaluate.Error![]const Range {
+    pub fn ranges(self: Set, gpa: Allocator, memory: *evaluate.Memory) evaluate.Error![]const Range {
         switch (self) {
             .comparison => |*comparison| {
-                const range = try compared(arena, comparison.operator, try evaluate.evaluate(arena, &comparison.value, &.{}));
+                const range = try computed(memory, comparison.operator, &comparison.value);
                 return gpa.dupe(Range, if (range) |found| &.{found} else &.{});
             },
             .in => |items| {
                 var found: std.ArrayList(Range) = try .initCapacity(gpa, items.len);
                 errdefer found.deinit(gpa);
                 for (items) |*item| {
-                    if (try compared(arena, .equal, try evaluate.evaluate(arena, item, &.{}))) |range| found.appendAssumeCapacity(range);
+                    if (try computed(memory, .equal, item)) |range| found.appendAssumeCapacity(range);
                 }
                 return merge(gpa, &found);
             },
             .both, .either => |sides| {
-                const left = try sides[0].ranges(gpa, arena);
+                const left = try sides[0].ranges(gpa, memory);
                 defer gpa.free(left);
-                const right = try sides[1].ranges(gpa, arena);
+                const right = try sides[1].ranges(gpa, memory);
                 defer gpa.free(right);
                 return if (self == .both) intersect(gpa, left, right) else unite(gpa, left, right);
             },
         }
     }
 };
+
+/// `compared` with the value of `expression`. Nothing stays in `memory`.
+fn computed(memory: *evaluate.Memory, operator: Comparison, expression: *const Expression) evaluate.Error!?Range {
+    var inner = memory.inner();
+    defer inner.deinit();
+    return compared(inner.uncounted(), operator, try evaluate.evaluate(&inner, expression, &.{}));
+}
 
 /// The rowids for which `rowid operator value` is true. They always follow each other. Returns null if there are none.
 ///
@@ -437,9 +444,9 @@ const Finder = struct {
 };
 
 fn expectRanges(expected: []const Range, set: Set) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const ranges = try set.ranges(testing.allocator, arena.allocator());
+    var memory: evaluate.Memory = .init(testing.allocator);
+    defer memory.deinit();
+    const ranges = try set.ranges(testing.allocator, &memory);
     defer testing.allocator.free(ranges);
     try testing.expectEqualDeep(expected, ranges);
 }
@@ -502,7 +509,9 @@ test "rowid_range: a long list below many conditions is not kept once for each o
     var debug: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
     defer testing.expect(debug.deinit() == .ok) catch @panic("a list was not freed");
     debug.requested_memory_limit = 10 * items.len * @sizeOf(Range);
-    const ranges = try set.ranges(debug.allocator(), arena);
+    var memory: evaluate.Memory = .init(testing.allocator);
+    defer memory.deinit();
+    const ranges = try set.ranges(debug.allocator(), &memory);
     defer debug.allocator().free(ranges);
     try testing.expectEqual(items.len, ranges.len);
 }

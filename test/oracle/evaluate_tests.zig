@@ -172,6 +172,9 @@ fn compute(
     kind.* = expression;
     const results = try arena.alloc(Outcome.Row, rows.len);
     const needed = try arena.alloc(Value, preparer.columns.items.len);
+    // The arena frees it.
+    const memory = try arena.create(evaluate.Memory);
+    memory.* = .init(arena);
     for (results, rows) |*result, row| {
         for (needed, preparer.columns.items) |*value, source| value.* = row[
             switch (source) {
@@ -181,8 +184,8 @@ fn compute(
             }
         ];
         result.* = .{
-            .value = try evaluate.evaluate(arena, &expression, needed),
-            .is_kept = try evaluate.isTrue(arena, &expression, needed),
+            .value = try evaluate.evaluate(memory, &expression, needed),
+            .is_kept = try evaluate.isTrue(memory, &expression, needed),
         };
     }
     return results;

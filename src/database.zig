@@ -417,7 +417,7 @@ pub const Statement = struct {
             .owns_statement = false,
             .plan = &self.plan,
             .cursor = cursor,
-            .arena = .init(gpa),
+            .memory = .init(gpa),
             .walk_arena = .init(gpa),
         };
     }

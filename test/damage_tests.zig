@@ -1195,9 +1195,62 @@ fn runLongStatements() !void {
         try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT name FROM people WHERE ", deep }));
         try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT name FROM people WHERE rowid = 7 OR (", deep, ")" }));
     }
-    // Each `||` adds a long text.
+}
+
+test "damage: a long text that is computed many times is not kept each time" {
+    try withUsualStack(runLongTexts);
+}
+
+fn runLongTexts() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init();
+    defer bounded.deinit();
+    // Every value that is computed here has this text in it.
     const text = try nested(arena_state.allocator(), "", "x", 100_000, "", "", "");
-    try bounded.expect(null, try nested(arena_state.allocator(), try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT '", text, "' AS z FROM people WHERE 'x'" }), "||z", 900, "", "", " IS NOT NULL LIMIT 1"));
+    const of_text = try std.mem.concat(arena_state.allocator(), u8, &.{ "SELECT '", text, "' AS z FROM people " });
+    // Each part needs a long text, but not for longer than it takes to compute the part.
+    for ([_]struct { []const u8, []const u8, usize, []const u8, []const u8, []const u8 }{
+        .{ "'x'", "||z", 900, "", "", " IS NOT NULL" },
+        // Calls inside of calls.
+        .{ "length(", "upper(", 900, "z", ")", ")" },
+        .{ "length(", "replace(replace(", 450, "z", ", 'x', 'y'), 'y', 'x')", ")" },
+        .{ "length(", "CAST(trim(", 450, "name||z", ") AS TEXT)", ")" },
+        .{ "length(", "coalesce(NULL, 'x'||", 450, "z", ")", ")" },
+        .{ "", "name||z = (", 900, "1", ")", " IS NOT NULL" },
+        // Lists and branches.
+        .{ "1 IN (", "name||z, ", 20_000, "1", "", ")" },
+        .{ "1 IN (", "'x'||z, ", 5_000, "1", "", ")" },
+        .{ "1 IN (", "upper(name||z), ", 3_000, "1", "", ")" },
+        .{ "CASE ", "WHEN name||z = 1 THEN 0 ", 10_000, "", "", "ELSE 1 END" },
+        .{ "CASE 1 ", "WHEN name||z THEN 0 ", 3_000, "", "", "ELSE 1 END" },
+        .{ "", "CASE name||z WHEN 1 THEN 0 ELSE ", 900, "1", " END", "" },
+        .{ "coalesce(", "nullif(name||z, name||z), ", 999, "1", "", ")" },
+        .{ "max(", "name||z, ", 999, "1", "", ") IS NOT NULL" },
+        .{ "(1", " AND name||z IS NOT NULL", 900, "", "", ") IS TRUE" },
+        .{ "", "name||z NOT LIKE 'a' AND ", 900, "1", "", "" },
+        // Values that the rowid is compared with.
+        .{ "rowid IN (", "'1'||z, ", 5_000, "1", "", ")" },
+        .{ "(rowid = 1", " OR rowid = '1'||z", 900, "", "", ")" },
+    }) |case| {
+        const start, const before, const count, const middle, const after, const tail = case;
+        const condition = try nested(arena_state.allocator(), start, before, count, middle, after, tail);
+        try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, &.{ of_text, "WHERE rowid = 1 AND ", condition }));
+    }
+    // The other clauses compute their expressions in the same way.
+    const list = try nested(arena_state.allocator(), "1 IN (", "name||z, ", 3_000, "1", "", ")");
+    for ([_][]const []const u8{
+        &.{ of_text, "WHERE rowid = 1 ORDER BY ", list },
+        &.{ of_text, "WHERE rowid = 1 GROUP BY name, ", list, " HAVING ", list, " ORDER BY sum(", list, ")" },
+    }) |parts| try bounded.expect(null, try std.mem.concat(arena_state.allocator(), u8, parts));
+    // Each function needs another text.
+    var calls: std.ArrayList(u8) = .empty;
+    try calls.appendSlice(arena_state.allocator(), of_text);
+    try calls.appendSlice(arena_state.allocator(), "GROUP BY 1 + 1 HAVING 1 IN (1");
+    for (0..2_000) |i| try calls.print(arena_state.allocator(), ", sum(name||z||{d})", .{i});
+    try calls.append(arena_state.allocator(), ')');
+    try bounded.expect(null, calls.items);
 }
 
 test "damage: the deepest statements are answered with a usual stack, and deeper ones are refused" {
