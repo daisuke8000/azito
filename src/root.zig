@@ -50,6 +50,8 @@ pub const number = @import("number.zig");
 pub const overflow = @import("overflow.zig");
 /// The page cache.
 pub const pager = @import("pager.zig");
+/// Runs `SELECT` statements. `Database.query` starts one.
+pub const query = @import("query.zig");
 /// Checks, before reading starts, whether it is safe to read the main file alone.
 pub const read_start = @import("read_start.zig");
 /// Converts between real numbers and decimal text.
@@ -95,6 +97,7 @@ test {
     _ = @import("number.zig");
     _ = @import("overflow.zig");
     _ = @import("pager.zig");
+    _ = @import("query.zig");
     _ = @import("read_start.zig");
     _ = @import("real_text.zig");
     _ = @import("record.zig");

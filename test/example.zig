@@ -48,6 +48,25 @@ test "example: print every row of a table" {
     , out.written());
 }
 
+test "example: ask for rows with a SELECT statement" {
+    const gpa = std.testing.allocator;
+    var clock: azito.ManualClock = .{};
+    var prng: std.Random.DefaultPrng = .init(0);
+    const files: azito.OsStorage = .init(gpa, std.testing.io, .cwd(), "test/fixtures/reserved-0.db", clock.clock(), prng.random());
+    const file = try files.openReadOnly();
+    defer file.close();
+    const db: *azito.Database = try .open(gpa, file, .{});
+    defer db.close();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");
+    defer rows.deinit();
+    // The values stay valid until the next call of `next`. Text is always UTF-8 here.
+    while (try rows.next()) |row| try out.writer.print("{s}: {d}\n", .{ row[0].text.bytes, row[1].integer });
+    try std.testing.expectEqualStrings("BOB: 31\nCAROL: 26\n", out.written());
+}
+
 test "example: list the tables of a database" {
     const gpa = std.testing.allocator;
     var clock: azito.ManualClock = .{};

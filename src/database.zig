@@ -1,5 +1,6 @@
 //! The API for other programs. Opens a file for reading only, and reads the rows of tables with the
-//! same values as `SELECT *` in sqlite3.
+//! same values as `SELECT *` in sqlite3, or the answers to `SELECT` statements with
+//! `Database.query`. All of the following holds for both.
 //!
 //! The shared lock is held only during a read. In that time other connections can read the file but
 //! not rewrite it. A file in WAL mode can be rewritten even under the shared lock, so the exclusive
@@ -23,18 +24,20 @@ const Column = @import("create_table.zig").Column;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
 const FaultStorage = @import("fault_storage.zig").FaultStorage;
+const Fixture = @import("database_fixture.zig").Fixture;
 const Found = @import("cursor.zig").Found;
 const Header = @import("header.zig").Header;
 const header_reader = @import("header.zig");
 const IndexCursor = @import("index_cursor.zig").IndexCursor;
-const mem_storage = @import("mem_storage.zig");
 const missingValue = @import("default_value.zig").missingValue;
-const number = @import("number.zig");
 const Pager = @import("pager.zig").Pager;
 const PagerError = @import("pager.zig").Error;
+const PrepareError = @import("query.zig").PrepareError;
 const read_start = @import("read_start.zig");
 const record = @import("record.zig");
+const Rows = @import("query.zig").Rows;
 const schema_reader = @import("schema.zig");
+const Statement = @import("query.zig").Statement;
 const Storage = @import("storage.zig").Storage;
 const TableCursor = @import("cursor.zig").Cursor;
 const text = @import("text.zig");
@@ -106,6 +109,9 @@ pub const Database = struct {
         Corrupt,
     };
 
+    /// The errors of starting a statement.
+    pub const QueryError = OpenError || PrepareError;
+
     /// Opens `file`. A file of size 0 becomes a database without tables. Nothing is written to
     /// `file`. The caller closes `file` after `close`. Locks are taken and released on `file`, so
     /// do not pass it to another `Database` or to `check` until `close`. While another connection
@@ -143,7 +149,7 @@ pub const Database = struct {
     /// time reading started. This happens with a file without write permission. If true, what was
     /// read since then may mix old and new pages, and errors such as `error.Corrupt` may come from
     /// that too. It does not change while there is a cursor. It is updated by opening, getting the
-    /// list, choosing a table, or creating the first cursor.
+    /// list, choosing a table, starting a statement, or creating the first cursor.
     pub fn mayRaceWithWal(self: *const Database) bool {
         return self.last_report.may_race_with_wal;
     }
@@ -224,22 +230,45 @@ pub const Database = struct {
     /// of other characters. `name` is UTF-8. As with `entries`, the list is as of this call.
     pub fn table(self: *Database, name: []const u8) TableError!Table {
         for (try self.entries()) |*entry| {
-            const kind = switch (entry.object) {
-                .table => |*kind| kind,
-                .index, .view, .trigger => continue,
-            };
-            if (!std.ascii.eqlIgnoreCase(entry.name, name)) continue;
-            const definition = switch (kind.*) {
-                .definition => |*definition| definition,
-                .virtual, .unreadable => return error.Unsupported,
-            };
-            if (definition.hasGenerated()) return error.Unsupported;
-            // Page 1 is always the root of `sqlite_schema`. A number that is too large is refused
-            // by the cursor.
-            if (entry.root_page < 2) return error.Corrupt;
-            return .{ .database = self, .entry = entry, .definition = definition, .schema_count = self.schemas.items.len };
+            if (entry.object == .table and std.ascii.eqlIgnoreCase(entry.name, name)) return self.choose(entry);
         }
         return error.NoSuchTable;
+    }
+
+    /// `entry` is a table in the current list.
+    fn choose(self: *Database, entry: *const Entry) error{ Unsupported, Corrupt }!Table {
+        const definition = switch (entry.object.table) {
+            .definition => |*definition| definition,
+            .virtual, .unreadable => return error.Unsupported,
+        };
+        if (definition.hasGenerated()) return error.Unsupported;
+        // Page 1 is always the root of `sqlite_schema`. A number that is too large is refused by the
+        // cursor.
+        if (entry.root_page < 2) return error.Corrupt;
+        return .{ .database = self, .entry = entry, .definition = definition, .schema_count = self.schemas.items.len };
+    }
+
+    /// Starts the only statement in `sql`, which is a `SELECT` on one table or on none. `query.zig`
+    /// tells what is not supported. `sql` is UTF-8 and is not needed after this. Call `Rows.deinit`
+    /// when done with the rows. Until then, the lock is held as by a cursor. The list of tables and
+    /// their content are as of this call, and if another connection is rewriting the file, this
+    /// returns `error.Busy` without waiting. If the text in the file is UTF-16, every statement is
+    /// refused with `error.Unsupported`.
+    pub fn query(self: *Database, sql: []const u8) QueryError!Rows {
+        try self.acquire();
+        // This does nothing once there is a cursor.
+        defer self.release();
+        if (self.textEncoding() != .utf8) return error.Unsupported;
+        var statement: Statement = try .prepare(self.gpa, sql, self.currentEntries());
+        errdefer statement.deinit();
+        const cursor = if (statement.table) |entry| (try self.choose(entry)).startCursor() else null;
+        return .{ .statement = statement, .cursor = cursor, .arena = .init(self.gpa) };
+    }
+
+    /// A file whose encoding is not set yet has no text.
+    fn textEncoding(self: *const Database) TextEncoding {
+        const contents = self.contents orelse return .utf8;
+        return contents.header.text_encoding orelse .utf8;
     }
 };
 
@@ -275,6 +304,12 @@ pub const Table = struct {
         try database.acquire();
         errdefer database.release();
         if (self.schema_count != database.schemas.items.len) return error.SchemaChanged;
+        return self.startCursor();
+    }
+
+    /// Call it with the lock held, and only if the list has not been read again since.
+    fn startCursor(self: Table) Cursor {
+        const database = self.database;
         const contents = &database.contents.?; // The list of a file of size 0 has no tables.
         database.cursor_count += 1;
         const usable_size = contents.header.usableSize();
@@ -387,7 +422,7 @@ pub const Cursor = struct {
         _ = self.arena.reset(.{ .retain_with_limit = retained_size }); // It can still be used even if nothing could be retained.
         const arena = self.arena.allocator();
         const definition = self.table.definition;
-        const encoding = self.table.database.contents.?.header.text_encoding orelse .utf8;
+        const encoding = self.table.database.textEncoding();
 
         const content = switch (self.tree) {
             inline else => |*tree| try tree.readContent(arena), // `arena` frees everything together, so `deinit` is not needed.
@@ -407,25 +442,19 @@ pub const Cursor = struct {
             if (definition.rowid_alias == i) {
                 value.* = .{ .integer = self.rowid().? }; // Only tables with rowids have an alias.
             } else if (found) |bytes| {
-                value.* = present(bytes, column, encoding);
+                value.* = .fromRecord(convertStored(bytes, column), encoding);
             } else {
-                value.* = present(try encode(arena, try missingValue(arena, column), encoding), column, encoding);
+                const missing = try encode(arena, try missingValue(arena, column), encoding);
+                value.* = .fromRecord(convertStored(missing, column), encoding);
             }
         }
         return values;
     }
 
-    /// Converts a value of a row to the form shown to the caller.
-    fn present(value: record.Value, column: Column, encoding: TextEncoding) Value {
-        return switch (value) {
-            .null => .null,
-            // To save space, sqlite3 stores a real number in a REAL column as an integer when the
-            // two are equal.
-            .integer => |integer| if (column.affinity == .real) .{ .real = @floatFromInt(integer) } else .{ .integer = integer },
-            .real => |real| .{ .real = real },
-            .text => |bytes| .{ .text = .{ .bytes = bytes, .encoding = encoding } },
-            .blob => |bytes| .{ .blob = bytes },
-        };
+    /// Turns a value as it is stored in a row into the one that `column` has. To save space, sqlite3
+    /// stores a real number in a REAL column as an integer when the two are equal.
+    pub fn convertStored(value: record.Value, column: Column) record.Value {
+        return if (value == .integer and column.affinity == .real) .{ .real = @floatFromInt(value.integer) } else value;
     }
 
     /// Converts UTF-8 text to the encoding of the file.
@@ -448,6 +477,14 @@ pub const Value = union(enum) {
     real: f64,
     text: Text,
     blob: []const u8,
+
+    /// `encoding` is that of text.
+    pub fn fromRecord(value: record.Value, encoding: TextEncoding) Value {
+        return switch (value) {
+            .text => |bytes| .{ .text = .{ .bytes = bytes, .encoding = encoding } },
+            inline .null, .integer, .real, .blob => |content, tag| @unionInit(Value, @tagName(tag), content),
+        };
+    }
 };
 
 /// A text value.
@@ -461,61 +498,6 @@ pub const Text = struct {
     /// without checking that it is valid.
     pub fn toUtf8(self: Text, gpa: Allocator) Allocator.Error![]u8 {
         return text.toUtf8(gpa, self.bytes, self.encoding);
-    }
-};
-
-/// A small file made of tables.
-const Fixture = struct {
-    clock: mem_storage.ManualClock,
-    prng: std.Random.DefaultPrng,
-    mem: mem_storage.MemStorage,
-    file: Storage,
-
-    /// The statement that created the table, and its tree. The trees are placed in order from page
-    /// 2 on.
-    const TableSource = struct { sql: []const u8, node: tree_fixture.Node = .{ .rows = &.{} } };
-
-    /// Every table gets a one-letter name: `t`, `u`, and so on.
-    fn init(self: *Fixture, tables: []const TableSource) !void {
-        self.clock = .{};
-        self.prng = .init(0);
-        self.mem = .init(testing.allocator, self.clock.clock(), self.prng.random());
-        errdefer self.mem.deinit();
-        self.file = try self.mem.open();
-        errdefer self.file.close();
-        if (tables.len == 0) return;
-
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const rows = try arena.allocator().alloc([]const u8, tables.len);
-        var bytes: [tree_fixture.test_page_size]u8 = @splat(0);
-        for (rows, tables, 0..) |*row, source, i| {
-            row.* = try schemaRow(arena.allocator(), "tuvw"[i..][0..1], @intCast(i + 2), source.sql);
-            tree_fixture.writeNode(&bytes, 0, source.node);
-            try self.file.writeAt(&bytes, (i + 1) * bytes.len);
-        }
-        tree_fixture.writeNode(&bytes, header_reader.len, .{ .rows = rows });
-        @memset(bytes[0..header_reader.len], 0);
-        bytes[0..16].* = "SQLite format 3\x00".*;
-        std.mem.writeInt(u16, bytes[16..18], bytes.len, .big);
-        bytes[18..24].* = .{ 1, 1, tree_fixture.test_page_size - tree_fixture.test_usable_size, 64, 32, 32 };
-        try self.file.writeAt(&bytes, 0);
-    }
-
-    /// The row of a table in `sqlite_schema`.
-    fn schemaRow(arena: Allocator, name: []const u8, root: u8, sql: []const u8) ![]const u8 {
-        var row: std.ArrayList(u8) = .empty;
-        try row.appendSlice(arena, &.{ 0, 13 + 2 * 5, 15, 15, 1 });
-        var buffer: [number.max_varint_len]u8 = undefined;
-        try row.appendSlice(arena, number.writeVarint(&buffer, 13 + 2 * sql.len));
-        row.items[0] = @intCast(row.items.len);
-        try row.print(arena, "table{s}{s}{c}{s}", .{ name, name, root, sql });
-        return row.items;
-    }
-
-    fn deinit(self: *Fixture) void {
-        self.file.close();
-        self.mem.deinit();
     }
 };
 

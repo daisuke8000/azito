@@ -282,6 +282,43 @@ test "lock: azito holds only a read lock on SHARED from the first cursor to the 
     }.run);
 }
 
+test "lock: a statement holds only a read lock on SHARED until it is closed, whether it ends or fails" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            try createTable(space, sqlite3);
+            var opened: Opened = undefined;
+            try opened.init(space);
+            defer opened.deinit();
+            const db: *azito.Database = try .open(space.gpa, opened.file, .{});
+            defer db.close();
+            for ([_]struct { []const u8, ?usize }{
+                .{ "SELECT * FROM t", 2 },
+                .{ "SELECT abs(-9223372036854775808) FROM t", null },
+            }) |case| {
+                {
+                    var rows = try db.query(case[0]);
+                    defer rows.deinit();
+                    try expectOwnLocks(space, shared_lock);
+                    if (case[1]) |count| {
+                        for (0..count) |_| try testing.expect(try rows.next() != null);
+                        try testing.expectEqual(null, try rows.next());
+                    } else {
+                        try testing.expectError(error.IntegerOverflow, rows.next());
+                    }
+                    try expectOwnLocks(space, shared_lock);
+                }
+                try expectOwnLocks(space, no_locks);
+            }
+            // Without a table, nothing is left to read. A statement that is refused does not start.
+            var rows = try db.query("SELECT 1");
+            defer rows.deinit();
+            try expectOwnLocks(space, no_locks);
+            try testing.expectError(error.UnknownColumn, db.query("SELECT nope FROM t"));
+            try expectOwnLocks(space, no_locks);
+        }
+    }.run);
+}
+
 /// A `Storage` that checks the locks at every read of the main file. Only one can be used at a time.
 const WatchedReads = struct {
     var space: Workspace = undefined;

@@ -447,6 +447,24 @@ pub const Preparer = struct {
         return prepared.expression;
     }
 
+    /// One of the conditions between the outer `AND`s of a `WHERE`.
+    pub const Condition = struct {
+        expression: Expression,
+        /// Whether sqlite3 computes it only once, before the first row, because no column matters to it.
+        is_constant: bool,
+    };
+
+    /// Prepares one of the conditions between the outer `AND`s of a `WHERE`.
+    pub fn prepareCondition(self: *Preparer, resolved: *const Resolved) PrepareError!Condition {
+        self.function_error = null;
+        const prepared = try self.part(resolved);
+        if (self.function_error) |err| return err;
+        // Here sqlite3 makes the code for the parts of an answer that is known to be false.
+        if (prepared.known_truth == false) if (prepared.unused_refusal) |err| return err;
+        if (prepared.refusal) |err| return err;
+        return .{ .expression = prepared.expression, .is_constant = prepared.is_constant or prepared.known_truth != null };
+    }
+
     /// What an operator needs to know about its operand.
     const Part = struct {
         expression: Expression,
@@ -460,7 +478,11 @@ pub const Preparer = struct {
         /// The truth if `AND` and `OR` know it without computing anything.
         known_truth: ?bool = null,
         /// Why sqlite3 refuses this when it gets to the code for it. It never does if the value turns out not to matter.
-        refusal: ?error{ HexTooBig, UnknownCollation } = null,
+        refusal: ?Refusal = null,
+        /// The `refusal` that there would be if the operands of a known truth mattered.
+        unused_refusal: ?Refusal = null,
+
+        const Refusal = error{ HexTooBig, UnknownCollation };
 
         /// Adds what an operator takes over from one of its operands. What sqlite3 is told last is what it reports.
         fn include(self: *Part, operand: *const Part) void {
@@ -533,6 +555,7 @@ pub const Preparer = struct {
     fn known(self: *Preparer, answer: bool, operands: []const *const Part) Allocator.Error!*Part {
         const result = try self.combine(.{ .constant = ofTruth(answer) }, operands);
         result.known_truth = answer;
+        result.unused_refusal = result.refusal;
         result.refusal = null;
         return result;
     }
@@ -616,7 +639,7 @@ pub const Preparer = struct {
 
     fn nullTest(self: *Preparer, operand: *const Part, is_negated: bool) PrepareError!*Part {
         if (operand.is_literal) {
-            const result = try self.known(is_negated, &.{operand});
+            const result = try self.known(is_negated, &.{});
             result.is_literal = true;
             return result;
         }

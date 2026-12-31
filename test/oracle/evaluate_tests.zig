@@ -17,13 +17,13 @@ const evaluate = azito.evaluate;
 const Value = azito.record.Value;
 
 /// A table called `t`. Its first column is always `k INTEGER PRIMARY KEY`, which counts the rows from 1.
-const Table = struct {
+pub const Table = struct {
     /// What follows the first column in the definition, each with a name, a type, and a collation.
     columns: []const [2][]const u8,
     /// The values before they are converted by the columns.
     rows: []const []const Value,
 
-    fn definitionSql(self: Table, arena: Allocator) ![]const u8 {
+    pub fn definitionSql(self: Table, arena: Allocator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("CREATE TABLE t(k INTEGER PRIMARY KEY");
         for (self.columns) |column| try out.writer.print(", {s} {s}", .{ column[0], column[1] });
@@ -194,7 +194,7 @@ fn answerOf(value: Value) statements.Value {
 }
 
 /// What sqlite3 says where azito gives `err`.
-fn reasonOf(err: Error) ![]const u8 {
+pub fn reasonOf(err: Error) ![]const u8 {
     return switch (err) {
         error.UnknownFunction => "no such function: ",
         error.WrongArgumentCount => "wrong number of arguments to function ",
@@ -210,7 +210,7 @@ fn reasonOf(err: Error) ![]const u8 {
 }
 
 /// Runs `function` with each sqlite3. `is_old` tells whether it is older than the one that azito follows.
-fn forEach(comptime function: fn (Allocator, Workspace, oracle.Sqlite3, is_old: bool) anyerror!void) !void {
+pub fn forEach(comptime function: fn (Allocator, Workspace, oracle.Sqlite3, is_old: bool) anyerror!void) !void {
     try oracle.forEach(struct {
         fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -361,7 +361,7 @@ test "evaluate: parts are computed, and refused, where sqlite3 does it" {
 }
 
 /// Makes a table with one row, and expressions for it.
-const Generator = struct {
+pub const Generator = struct {
     arena: Allocator,
     random: std.Random,
     trouble: Trouble = .none,
@@ -374,7 +374,7 @@ const Generator = struct {
     const collations = [_][]const u8{ "", "", "", " COLLATE nocase", " COLLATE NoCase", " COLLATE rtrim", " COLLATE binary" };
     const texts = [_][]const u8{ "1", "1", "2", "1.0", " 1", "1 ", "01", "1x", "-1", "0", "0.0", "1e0", "", "abc", "ABC", "Abc ", "abc ", "b", "a", "inf", "9007199254740993", "_", "%" };
 
-    fn table(self: *Generator) !Table {
+    pub fn table(self: *Generator) !Table {
         const columns = try self.arena.alloc([2][]const u8, names.len);
         const row = try self.arena.alloc(Value, names.len);
         for (columns, row, names) |*column, *value, column_name| {
@@ -384,7 +384,7 @@ const Generator = struct {
         return .{ .columns = columns, .rows = try self.arena.dupe([]const Value, &.{row}) };
     }
 
-    fn cell(self: *Generator) Value {
+    pub fn cell(self: *Generator) Value {
         const reals = [_]f64{ 0, -0.0, 1, 1.5, -1, 0.1, 9007199254740992, 0x1p63, 1e300, std.math.inf(f64) };
         const integers = [_]i64{ 0, 1, 1, 2, -1, 10, 9007199254740993, std.math.maxInt(i64), std.math.minInt(i64) };
         return switch (self.random.uintLessThan(u8, 10)) {
@@ -397,10 +397,20 @@ const Generator = struct {
     }
 
     fn case(self: *Generator) !Case {
+        self.chooseTrouble();
+        return .{ .source = try self.source(), .has_condition = self.trouble == .none };
+    }
+
+    /// Chooses what the expressions from here on can be refused for.
+    pub fn chooseTrouble(self: *Generator) void {
         self.trouble = if (self.chance(1, 2)) .none else self.random.enumValue(Trouble);
+    }
+
+    /// The text of one expression.
+    pub fn source(self: *Generator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(self.arena);
         try self.expression(&out.writer, self.random.intRangeAtMost(usize, 1, 4));
-        return .{ .source = out.written(), .has_condition = self.trouble == .none };
+        return out.written();
     }
 
     /// Writes an expression in parentheses.
