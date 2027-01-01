@@ -12,7 +12,8 @@
 //! rows, and only the row with that rowid is looked for.
 //!
 //! If there is only one table, `index_search.zig` can find the rowids of the rows that can meet the conditions with an index. This is done before the
-//! first row is read, and then these rows are read in the order of the table. It is not done if the conditions list the rowids anyway.
+//! first row is read, and then these rows are read in the order of the table. It is not done if the conditions list the rowids anyway, or if they limit
+//! the rowid and have only a range for the index.
 //!
 //! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
 //! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
@@ -113,7 +114,7 @@ pub const Conditions = struct {
     /// if there is one table, and that has rowids.
     pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected, indexes: []const Index) evaluate.PrepareError!Conditions {
         std.debug.assert(indexes.len == 0 or rows.definitions.len == 1);
-        var finder: ?index_search.Finder = if (indexes.len > 0) try .init(arena, rows.definitions[0], indexes) else null;
+        var finder: ?index_search.Finder = if (indexes.len > 0) try .init(arena, rows.definitions[0], rows.variables, indexes) else null;
         const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty, lookups: std.ArrayList(rowid_range.Lookup) = .empty };
         const found = try arena.alloc(Found, rows.definitions.len);
         @memset(found, .{});
@@ -187,13 +188,21 @@ pub const Conditions = struct {
                 .searches = if (way == .lookup) &.{} else one.searches.items,
                 .lookup = if (way == .lookup) way.lookup else null,
                 .checks = if (way == .known) one.lookups.items else &.{},
-                .index = if (finder) |*of_index| if (rowid_range.areListed(one.searches.items)) null else try of_index.choose() else null,
+                .index = if (finder) |*of_index| try chooseIndex(of_index, one.searches.items) else null,
                 .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
                 .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
             };
         }
         const last_right: ?LastRight = if (conditions.last_right) |table| .{ .table = table, .of_nulls = of_nulls.items, .by_row = of_last_right.items } else null;
         return .{ .constant = constant.items, .by_table = by_table, .last_right = last_right };
+    }
+
+    /// `searches` are what the conditions say about the rowid.
+    fn chooseIndex(finder: *const index_search.Finder, searches: []const rowid_range.Search) Allocator.Error!?index_search.Search {
+        if (rowid_range.areListed(searches)) return null;
+        const search = try finder.choose() orelse return null;
+        // A range of rowids needs no other tree than that of the table, so it comes before a range in an index.
+        return if (search.keys.len == 0 and searches.len > 0) null else search;
     }
 
     /// When a condition is computed: once all tables up to this one are at a row, and first those that tell whether the row matches.

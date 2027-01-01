@@ -1773,6 +1773,132 @@ test "query: conditions on indexed columns have the answers of sqlite3" {
     }.run);
 }
 
+test "query: ranges of indexed columns have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "ranges.db", indexed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "ranges.db");
+            defer opened.deinit();
+            var unordered: std.ArrayList([]const u8) = .empty;
+            var ordered: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, []const i64 }{
+                // NULL is in no range, and every text and blob comes after the numbers.
+                .{ "t WHERE n < 5", &.{8} },
+                .{ "t WHERE n <= 5", &.{ 1, 5, 8 } },
+                .{ "t WHERE n > 5", &.{ 3, 4, 6, 7 } },
+                .{ "t WHERE n >= 5", &.{ 1, 3, 4, 5, 6, 7 } },
+                .{ "t WHERE 5 > n", &.{8} },
+                .{ "t WHERE 5 <= n", &.{ 1, 3, 4, 5, 6, 7 } },
+                .{ "t WHERE n > x'35'", &.{} },
+                .{ "t WHERE n < 'abd'", &.{ 1, 3, 4, 5, 7, 8 } },
+                .{ "t WHERE n >= 5 AND n <= NULL", &.{} },
+                .{ "t WHERE n > NULL", &.{} },
+                .{ "t WHERE n < ?", &.{} },
+                .{ "t WHERE n > (9e999 - 9e999)", &.{} },
+                .{ "t WHERE n BETWEEN 5 AND 7", &.{ 1, 4, 5 } },
+                .{ "t WHERE n BETWEEN 7 AND 5", &.{} },
+                .{ "t WHERE n BETWEEN NULL AND 5", &.{} },
+                .{ "t WHERE n NOT BETWEEN 5 AND 7", &.{ 3, 6, 7, 8 } },
+                .{ "t WHERE NOT n > 5", &.{ 1, 5, 8 } },
+                .{ "t WHERE n BETWEEN 5 AND id", &.{5} },
+                .{ "t WHERE n BETWEEN id AND 5 + 2", &.{ 1, 4, 5 } },
+                // All limits count.
+                .{ "t WHERE n > 1 AND n > 5 AND n >= 5 AND n < 'x' AND n < 8", &.{4} },
+                .{ "t WHERE n > 5 AND n < 5", &.{} },
+                .{ "t WHERE n >= 5 AND n <= 5", &.{ 1, 5 } },
+                .{ "t WHERE n > 1 AND n = 7", &.{4} },
+                .{ "t WHERE n > 5 AND n IS NULL", &.{} },
+                // The value is converted as by the column, but the column is not.
+                .{ "t WHERE n < '5'", &.{8} },
+                .{ "t WHERE n >= ' 7.0 '", &.{ 3, 4, 6, 7 } },
+                .{ "t WHERE n > 9007199254740992.0", &.{ 3, 6, 7 } },
+                .{ "t WHERE n < 9007199254740993", &.{ 1, 4, 5, 8 } },
+                .{ "t WHERE s > 5", &.{ 3, 5, 6, 7, 8 } },
+                .{ "t WHERE s <= 5", &.{ 1, 4 } },
+                .{ "t WHERE s > CAST(5 AS INT)", &.{ 3, 6, 7, 8 } },
+                .{ "t WHERE s BETWEEN 'A' AND 'b'", &.{ 3, 8 } },
+                .{ "t WHERE s > x''", &.{6} },
+                .{ "t WHERE r > 1", &.{ 3, 4, 5, 7 } },
+                .{ "t WHERE r >= 9007199254740992", &.{ 4, 7 } },
+                .{ "t WHERE r >= 9007199254740993", &.{7} },
+                .{ "t WHERE r < 0", &.{} },
+                .{ "t WHERE r <= 0", &.{6} },
+                .{ "t WHERE r < 9e999", &.{ 1, 3, 4, 5, 6 } },
+                .{ "t WHERE v > 5", &.{ 3, 5, 6, 7, 8 } },
+                .{ "t WHERE v > '5'", &.{ 5, 6 } },
+                .{ "t WHERE v < '5'", &.{ 1, 4, 7, 8 } },
+                .{ "t WHERE v > 9007199254740992", &.{ 3, 5, 6, 7 } },
+                .{ "t WHERE v < 9007199254740992.0", &.{ 1, 4 } },
+                .{ "t WHERE v <= CAST('5' AS INT)", &.{ 1, 3, 4 } },
+                .{ "t WHERE v BETWEEN CAST('5' AS INT) AND 9", &.{ 1, 4 } },
+                // The collation of the index, and others.
+                .{ "t WHERE c > 'AB'", &.{ 4, 6 } },
+                .{ "t WHERE c < 'ab'", &.{ 7, 8 } },
+                .{ "t WHERE c BETWEEN 'A' AND 'B'", &.{ 1, 3, 4, 5, 8 } },
+                .{ "t WHERE c BETWEEN 'a' COLLATE BINARY AND 'B'", &.{ 4, 5, 8 } },
+                .{ "t WHERE c BETWEEN 'a' AND 'B' COLLATE BINARY", &.{ 1, 3 } },
+                .{ "t WHERE c > 'AB' COLLATE BINARY", &.{ 1, 4, 5, 6, 8 } },
+                .{ "t WHERE c COLLATE RTRIM <= 'B'", &.{ 1, 3, 6, 7 } },
+                .{ "u WHERE b <= 'x'", &.{ 1, 2, 3, 6 } },
+                .{ "u WHERE b > 'x   '", &.{ 5, 7 } },
+                .{ "u WHERE b = 'x' AND a < 2", &.{1} },
+                .{ "u WHERE b = 'x ' AND a >= 1", &.{ 1, 2 } },
+                .{ "odd WHERE b >= 'x'", &.{ 1, 2 } },
+                .{ "odd WHERE b >= 'x' COLLATE nocase", &.{ 1, 2, 3 } },
+                .{ "odd WHERE b = 'x' COLLATE nocase AND a > 1", &.{2} },
+                .{ "odd WHERE a > 0", &.{ 1, 2, 3 } },
+                .{ "odd WHERE length(b) > 0 AND a < 2", &.{ 1, 3 } },
+                // After other columns, in both directions.
+                .{ "p WHERE a = 1 AND b < 'y'", &.{1} },
+                .{ "p WHERE a = 1 AND b <= 'y'", &.{ 1, 2, 8 } },
+                .{ "p WHERE a = 1 AND b > 'x'", &.{ 2, 8 } },
+                .{ "p WHERE a = 1 AND b >= 'x' AND b < 'y'", &.{1} },
+                .{ "p WHERE a IN (1, 2, 3, NULL) AND b BETWEEN 'y' AND 'z'", &.{ 2, 5, 8, 9 } },
+                .{ "p WHERE a = 1 AND b = 'y' AND d > 20", &.{8} },
+                .{ "p WHERE a = 2 AND b = 'y' AND d < 100", &.{} },
+                .{ "p WHERE a IS NULL AND b > 'a'", &.{6} },
+                .{ "p WHERE a = 1 AND b > NULL", &.{} },
+                .{ "p WHERE a > 1 AND b = 'x'", &.{4} },
+                .{ "p WHERE a > 1 AND b > 'x'", &.{ 5, 9 } },
+                .{ "p WHERE a < 2 AND d >= 20", &.{ 2, 3, 8 } },
+                .{ "p WHERE a = 1 AND d > 10", &.{ 2, 3, 8 } },
+                .{ "p WHERE a IN (1, 3) AND a > 1", &.{9} },
+                // No index helps with these.
+                .{ "p WHERE b > 'x'", &.{ 2, 5, 8, 9 } },
+                .{ "p WHERE +a > 1", &.{ 4, 5, 9 } },
+                .{ "p WHERE a > 2 OR b = 'y'", &.{ 2, 5, 8, 9 } },
+                .{ "p WHERE a < d", &.{ 1, 2, 3, 4, 8, 9 } },
+                .{ "p NOT INDEXED WHERE a > 1", &.{ 4, 5, 9 } },
+                .{ "t WHERE s GLOB '5*'", &.{ 1, 5, 6 } },
+                // Beside the rowid.
+                .{ "p WHERE a > 1 AND id < 5", &.{4} },
+                .{ "p WHERE a > 1 AND id BETWEEN 5 AND 9", &.{ 5, 9 } },
+                .{ "p WHERE a > 1 AND id = 9", &.{9} },
+                .{ "p WHERE a > 1 AND id IN (1, 4)", &.{4} },
+                .{ "p WHERE a = 1 AND b > 'x' AND id > 2", &.{8} },
+                // Rows that are older than the column.
+                .{ "u WHERE later < 8", &.{ 1, 2, 3, 4, 5 } },
+                .{ "u WHERE later > 7", &.{6} },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT rowid, * FROM {s}", .{case[0]});
+                try expectIds(arena, opened.db, case[1], sql);
+                try unordered.append(arena, sql);
+                for ([_][]const u8{ "", " DESC", " LIMIT 2", " DESC LIMIT 1 OFFSET 1" }) |end| try ordered.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY rowid{s}", .{ sql, end }));
+                for ([_][]const u8{ "min(rowid)", "max(rowid)", "count(*), sum(rowid)", "max(rowid), *", "DISTINCT count(*)" }) |result| try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT {s} FROM {s}", .{ result, case[0] }));
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT rowid, count(*) FROM {s} GROUP BY rowid ORDER BY rowid DESC", .{case[0]}));
+            }
+            try unordered.append(arena, "SELECT * FROM w WHERE n > 1");
+            try unordered.append(arena, "SELECT * FROM w WHERE k BETWEEN 'b' AND 'c' AND n < 5");
+            try unordered.append(arena, "SELECT p.id, t.id FROM p, t WHERE p.a > 1 AND t.n < 7");
+            try unordered.append(arena, "SELECT p.id, t.id FROM p LEFT JOIN t ON t.n > p.a AND t.n < 7");
+            try ordered.append(arena, "SELECT a, count(*) FROM p GROUP BY a HAVING a > 1");
+            try testing.expect(try compare(arena, space, sqlite3, "ranges.db", opened.db, unordered.items, .any) > 200);
+            try testing.expect(try compare(arena, space, sqlite3, "ranges.db", opened.db, ordered.items, .same) > 800);
+        }
+    }.run);
+}
+
 /// Has 100 different values in `k`, and each value of `s` once.
 const large_indexed_table =
     \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, s TEXT, pad TEXT);
@@ -1841,6 +1967,190 @@ test "query: a condition on an indexed column reads only the pages from the root
                 errdefer std.debug.print("sql: {s}\n", .{sql});
                 try testing.expect(try countPages(&opened, sql) > 2000);
                 try testing.expectEqual(1, try compare(arena, space, sqlite3, "large.db", opened.db, &.{sql}, .any));
+            }
+        }
+    }.run);
+}
+
+test "query: a range of an indexed column reads only the pages from the roots to the rows" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "large-ranges.db", large_indexed_table ++ "\nCREATE INDEX gks ON g(k, s DESC);");
+            var opened: Opened = undefined;
+            try opened.init(space, "large-ranges.db");
+            defer opened.deinit();
+            // All trees have 3 levels or fewer. Each row can be below another interior page, and for the last item, the next leaf can be needed.
+            const depth = 3;
+            for ([_]struct { []const u8, usize, usize }{
+                // The most pages to read, and the rows.
+                .{ "SELECT pad FROM g WHERE s > '00099990'", (depth + 1) + 1 + 9 * (depth - 1), 9 },
+                .{ "SELECT pad FROM g WHERE s >= '00099990' AND s < '00099992' AND s <> 'x'", (depth + 1) + 1 + 2 * (depth - 1), 2 },
+                .{ "SELECT pad FROM g WHERE s < '00000003' ORDER BY s", (depth + 1) + 1 + 3 * (depth - 1), 3 },
+                .{ "SELECT pad FROM g WHERE s BETWEEN '00050000' AND '00050004'", (depth + 1) + 1 + 5 * (depth - 1), 5 },
+                .{ "SELECT pad FROM g WHERE s > '0' AND s > '00099997'", (depth + 1) + 1 + 2 * (depth - 1), 2 },
+                .{ "SELECT max(id), count(*) FROM g WHERE s > '00099990'", (depth + 1) + 1 + 9 * (depth - 1), 1 },
+                .{ "SELECT pad FROM g WHERE s > '00099999'", depth + 1, 0 },
+                .{ "SELECT pad FROM g WHERE s > NULL", 1, 0 },
+                .{ "SELECT pad FROM g WHERE k < 0", 2 * (depth + 1), 0 },
+                .{ "SELECT pad FROM g WHERE k = 7 AND s > '00099500'", (depth + 1) + 1 + 5 * (depth - 1), 5 },
+                .{ "SELECT pad FROM g WHERE k IN (7, 8) AND s > '00099500'", 2 * (depth + 1) + 1 + 10 * (depth - 1), 10 },
+                .{ "SELECT pad FROM g WHERE k = 7 AND s > '00099500' AND id > 0", (depth + 1) + 1 + 5 * (depth - 1), 5 },
+                // The rowid comes first.
+                .{ "SELECT pad FROM g WHERE id = 5 AND s > '0'", depth, 1 },
+                .{ "SELECT pad FROM g WHERE id <= 20 AND s > '0'", depth, 20 },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const pages = try countPages(&opened, case[0]);
+                errdefer std.debug.print("{d} pages\n", .{pages});
+                try testing.expect(pages <= case[1]);
+                const is_ordered = std.mem.find(u8, case[0], "ORDER BY") != null;
+                try testing.expectEqual(case[2], try compare(arena, space, sqlite3, "large-ranges.db", opened.db, &.{case[0]}, if (is_ordered) .same else .any));
+            }
+            for ([_][]const u8{
+                "SELECT pad FROM g NOT INDEXED WHERE s > '00099990'",
+                "SELECT pad FROM g WHERE +s > '00099990'",
+                "SELECT pad FROM g WHERE s > '00099990' COLLATE nocase",
+                "SELECT pad FROM g WHERE s > '00099990' OR s = 'nope'",
+                "SELECT pad FROM g WHERE s GLOB '0009999[1-9]'",
+                "SELECT pad FROM g WHERE s > '00099990' AND id > 0",
+            }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expect(try countPages(&opened, sql) > 2000);
+                try testing.expectEqual(9, try compare(arena, space, sqlite3, "large-ranges.db", opened.db, &.{sql}, .any));
+            }
+            // If a range has about as many items as the file has pages, the search ends after a few pages of the index, and the table is read as without it.
+            const all_pages = try countPages(&opened, "SELECT count(pad) FROM g NOT INDEXED WHERE k > 5");
+            const pages = try countPages(&opened, "SELECT count(pad) FROM g WHERE k > 5");
+            errdefer std.debug.print("{d} pages, and {d} without the index\n", .{ pages, all_pages });
+            try testing.expect(pages <= all_pages + all_pages / 50);
+            _ = try compare(arena, space, sqlite3, "large-ranges.db", opened.db, &.{"SELECT count(pad) FROM g WHERE k > 5"}, .same);
+        }
+    }.run);
+}
+
+test "query: a range of an index is never the reason to refuse a statement" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `deep` has more levels than the table, because only a few of its items fit on an interior page.
+            try create(arena, space, sqlite3, "kept-range.db",
+                \\PRAGMA page_size = 512;
+                \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, s TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO g SELECT i, i % 100, printf('%08d', i) FROM n;
+                \\CREATE INDEX gk ON g(k);
+                \\CREATE TABLE deep(id INTEGER PRIMARY KEY, a TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO deep SELECT i, printf('%090d', i % 7) FROM n;
+                \\CREATE INDEX da ON deep(a);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "kept-range.db");
+            defer opened.deinit();
+
+            // The rows that an index leaves out add nothing to what a statement can hold. Each of these holds more than the others add.
+            var retried: usize = 0;
+            for ([_][]const u8{
+                "SELECT id, {long} || s FROM g WHERE k > 98 ORDER BY s",
+                "SELECT id, {long} || s FROM g WHERE k < 1 ORDER BY s DESC LIMIT 12 OFFSET 3",
+                "SELECT DISTINCT {long} || s FROM g WHERE k BETWEEN 5 AND 5 LIMIT 15 OFFSET 2",
+                "SELECT group_concat({long} || s) FROM g WHERE k > 98",
+                "SELECT id, max({long} || s) FROM g WHERE k > 98 GROUP BY id",
+            }) |form| {
+                const sql = try std.mem.replaceOwned(u8, arena, form, "{long}", "'" ++ @as([4000]u8, @splat('y')) ++ "'");
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const without = try std.mem.replaceOwned(u8, arena, sql, " g WHERE", " g NOT INDEXED WHERE");
+                const all_pages = try countPages(&opened, without);
+                try testing.expect(try countPages(&opened, sql) < all_pages);
+                for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
+                    errdefer std.debug.print("max_held: {d}\n", .{max_held});
+                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    defer db.close();
+                    const expected = try answer(arena, db, without);
+                    const outcome = try answer(arena, db, sql);
+                    try testing.expectEqual(expected.refusal, outcome.refusal);
+                    try testing.expectEqualDeep(expected.rows, outcome.rows);
+                    if (outcome.refusal == null) retried += @intFromBool(try countPagesOf(&opened, sql, .{ .max_held = max_held }) > all_pages);
+                }
+                _ = try compare(arena, space, sqlite3, "kept-range.db", opened.db, &.{sql}, .any);
+            }
+            errdefer std.debug.print("retried: {d}\n", .{retried});
+            try testing.expect(retried > 2);
+
+            // The cache has room for the table, but at first not for the index.
+            const sql = "SELECT id FROM deep WHERE a > '" ++ @as([89]u8, @splat('0')) ++ "5'";
+            const without = "SELECT id FROM deep NOT INDEXED WHERE a > '" ++ @as([89]u8, @splat('0')) ++ "5'";
+            var seen_full = false;
+            var seen_indexed = false;
+            for (1..12) |cache_pages| {
+                errdefer std.debug.print("cache: {d}\n", .{cache_pages});
+                const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = cache_pages });
+                defer db.close();
+                const expected = try answer(arena, db, without);
+                const outcome = try answer(arena, db, sql);
+                try testing.expectEqual(expected.refusal, outcome.refusal);
+                try testing.expectEqualDeep(expected.rows, outcome.rows);
+                if (expected.refusal != null) continue;
+                try testing.expectEqual(28, outcome.rows.len);
+                const path: azito.index_cursor.IndexCursor = path: {
+                    var cursor = try (try db.table("deep")).cursor();
+                    defer cursor.deinit();
+                    const of_table = &cursor.tree.rows.path;
+                    break :path .init(of_table.pager, of_table.usable_size, (try db.table("deep")).entry.indexes[0].root_page);
+                };
+                var of_index = path;
+                defer of_index.deinit();
+                if (of_index.first()) |_| {
+                    seen_indexed = true;
+                } else |err| {
+                    try testing.expectEqual(error.CacheFull, err);
+                    seen_full = true;
+                }
+            }
+            try testing.expect(seen_full and seen_indexed);
+        }
+    }.run);
+}
+
+test "query: a limit of a range is refused only if a row needs it" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "limits.db", indexed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "limits.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, []const i64, ?Error }{
+                .{ "a > {F}", &.{}, error.IntegerOverflow },
+                .{ "a BETWEEN 1 AND {F}", &.{}, error.IntegerOverflow },
+                .{ "a BETWEEN {F} AND 1", &.{}, error.IntegerOverflow },
+                .{ "a = 1 AND b < {F}", &.{}, error.IntegerOverflow },
+                .{ "a > 1 AND a < {F}", &.{}, error.IntegerOverflow },
+                // No row gets to the value.
+                .{ "a BETWEEN 9 AND {F}", &.{}, null },
+                .{ "a > 9 AND a < {F}", &.{}, null },
+                .{ "a BETWEEN NULL AND {F}", &.{}, null },
+                .{ "a = 9 AND b < {F}", &.{}, null },
+                .{ "a > NULL AND a > {F}", &.{}, null },
+            }) |case| {
+                const condition = try std.mem.replaceOwned(u8, arena, case[0], "{F}", limit_failing);
+                errdefer std.debug.print("WHERE {s}\n", .{condition});
+                for ([_][]const u8{ "p", "p NOT INDEXED" }) |table| {
+                    const outcome = try answer(arena, opened.db, try std.fmt.allocPrint(arena, "SELECT id FROM {s} WHERE {s}", .{ table, condition }));
+                    try testing.expectEqual(case[2], outcome.refusal);
+                    try testing.expectEqual(case[1].len, outcome.rows.len);
+                }
+                // With an index, sqlite3 computes the value before the first row, and refuses it even if no row needs it.
+                if (case[2] != null) _ = try compare(arena, space, sqlite3, "limits.db", opened.db, &.{try std.fmt.allocPrint(arena, "SELECT id FROM p WHERE {s}", .{condition})}, .any);
+            }
+            // The other conditions are not computed for the rows that are left out.
+            const at_four = "abs(CASE WHEN id = 4 THEN -9223372036854775807 - 1 ELSE id END) > 0";
+            for ([_]struct { []const u8, []const i64, ?Error }{
+                .{ at_four ++ " AND a < 2 ORDER BY id", &.{ 1, 2, 3, 8 }, null },
+                .{ at_four ++ " AND +a < 2 ORDER BY id", &.{ 1, 2, 3 }, error.IntegerOverflow },
+                .{ at_four ++ " AND a >= 2 ORDER BY id", &.{}, error.IntegerOverflow },
+            }) |case| {
+                const outcome = try answer(arena, opened.db, try std.fmt.allocPrint(arena, "SELECT id FROM p WHERE {s}", .{case[0]}));
+                errdefer std.debug.print("WHERE {s}\n", .{case[0]});
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1].len, outcome.rows.len);
+                for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
             }
         }
     }.run);
@@ -2898,6 +3208,32 @@ test "query: the statements for indexes of every seed have the answers of sqlite
             try testing.expect(seen.with_index_and_rows > query_gen.indexed_count * seeds.count / 4);
             try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
             try testing.expect(seen.ordered_and_limited > 2 * seeds.count);
+            try testing.expect(seen.with_open_row <= seeds.count / 50);
+        }
+    }.run);
+}
+
+test "query: the statements for ranges of every seed have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: SeenAnswers = .{};
+            for (0..seeds.count) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                try compareScript(arena, space, sqlite3, seed, try query_gen.generateRanges(arena, seed), &seen, &log.writer);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(query_gen.range_count * seeds.count, seen.with_rows + seen.without_rows);
+            // The comparison means little if an index is hardly ever used, or never finds anything.
+            try testing.expect(seen.with_index > query_gen.range_count * seeds.count / 3);
+            try testing.expect(seen.with_index_and_rows > query_gen.range_count * seeds.count / 5);
+            try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
+            try testing.expect(seen.ordered_and_limited > seeds.count);
             try testing.expect(seen.with_open_row <= seeds.count / 50);
         }
     }.run);

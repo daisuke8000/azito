@@ -42,7 +42,7 @@
 //!
 //! The statements whose conditions sqlite3 and azito can use an index for are made on their own too, by `generateIndexed`. Their tables have rowids, a
 //! `UNIQUE` constraint or index, other indexes, and only a few different values, so that many rows have the same ones. The order of the rows does not matter in
-//! these, or an `ORDER BY` leaves only one.
+//! these, or an `ORDER BY` leaves only one. `generateRanges` makes such statements with a `<`, `<=`, `>`, `>=`, or `BETWEEN` in each of them.
 //!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
@@ -63,6 +63,9 @@ pub const query_count = 60;
 
 /// How many statements with conditions on indexed columns each seed has.
 pub const indexed_count = 60;
+
+/// How many statements with ranges of indexed columns each seed has.
+pub const range_count = 60;
 
 /// How many statements on several tables each seed has.
 pub const join_count = 60;
@@ -145,6 +148,15 @@ pub fn generateJoins(arena: Allocator, seed: u64) !Script {
 
 /// Like `generate`, but the conditions of all statements are about columns that have an index.
 pub fn generateIndexed(arena: Allocator, seed: u64) !Script {
+    return generateForIndexes(arena, seed, indexed_count, false);
+}
+
+/// Like `generateIndexed`, but each statement limits a column to a range, after columns with other conditions if it is not the first one of its index.
+pub fn generateRanges(arena: Allocator, seed: u64) !Script {
+    return generateForIndexes(arena, seed, range_count, true);
+}
+
+fn generateForIndexes(arena: Allocator, seed: u64, count: usize, has_ranges: bool) !Script {
     var prng: std.Random.DefaultPrng = .init(seed);
     var builder: Builder = .{
         .arena = arena,
@@ -157,8 +169,8 @@ pub fn generateIndexed(arena: Allocator, seed: u64) !Script {
     for (&tables, 1..) |*table, number| table.* = try builder.indexedTable(&setup.writer, number);
     try setup.writer.writeAll("COMMIT;\n");
 
-    const queries = try arena.alloc(Query, indexed_count);
-    for (queries) |*query| query.* = try builder.indexedQuery(&tables[builder.below(tables.len)]);
+    const queries = try arena.alloc(Query, count);
+    for (queries) |*query| query.* = try builder.indexedQuery(&tables[builder.below(tables.len)], has_ranges);
     return .{ .setup = setup.written(), .queries = queries };
 }
 
@@ -545,14 +557,17 @@ const Builder = struct {
         }
     }
 
-    /// Makes a statement whose conditions are about the first columns of an index.
-    fn indexedQuery(self: *Builder, from: *const IndexedTable) !Query {
+    /// Makes a statement whose conditions are about the first columns of an index. If `has_range`, the last of these has one or two limits.
+    fn indexedQuery(self: *Builder, from: *const IndexedTable, has_range: bool) !Query {
         self.expressions.columns = from.columns;
         self.expressions.trouble = .none;
         self.expressions.can_fail = false;
         var conditions: std.ArrayList([]const u8) = .empty;
         const key = from.keys[self.below(from.keys.len)];
-        for (key[0 .. 1 + self.below(key.len)]) |column| try conditions.append(self.arena, try self.indexedCondition(column, from.literals));
+        const used = key[0 .. 1 + self.below(key.len)];
+        const settled = if (has_range) used[0 .. used.len - 1] else used;
+        for (settled) |column| try conditions.append(self.arena, try self.indexedCondition(column, from.literals));
+        if (has_range) for (0..1 + self.below(2)) |_| try conditions.append(self.arena, try self.rangeCondition(used[used.len - 1], from));
         while (self.chance(1, 3)) {
             var other: Io.Writer.Allocating = .init(self.arena);
             switch (self.below(4)) {
@@ -616,6 +631,23 @@ const Builder = struct {
                 try out.writer.writeAll(")");
                 break :in out.written();
             },
+        };
+    }
+
+    /// Writes a condition that limits `column` to a range. Most can be used with an index, and the others show if azito takes one that cannot.
+    fn rangeCondition(self: *Builder, column: []const u8, from: *const IndexedTable) ![]const u8 {
+        const name = switch (self.below(20)) {
+            0, 1 => try self.format("{s} COLLATE {s}", .{ column, self.pick(&.{ "nocase", "rtrim", "binary" }) }),
+            2 => try self.format("+{s}", .{column}),
+            else => column,
+        };
+        const lower = try self.indexedValue(from.literals);
+        const upper = if (self.chance(1, 10)) self.pick(from.columns) else try self.indexedValue(from.literals);
+        return switch (self.below(8)) {
+            0, 1, 2 => self.format("{s} {s} {s}", .{ name, self.pick(&.{ "<", "<=", ">", ">=" }), lower }),
+            3 => self.format("{s} {s} {s}", .{ lower, self.pick(&.{ "<", "<=", ">", ">=" }), name }),
+            4 => self.format("{s} NOT BETWEEN {s} AND {s}", .{ name, lower, upper }),
+            else => self.format("{s} BETWEEN {s} AND {s}", .{ name, lower, upper }),
         };
     }
 
@@ -1349,4 +1381,17 @@ test "query_gen: a seed always makes the same statements for indexes, and only t
     try testing.expectEqualDeep(first, try generateIndexed(arena, 1));
     try testing.expectEqual(indexed_count, first.queries.len);
     for (first.queries) |query| try testing.expectEqualStrings(query.sql, try std.mem.replaceOwned(u8, arena, query.without_index.?, " NOT INDEXED", ""));
+}
+
+test "query_gen: a seed always makes the same statements for ranges, and each has one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generateRanges(arena, 1);
+    try testing.expectEqualDeep(first, try generateRanges(arena, 1));
+    try testing.expectEqual(range_count, first.queries.len);
+    for (first.queries) |query| {
+        try testing.expectEqualStrings(query.sql, try std.mem.replaceOwned(u8, arena, query.without_index.?, " NOT INDEXED", ""));
+        try testing.expect(std.mem.findAny(u8, query.sql, "<>") != null or std.mem.find(u8, query.sql, "BETWEEN") != null);
+    }
 }

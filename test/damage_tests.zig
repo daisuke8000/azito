@@ -207,15 +207,20 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
         }
         if (table.definition.without_rowid) continue;
         try runPrepared(gpa, db, entry.name, steps);
-        for (entry.indexes) |index| if (index.is_usable) try runIndexed(gpa, db, entry.name, columns[index.key[0].source.column].name, steps);
+        for (entry.indexes) |index| if (index.is_usable) {
+            const column = columns[index.key[0].source.column].name;
+            try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" IN (?1, 7, 'bob') AND \"{s}\" IS ?1", gpa, db, entry.name, column, steps);
+            try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" >= coalesce(?1, 7) AND \"{s}\" < x'00'", gpa, db, entry.name, column, steps);
+        };
     }
 }
 
-/// Looks for the rows of `table` that have the same value in `column` as the first one. The column is the first one of an index.
-fn runIndexed(gpa: Allocator, db: *azito.Database, table: []const u8, column: []const u8, steps: *Steps) WorkError!void {
+/// Runs a statement whose variable is the value that the first row of `table` has in `column`, which is the first one of an index. `form` has a place for the
+/// table, and two for the column.
+fn runIndexed(comptime form: []const u8, gpa: Allocator, db: *azito.Database, table: []const u8, column: []const u8, steps: *Steps) WorkError!void {
     const first_sql = try std.fmt.allocPrint(gpa, "SELECT \"{s}\" FROM \"{s}\" LIMIT 1", .{ column, table });
     defer gpa.free(first_sql);
-    const sql = try std.fmt.allocPrint(gpa, "SELECT * FROM \"{s}\" WHERE \"{s}\" IN (?1, 7, 'bob') AND \"{s}\" IS ?1", .{ table, column, column });
+    const sql = try std.fmt.allocPrint(gpa, form, .{ table, column, column });
     defer gpa.free(sql);
     steps.begin();
     // The text of the statement was refused above too, if it cannot be read.
