@@ -2,8 +2,10 @@
 //!
 //! A condition limits the rowid if it compares the rowid with something that needs no value of the row: with
 //! `=`, `IS`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. An `OR` does if both sides do, and an `AND` if one does. As
-//! in sqlite3, a `COLLATE` around the rowid does not matter, but a `+` before it makes it another expression. A value of another
-//! table counts as one of the row, so `a.rowid = b.x` limits neither of the two.
+//! in sqlite3, a `COLLATE` around the rowid does not matter, but a `+` before it makes it another expression.
+//!
+//! With `=` or `IS` alone, the other side can also have values of the tables that are read before. Then it is a `Lookup`: for each row of those
+//! tables, there is at most one row to read. In any other condition, a value of another table counts as one of the row.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,6 +51,8 @@ pub const Search = struct {
     /// Whether the condition says nothing else. Then it is true for every row that all its searches let through.
     is_exact: bool,
     set: Set,
+    /// Whether this is a `rowid = 1` whose 1 sqlite3 puts in the place of the rowid in conditions with values of other tables.
+    is_replacing: bool = false,
     timing: Timing = .with_rows,
 
     fn kind(self: *const Search) Set.Kind {
@@ -72,18 +76,28 @@ pub const Search = struct {
 };
 
 /// Adds what `condition` says about the rowid of the table with the index `table` to `searches`, if it says something. It has to
-/// be one that can be prepared, with the same `definitions` and `variables`. `is_left_join` tells
+/// have been prepared, with the same `definitions` and `variables`, and `prepared` is the result. `is_left_join` tells
 /// whether it belongs to a `LEFT JOIN`. `index` is its place among the conditions.
-pub fn addSearches(arena: Allocator, definitions: []const *const Definition, variables: []const Value, table: usize, searches: *std.ArrayList(Search), condition: *const Resolved, is_left_join: bool, index: usize) Allocator.Error!void {
+pub fn addSearches(arena: Allocator, definitions: []const *const Definition, variables: []const Value, table: usize, searches: *std.ArrayList(Search), condition: *const Resolved, prepared: *const Expression, is_left_join: bool, index: usize) Allocator.Error!void {
     const finder: Finder = .{ .arena = arena, .definitions = definitions, .variables = variables, .table = table, .is_left_join = is_left_join };
     const inner = resolve.withoutCollate(condition);
     if (inner.* != .between) {
         const found = try finder.find(inner) orelse return;
-        return searches.append(arena, .{ .condition = index, .is_exact = found.is_exact, .set = found.set });
+        return searches.append(arena, .{ .condition = index, .is_exact = found.is_exact, .set = found.set, .is_replacing = !is_left_join and isReplacing(prepared) });
     }
     const lower, const upper = try finder.ends(&inner.between);
     for ([_]?Set{ lower, upper }) |end| if (end) |set| {
         try searches.append(arena, .{ .condition = index, .is_exact = lower != null and upper != null, .set = set });
+    };
+}
+
+/// Whether sqlite3 puts the constant of `rowid = constant` in the place of the rowid. It does not do so for a `CAST`, or if the values are compared with
+/// another collation than `BINARY`, even if that does not matter for numbers.
+fn isReplacing(prepared: *const Expression) bool {
+    return switch (prepared.*) {
+        .comparison => |*comparison| comparison.operator == .equal and comparison.rule.collation == .binary and comparison.left.* != .cast and comparison.right.* != .cast,
+        .in => |*in| in.items.len == 1 and in.rule.collation == .binary and in.items[0] != .cast,
+        else => false,
     };
 }
 
@@ -151,6 +165,78 @@ pub fn knownValue(memory: *evaluate.Memory, searches: []const Search) evaluate.E
     };
     return .{ .condition = search.condition, .value = try convert.applyAffinity(memory.uncounted(), try evaluate.evaluate(memory, value, &.{}), .numeric) };
 }
+
+/// A condition `rowid = value` or `rowid IS value`, where the value depends on the row of the tables before this one. So it is another rowid for
+/// each of those.
+pub const Lookup = struct {
+    /// Which of the conditions it is.
+    condition: usize,
+    value: *const Expression,
+    /// Whether it is written as `column = rowid`. sqlite3 looks at the column first, and comes to the rowid only after all other conditions. Of
+    /// several such ones, it takes the last.
+    is_late: bool,
+
+    /// Returns null if `condition` is no such condition for the table with the index `table`. `prepared` was made from it, and `uses` are the places
+    /// that it needs, in the order in which they are written. `sources` are those of all places. `index` is its place among the conditions.
+    pub fn of(table: usize, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize, index: usize) ?Lookup {
+        const inner = resolve.withoutCollate(condition);
+        if (inner.* != .binary or (inner.binary.operator != .equal and inner.binary.operator != .is)) return null;
+        // `rowid IS NULL` and `rowid IS TRUE` are no comparisons.
+        if (prepared.* != .comparison) return null;
+        const is_left = isRowid(inner.binary.left, table);
+        if (!is_left and !isRowid(inner.binary.right, table)) return null;
+        // The rowid itself is the first or the last of `uses`.
+        const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
+        // A constant is for a `Search`.
+        if (others.len == 0) return null;
+        for (others) |place| if (sources[place].table().? >= table) return null;
+        const other = resolve.withoutCollate(if (is_left) inner.binary.right else inner.binary.left);
+        const is_column = other.* == .name and (other.name == .column or other.name == .rowid);
+        return .{ .condition = index, .value = if (is_left) prepared.comparison.right else prepared.comparison.left, .is_late = !is_left and is_column };
+    }
+
+    /// Whether sqlite3 comes to this one before `other`.
+    fn isBefore(self: Lookup, other: Lookup) bool {
+        if (self.is_late != other.is_late) return other.is_late;
+        return (self.condition < other.condition) != self.is_late;
+    }
+
+    /// Computes the rowid for `row`, which has the values of the tables before this one. Returns null if there is no such rowid. Nothing stays
+    /// in `memory`.
+    pub fn find(self: Lookup, memory: *evaluate.Memory, row: []const Value) evaluate.Error!?i64 {
+        const range = try computed(memory, .equal, self.value, row) orelse return null;
+        return range.first;
+    }
+};
+
+/// Which conditions sqlite3 finds the rows of a table with.
+pub const Way = union(enum) {
+    /// Those that compare the rowid with constants, if there are any. Each `Lookup` is like any other condition.
+    searches,
+    /// This one alone. All others are computed for the row that it finds.
+    lookup: Lookup,
+    /// There is a `rowid = 1`, and sqlite3 puts the 1 in the place of the rowid in the other conditions. So it computes every `Lookup` before it looks
+    /// for the row.
+    known,
+
+    /// Takes all that the conditions say about the rowid of one table.
+    ///
+    /// sqlite3 takes the first condition that lets only one rowid through, whatever it has to compute for it. Only with a constant beside `=` it is
+    /// another way, as `Search.is_replacing` tells.
+    pub fn of(searches: []const Search, lookups: []const Lookup) Way {
+        if (lookups.len == 0) return .searches;
+        for (searches) |*search| if (search.is_replacing) return .known;
+        var first = lookups[0];
+        for (lookups[1..]) |lookup| if (lookup.isBefore(first)) {
+            first = lookup;
+        };
+        for (searches) |*search| switch (search.kind()) {
+            .equal, .is => if (first.is_late or search.condition < first.condition) return .searches,
+            .list, .from, .to, .other => {},
+        };
+        return .{ .lookup = first };
+    }
+};
 
 fn lastEqual(searches: []const Search) ?usize {
     var i = searches.len;
@@ -228,14 +314,14 @@ pub const Set = union(enum) {
     pub fn ranges(self: Set, gpa: Allocator, memory: *evaluate.Memory) evaluate.Error![]const Range {
         switch (self) {
             .comparison => |*comparison| {
-                const range = try computed(memory, comparison.operator, &comparison.value);
+                const range = try computed(memory, comparison.operator, &comparison.value, &.{});
                 return gpa.dupe(Range, if (range) |found| &.{found} else &.{});
             },
             .in => |items| {
                 var found: std.ArrayList(Range) = try .initCapacity(gpa, items.len);
                 errdefer found.deinit(gpa);
                 for (items) |*item| {
-                    if (try computed(memory, .equal, item)) |range| found.appendAssumeCapacity(range);
+                    if (try computed(memory, .equal, item, &.{})) |range| found.appendAssumeCapacity(range);
                 }
                 return merge(gpa, &found);
             },
@@ -250,11 +336,11 @@ pub const Set = union(enum) {
     }
 };
 
-/// `compared` with the value of `expression`. Nothing stays in `memory`.
-fn computed(memory: *evaluate.Memory, operator: Comparison, expression: *const Expression) evaluate.Error!?Range {
+/// `compared` with the value of `expression` for `row`. Nothing stays in `memory`.
+fn computed(memory: *evaluate.Memory, operator: Comparison, expression: *const Expression, row: []const Value) evaluate.Error!?Range {
     var inner = memory.inner();
     defer inner.deinit();
-    return compared(inner.uncounted(), operator, try evaluate.evaluate(&inner, expression, &.{}));
+    return compared(inner.uncounted(), operator, try evaluate.evaluate(&inner, expression, row));
 }
 
 /// The rowids for which `rowid operator value` is true. They always follow each other. Returns null if there are none.
@@ -600,5 +686,52 @@ test "rowid_range: in the conditions of a LEFT JOIN, an equal rowid is not put i
         for (used, case[0]) |*search, set| search.* = .{ .condition = 0, .is_exact = true, .set = set };
         setLeftJoinTimings(used, case[1]);
         for (used, case[2]) |search, timing| try testing.expectEqual(timing, search.timing);
+    }
+}
+
+test "rowid_range: the first condition for a single rowid finds the row" {
+    const value: Expression = .{ .constant = .{ .integer = 1 } };
+    const equal: Set = .{ .comparison = .{ .operator = .equal, .value = value } };
+    const is: Set = .{ .comparison = .{ .operator = .is, .value = value } };
+    const from: Set = .{ .comparison = .{ .operator = .greater, .value = value } };
+    const list: Set = .{ .in = &.{ value, value } };
+    const Case = struct {
+        /// By the places of the conditions. null for one that is a lookup.
+        sets: []const ?Set,
+        /// Those of the lookups that are written as `column = rowid`.
+        late: []const usize = &.{},
+        is_replacing: bool = false,
+        /// The place of the lookup that finds the row.
+        expected: union(enum) { searches, known, lookup: usize },
+    };
+    for ([_]Case{
+        .{ .sets = &.{from}, .expected = .searches },
+        .{ .sets = &.{ null, null }, .expected = .{ .lookup = 0 } },
+        .{ .sets = &.{ from, list, null }, .expected = .{ .lookup = 2 } },
+        .{ .sets = &.{ null, null, null }, .late = &.{0}, .expected = .{ .lookup = 1 } },
+        .{ .sets = &.{ null, null }, .late = &.{ 0, 1 }, .expected = .{ .lookup = 1 } },
+        .{ .sets = &.{ is, null }, .expected = .searches },
+        .{ .sets = &.{ null, is }, .expected = .{ .lookup = 0 } },
+        .{ .sets = &.{ null, is }, .late = &.{0}, .expected = .searches },
+        .{ .sets = &.{ null, equal }, .is_replacing = true, .expected = .known },
+        .{ .sets = &.{ is, null, equal }, .is_replacing = true, .expected = .known },
+        .{ .sets = &.{ null, equal }, .expected = .{ .lookup = 0 } },
+        .{ .sets = &.{ equal, null }, .expected = .searches },
+        .{ .sets = &.{ null, equal }, .late = &.{0}, .expected = .searches },
+    }) |case| {
+        var searches: [3]Search = undefined;
+        var lookups: [3]Lookup = undefined;
+        var search_count: usize = 0;
+        var lookup_count: usize = 0;
+        for (case.sets, 0..) |maybe_set, i| if (maybe_set) |set| {
+            searches[search_count] = .{ .condition = i, .is_exact = true, .set = set, .is_replacing = case.is_replacing and set.kind() == .equal };
+            search_count += 1;
+        } else {
+            lookups[lookup_count] = .{ .condition = i, .value = &value, .is_late = std.mem.findScalar(usize, case.late, i) != null };
+            lookup_count += 1;
+        };
+        const way: Way = .of(searches[0..search_count], lookups[0..lookup_count]);
+        try testing.expectEqualStrings(@tagName(case.expected), @tagName(way));
+        if (way == .lookup) try testing.expectEqual(case.expected.lookup, way.lookup.condition);
     }
 }

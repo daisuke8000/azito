@@ -8,6 +8,9 @@
 //! one, all rows of the second one are read, and so on. A condition is computed as soon as all tables that it needs are at a row. If it is
 //! not true, the tables after these are not read for that row. So if no row of the first table is left, nothing of the others is read.
 //!
+//! If a condition compares the rowid of a table with a value of the tables before it, as in `a.k = b.rowid`, that value is computed for each of their
+//! rows, and only the row with that rowid is looked for.
+//!
 //! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
 //! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
 //!
@@ -73,6 +76,10 @@ pub const Conditions = struct {
         /// say does not count beside `matching`, because a row that they leave out can still be one that matches. With a `RIGHT` or `FULL JOIN`
         /// anywhere, all rows of every table are read, so this is empty.
         searches: []rowid_range.Search,
+        /// The one of these conditions that finds the only row that there can be for a row of the tables before. Then `searches` is empty.
+        lookup: ?rowid_range.Lookup,
+        /// Those that are computed for each row of the tables before, with the one rowid that `searches` let through, before the table is read.
+        checks: []const rowid_range.Lookup,
         /// What `by_row` need from this table besides what is in `matching`. What they need from the tables before it is in the needs of
         /// those.
         needs: Needs,
@@ -97,7 +104,7 @@ pub const Conditions = struct {
 
     /// `rows` has prepared nothing before. Adds the values that the conditions need to it.
     pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected) evaluate.PrepareError!Conditions {
-        const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty };
+        const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty, lookups: std.ArrayList(rowid_range.Lookup) = .empty };
         const found = try arena.alloc(Found, rows.definitions.len);
         @memset(found, .{});
         var constant: std.ArrayList(Expression) = .empty;
@@ -139,7 +146,8 @@ pub const Conditions = struct {
             const of_table = &found[table];
             const list = if (is_outer) &of_table.matching else &of_table.by_row;
             if (conditions.last_right == null and is_outer == conditions.joins[table].is_left) {
-                try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition.expression, is_outer, list.items.len);
+                try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition.expression, &prepared.expression, is_outer, list.items.len);
+                if (rowid_range.Lookup.of(table, condition.expression, &prepared.expression, sources, uses.items, list.items.len)) |lookup| try of_table.lookups.append(arena, lookup);
             }
             try list.append(arena, prepared.expression);
             if (condition.on == null and table == conditions.last_right) {
@@ -157,6 +165,7 @@ pub const Conditions = struct {
                 const list = if (first_step.table != table) &later_places else if (first_step.is_matching) &matching_places else &places;
                 try list.append(arena, place);
             }
+            const way: rowid_range.Way = .of(one.searches.items, one.lookups.items);
             of_table.* = .{
                 .matching = if (join.is_left or join.is_right) .{
                     .by_row = one.matching.items,
@@ -164,7 +173,9 @@ pub const Conditions = struct {
                     .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, matching_places.items, .matching),
                 } else null,
                 .by_row = one.by_row.items,
-                .searches = one.searches.items,
+                .searches = if (way == .lookup) &.{} else one.searches.items,
+                .lookup = if (way == .lookup) way.lookup else null,
+                .checks = if (way == .known) one.lookups.items else &.{},
                 .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
                 .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
             };
@@ -238,9 +249,13 @@ pub const Scan = struct {
     const Level = struct {
         /// Whether `ranges`, `conditions`, and `first_row_error` are there.
         is_prepared: bool = false,
-        /// Where the rows are, if the conditions limit the rowid.
+        /// Where the rows are, if the conditions limit the rowid, whatever the row of the tables before is.
         ranges: ?[]const rowid_range.Range = null,
-        /// Those of the conditions that the searches are made from that are not known to be true for all rows of `ranges`.
+        /// Whether a condition without a value of the row is false. Then `Conditions.OfTable.checks` are not computed.
+        is_left_out: bool = false,
+        /// The rowid that `Conditions.OfTable.lookup` found.
+        found: rowid_range.Range = undefined,
+        /// Those of the conditions that the searches are made from that are not known to be true for all rows that are read.
         conditions: []const Expression = &.{},
         /// The reason to refuse the statement if there is a row in `ranges`.
         first_row_error: ?evaluate.Error = null,
@@ -262,6 +277,8 @@ pub const Scan = struct {
         /// that is. If it did so for each row of the other tables, a few small tables would be enough to use up the memory. The first table is
         /// read only once, so there this has only the current row. Rows at the end that added nothing yet can be missing.
         counted: std.ArrayList(Counted) = .empty,
+        /// The same by rowid, for a table with `Conditions.OfTable.lookup`. Of that one, other rows are read each time, so they have no numbers.
+        counted_rowids: std.AutoHashMapUnmanaged(i64, Counted) = .empty,
         /// Owns what was read from the current row while the tables after it are read. The last table does not need it for that.
         memory: evaluate.Memory,
         /// Those of this table and of the ones before it that the conditions need.
@@ -299,6 +316,7 @@ pub const Scan = struct {
         for (self.cursors.items) |*cursor| cursor.deinit();
         for (self.levels) |*level| {
             level.counted.deinit(level.memory.budget.gpa);
+            level.counted_rowids.deinit(level.memory.budget.gpa);
             level.matched.deinit(level.memory.budget.gpa);
             level.memory.deinit();
         }
@@ -361,11 +379,18 @@ pub const Scan = struct {
     /// Whether the current row of the table with this index did not add to what the statement can hold for this purpose yet. From now on, it did.
     fn countOnce(self: *Scan, table: usize, purpose: Needs.Purpose) Allocator.Error!bool {
         const level = &self.levels[table];
-        const index = if (table == 0) 0 else level.row_number;
-        const counted = &level.counted;
-        if (index >= counted.items.len) try counted.appendNTimes(level.memory.budget.gpa, .empty, index + 1 - counted.items.len);
-        if (counted.items[index].contains(purpose)) return false;
-        counted.items[index].insert(purpose);
+        const gpa = level.memory.budget.gpa;
+        const purposes = if (self.plan.conditions.by_table[table].lookup != null) purposes: {
+            const entry = try level.counted_rowids.getOrPutValue(gpa, self.cursors.items[table].rowid().?, .empty);
+            break :purposes entry.value_ptr;
+        } else purposes: {
+            const index = if (table == 0) 0 else level.row_number;
+            const counted = &level.counted;
+            if (index >= counted.items.len) try counted.appendNTimes(gpa, .empty, index + 1 - counted.items.len);
+            break :purposes &counted.items[index];
+        };
+        if (purposes.contains(purpose)) return false;
+        purposes.insert(purpose);
         return true;
     }
 
@@ -378,6 +403,10 @@ pub const Scan = struct {
         level.is_prepared = true;
         const searched = conditions.searched();
         level.conditions = searched;
+        if (conditions.lookup) |lookup| {
+            level.conditions = try std.mem.concat(self.arena.allocator(), Expression, &.{ searched[0..lookup.condition], searched[lookup.condition + 1 ..] });
+            return;
+        }
         if (conditions.searches.len == 0) return;
         const is_decided = try arena.alloc(bool, searched.len);
         @memset(is_decided, false);
@@ -396,6 +425,7 @@ pub const Scan = struct {
                 if (i == known.condition or !is_exact or try evaluate.isTrue(memory, condition, values)) continue;
                 gpa.free(ranges);
                 ranges = &.{};
+                level.is_left_out = true;
                 break;
             }
         };
@@ -410,6 +440,7 @@ pub const Scan = struct {
             };
             try limitTo(gpa, &ranges, found);
         }
+        for (conditions.checks) |*check| is_decided[check.condition] = true;
         const kept = self.arena.allocator();
         var undecided: std.ArrayList(Expression) = .empty;
         for (searched, is_decided) |condition, is_known| if (!is_known) try undecided.append(kept, condition);
@@ -417,6 +448,45 @@ pub const Scan = struct {
         level.ranges = try kept.dupe(rowid_range.Range, ranges);
         // A list can be long, so do not hold what it took to compute it.
         memory.reset(.free_all);
+    }
+
+    /// Where the rows of the table with this index are for the current row of the tables before it. Returns null if that can be anywhere.
+    fn findRanges(self: *Scan, table: usize) Error!?[]const rowid_range.Range {
+        const level = &self.levels[table];
+        const conditions = &self.plan.conditions.by_table[table];
+        if (conditions.lookup) |lookup| {
+            const rowid = try self.lookUp(table, lookup) orelse return &.{};
+            level.found = .{ .first = rowid, .last = rowid };
+            return (&level.found)[0..1];
+        }
+        if (!level.is_left_out) for (conditions.checks) |check| {
+            const rowid = try self.lookUp(table, check) orelse return &.{};
+            const ranges = level.ranges.?;
+            if (ranges.len == 0 or !ranges[0].contains(rowid)) return &.{};
+        };
+        return level.ranges;
+    }
+
+    /// Computes the rowid for the current row of the tables before this one. Returns null if there is none. If the value is refused but there cannot be any
+    /// row, sets `has_no_rows`.
+    fn lookUp(self: *Scan, table: usize, lookup: rowid_range.Lookup) Error!?i64 {
+        return lookup.find(&self.levels[table].memory, self.levels[table - 1].values) catch |err| {
+            if (err == error.OutOfMemory or !try self.hasEmptyTable(table)) return err;
+            self.has_no_rows = true;
+            return null;
+        };
+    }
+
+    /// Whether the table with this index or a later one has no rows, as far as sqlite3 looks at that before it reads the first table. It does not do so for
+    /// the first two tables, from the first `LEFT JOIN` on, and for a table without rowids. No cursor of these tables may be at a row that is still
+    /// needed.
+    fn hasEmptyTable(self: *Scan, table: usize) Error!bool {
+        for (self.plan.conditions.by_table, self.cursors.items, 0..) |*conditions, *cursor, i| {
+            if (conditions.matching != null) return false;
+            if (i < @max(table, 2) or cursor.tree == .keys) continue;
+            if (!try cursor.first()) return true;
+        }
+        return false;
     }
 
     /// Leaves only what is also in `found` in `ranges`, and frees `found`. There can be many conditions beside a long list, so
@@ -435,6 +505,7 @@ pub const Scan = struct {
         var table = if (is_first) 0 else last;
         while (true) {
             if (!try self.advance(table)) {
+                if (self.has_no_rows) return null;
                 table = if (table > self.first_table) table - 1 else try self.startUnmatched() orelse return null;
                 continue;
             }
@@ -475,10 +546,13 @@ pub const Scan = struct {
             return false;
         }
         const is_first = !level.is_at_row;
-        if (is_first) level.has_match = false;
-        if (is_first) if (level.ranges) |ranges| {
-            level.walk = .{ .ranges = ranges, .is_backward = is_backward };
-        };
+        if (is_first) {
+            level.has_match = false;
+            // For a single rowid, the row before it is not needed.
+            const is_single = self.plan.conditions.by_table[table].lookup != null;
+            if (try self.findRanges(table)) |ranges| level.walk = .{ .ranges = ranges, .is_backward = is_backward and !is_single };
+            if (self.has_no_rows) return false;
+        }
         level.is_at_row = if (level.walk) |*walk|
             try walk.next(cursor)
         else if (is_backward)
