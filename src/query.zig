@@ -13,10 +13,13 @@
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
 //! If there is one table and the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)`, `a IS NULL`, or `a = 1 AND b > 5`, an index that starts
-//! with these columns tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`, for one `WITHOUT ROWID`,
+//! with these columns tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`,
 //! and if the conditions list the rowids. If they give a range of rowids, an index is used only for an `=`, `IS`, or `IN`, and not for a range alone. The rowids are all found before the first row is read, and the rows are read in the order of the table, so the
 //! answer is the same as without the index. If there is no room for the pages of the index, or for what the statement holds, it runs again without it.
 //! A rowid in the index that the table does not have gives `error.Corrupt`.
+//!
+//! All of this is the same for a `WITHOUT ROWID` table, with the primary key in the place of the rowid. Its rows are in the order of the primary key, so conditions on
+//! the first columns of that are looked for in the table itself, also with `NOT INDEXED`.
 //!
 //! If a condition compares the rowid of a table with a value of the tables before it, as in `a JOIN b ON a.k = b.rowid`, only the row with that rowid
 //! is looked for. This is so with `=` and `IS`, and also in the `ON` of a `LEFT JOIN`.
@@ -356,7 +359,10 @@ pub const Plan = struct {
     fn usableIndexes(query: *const resolve.Query) []const Index {
         if (query.tables.len != 1) return &.{};
         const table = &query.tables[0];
-        return if (table.index == .none or table.definition.without_rowid) &.{} else table.entry.indexes;
+        const indexes = table.entry.indexes;
+        if (table.index != .none) return indexes;
+        // As in sqlite3, `NOT INDEXED` leaves out the other indexes, but not the primary key that the table is stored by. That one comes first.
+        return if (table.definition.without_rowid) indexes[0..@min(1, indexes.len)] else &.{};
     }
 
     /// Whether something of a row is still needed after the next one was read.

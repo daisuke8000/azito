@@ -2324,6 +2324,419 @@ test "query: an item of an index without a row is corrupt" {
     }.run);
 }
 
+const keyed_tables =
+    \\CREATE TABLE w(a TEXT COLLATE NOCASE, b INT, x, PRIMARY KEY(a, b DESC)) WITHOUT ROWID;
+    \\INSERT INTO w VALUES ('a', 1, 'p'), ('B', 1, 'q'), ('b', 2, 'r'), ('c', 'z', 's'), ('C', 3, 't');
+    \\CREATE TABLE w2(a TEXT, x, PRIMARY KEY(a COLLATE NOCASE)) WITHOUT ROWID;
+    \\INSERT INTO w2 VALUES ('a', 1), ('B', 2), ('c', 3), ('D', 4);
+    \\CREATE TABLE m(id INT PRIMARY KEY, n INT, s TEXT, c TEXT COLLATE NOCASE, r REAL, UNIQUE(s, n DESC)) WITHOUT ROWID;
+    \\INSERT INTO m VALUES (1, 5, '5', 'Ab', 1.0), (2.5, NULL, NULL, NULL, NULL), ('3x', 'abc', 'abc', 'AB', 1.5), (4, 7, '05', 'b', 9007199254740992.0);
+    \\INSERT INTO m VALUES (x'35', 5, '5.0', 'ab', 2), (-6, x'35', x'35', 'B ', -0.0), (7, 9007199254740993, '7', '', '1e400'), (9007199254740993, 6, '5', 'a', NULL);
+    \\ALTER TABLE m ADD COLUMN later INT DEFAULT 7;
+    \\INSERT INTO m VALUES (10, 5, 'x', 'c', 3, 8), (11, 5, 'y', 'C', 3, NULL);
+    \\CREATE INDEX mn ON m(n);
+    \\CREATE INDEX mc ON m(c DESC, id);
+    \\CREATE INDEX mcb ON m(c COLLATE BINARY);
+    \\CREATE INDEX mr ON m(r);
+    \\CREATE INDEX ml ON m(later);
+    \\CREATE INDEX mp ON m(s) WHERE n = 5;
+    \\CREATE INDEX me ON m(length(c));
+    \\CREATE TABLE q(a INT, b TEXT, c REAL, d, PRIMARY KEY(c DESC, b COLLATE RTRIM, b)) WITHOUT ROWID;
+    \\INSERT INTO q VALUES (1, 'x', 1, 1), (2, 'x ', 1, 2), (3, 'X', 1, 3), (1, 'y', 2.5, 4), (2, 'x', 2.5, 5), (3, 'x', -1e300, 6), (1, 'z', 'text', 7), (2, 'z ', 3, 8);
+    \\CREATE INDEX qa ON q(a, c);
+    \\CREATE INDEX qb ON q(b DESC, a);
+;
+
+test "query: conditions on the primary key or an index of a WITHOUT ROWID table have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "keyed.db", keyed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "keyed.db");
+            defer opened.deinit();
+            var unordered: std.ArrayList([]const u8) = .empty;
+            var ordered: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, usize }{
+                // The collation of the key is that of the column, or another one.
+                .{ "w WHERE a = 'b' AND b > 1", 1 },
+                .{ "w WHERE a = 'c' AND b > 3", 1 },
+                .{ "w WHERE a = 'B'", 2 },
+                .{ "w WHERE a = 'B' COLLATE BINARY", 1 },
+                .{ "w WHERE a IN ('C', 'A') AND b <= 3", 2 },
+                .{ "w WHERE a > 'A' AND b = 1", 1 },
+                .{ "w WHERE a BETWEEN 'b' AND 'C'", 4 },
+                .{ "w WHERE a = 'c' AND b IN (3, 'z', 4)", 2 },
+                .{ "w WHERE a = 'c' AND b >= 3 AND b < 'z'", 1 },
+                .{ "w WHERE a = 'a' OR b = 2", 2 },
+                .{ "w WHERE a LIKE 'b'", 2 },
+                .{ "w NOT INDEXED WHERE a = 'b' AND b = '2'", 1 },
+                .{ "w WHERE b = 1", 2 },
+                .{ "w2 WHERE a = 'b'", 0 },
+                .{ "w2 WHERE a > 'a'", 1 },
+                .{ "w2 WHERE a = 'b' COLLATE NOCASE", 1 },
+                .{ "w2 WHERE a > 'a' COLLATE NOCASE", 3 },
+                .{ "w2 WHERE a IN ('B', 'D', 'd')", 2 },
+                .{ "w2 WHERE a COLLATE NOCASE BETWEEN 'A' AND 'b'", 2 },
+                // The value is converted as by the column, but the column is not.
+                .{ "m WHERE id = '1'", 1 },
+                .{ "m WHERE id = ' 4.0 '", 1 },
+                .{ "m WHERE id = 2.5", 1 },
+                .{ "m WHERE id = '3x'", 1 },
+                .{ "m WHERE id = x'35'", 1 },
+                .{ "m WHERE id = 9007199254740992.0", 0 },
+                .{ "m WHERE id > 9007199254740992.0", 3 },
+                .{ "m WHERE id = CAST(1 AS TEXT)", 1 },
+                .{ "m WHERE id IN (4, 1, 4.0, NULL, '7', 'nope')", 3 },
+                .{ "m WHERE id IS NULL", 0 },
+                .{ "m WHERE id = NULL", 0 },
+                .{ "m WHERE id < ?", 0 },
+                .{ "m WHERE id < 4", 3 },
+                .{ "m WHERE 4 <= id AND id < 'a'", 6 },
+                .{ "m WHERE id BETWEEN 1 AND 7 AND n = 5", 1 },
+                // An index, whose items have the key before or after the other values.
+                .{ "m WHERE n = 5", 4 },
+                .{ "m WHERE n = '5' AND id > 4", 3 },
+                .{ "m WHERE n IS NULL", 1 },
+                .{ "m WHERE n > 5", 5 },
+                .{ "m WHERE n IN (7, 'abc', x'35')", 3 },
+                .{ "m WHERE s = 5", 2 },
+                .{ "m WHERE s = 5 AND n = 5", 1 },
+                .{ "m WHERE s = CAST(5 AS INT)", 4 },
+                .{ "m WHERE c = 'AB'", 3 },
+                .{ "m WHERE c = 'AB' COLLATE BINARY", 1 },
+                .{ "m WHERE c = 'ab' AND id = '3x'", 1 },
+                .{ "m WHERE c = 'ab' AND id > 1", 2 },
+                .{ "m WHERE c >= 'b'", 4 },
+                .{ "m WHERE c COLLATE RTRIM = 'B'", 1 },
+                .{ "m WHERE r = 0", 1 },
+                .{ "m WHERE r >= 9007199254740992", 2 },
+                .{ "m WHERE later = 7", 8 },
+                .{ "m WHERE later IS NULL", 1 },
+                .{ "m NOT INDEXED WHERE n = 5 AND id < 10", 1 },
+                .{ "m WHERE length(c) = 1", 4 },
+                .{ "m WHERE s > '5' AND n = 5", 3 },
+                // The same column is twice in the key, and the index has one of the two in another place.
+                .{ "q WHERE c = 1", 3 },
+                .{ "q WHERE c = 1 AND b = 'x'", 1 },
+                .{ "q WHERE c = 1 AND b = 'x' COLLATE RTRIM", 2 },
+                .{ "q WHERE c >= 1 AND c < 3", 5 },
+                .{ "q WHERE c = 'text'", 1 },
+                .{ "q WHERE c > 2.5", 2 },
+                .{ "q WHERE c IN (2.5, -1e300, 1) AND b COLLATE RTRIM = 'x'", 4 },
+                .{ "q WHERE a = 2", 3 },
+                .{ "q WHERE a = 2 AND c > 1", 2 },
+                .{ "q WHERE a IN (3, 1) AND c < 2", 3 },
+                .{ "q WHERE b = 'x'", 3 },
+                .{ "q WHERE b >= 'x ' AND b < 'z'", 2 },
+                .{ "q WHERE b = 'x' AND a = 2", 1 },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT * FROM {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+                // No index helps below an `OR`. The rows come in the same order without it.
+                const where = std.mem.find(u8, sql, " WHERE ").? + " WHERE ".len;
+                const expected = try answer(arena, opened.db, try std.fmt.allocPrint(arena, "{s}(({s}) OR 0)", .{ sql[0..where], sql[where..] }));
+                try testing.expectEqualDeep(expected.rows, outcome.rows);
+                try unordered.append(arena, sql);
+                const key = switch (case[0][0]) {
+                    'w' => "a COLLATE BINARY, {s} COLLATE BINARY",
+                    'm' => "{s}, id",
+                    else => "{s} COLLATE BINARY DESC, c, b COLLATE BINARY",
+                };
+                const other = if (std.mem.startsWith(u8, case[0], "w2")) "x" else if (case[0][0] == 'q') "a" else if (case[0][0] == 'm') "n" else "b";
+                const by = try std.mem.replaceOwned(u8, arena, key, "{s}", other);
+                for ([_][]const u8{ "", " LIMIT 2", " LIMIT 1 OFFSET 1" }) |end| try ordered.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY {s}{s}", .{ sql, by, end }));
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT count(*), count({s}), sum(length({s})) FROM {s}", .{ other, other, case[0] }));
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT typeof({s}), count(*) FROM {s} GROUP BY 1 ORDER BY 1", .{ other, case[0] }));
+            }
+            // Conditions of a join are not looked for in the key or an index, but the answers are the same.
+            try unordered.append(arena, "SELECT * FROM w, w2 WHERE w.a = 'b' AND w2.a = 'c'");
+            try unordered.append(arena, "SELECT * FROM w LEFT JOIN m ON m.id = w.b WHERE w.a > 'a'");
+            try ordered.append(arena, "SELECT a, count(*) FROM q GROUP BY a HAVING a = 1");
+            // Older versions can give other answers to some of these.
+            if (is_old) return;
+            const unordered_count = try compare(arena, space, sqlite3, "keyed.db", opened.db, unordered.items, .any);
+            const ordered_count = try compare(arena, space, sqlite3, "keyed.db", opened.db, ordered.items, .same);
+            errdefer std.debug.print("rows: {d} and {d}\n", .{ unordered_count, ordered_count });
+            try testing.expect(unordered_count > 130 and ordered_count > 400);
+        }
+    }.run);
+}
+
+/// Like `large_indexed_table`, but without rowids. `h` has 100 rows for each `a`, and its items are sorted by the second column from its end.
+const large_keyed_tables =
+    \\CREATE TABLE g(id INT PRIMARY KEY, k INT, s TEXT, pad TEXT) WITHOUT ROWID;
+    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO g SELECT i, i % 100, printf('%08d', i * 7919 % 100000), printf('%0100d', i) FROM n;
+    \\CREATE INDEX gk ON g(k);
+    \\CREATE INDEX gs ON g(s DESC);
+    \\CREATE TABLE h(pad TEXT, a INT, b TEXT, n INT, PRIMARY KEY(a, b DESC)) WITHOUT ROWID;
+    \\INSERT INTO h SELECT pad, id / 100, printf('%02d', id % 100), id FROM g;
+    \\CREATE INDEX hn ON h(a, n);
+;
+
+test "query: a condition on the primary key or an index of a WITHOUT ROWID table reads only the pages from the roots to the rows" {
+    try forEach(struct {
+        fn depthOf(path: anytype, root: u32) !usize {
+            var cursor: azito.index_cursor.IndexCursor = .init(path.pager, path.usable_size, root);
+            defer cursor.deinit();
+            try testing.expect(try cursor.first());
+            return cursor.path.depth;
+        }
+
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "large-keyed.db", large_keyed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "large-keyed.db");
+            defer opened.deinit();
+            var depth: usize = 0;
+            for ([_][]const u8{ "g", "h" }) |name| {
+                const table = try opened.db.table(name);
+                var cursor = try table.cursor();
+                defer cursor.deinit();
+                for (table.entry.indexes) |index| depth = @max(depth, try depthOf(&cursor.tree.keys.path, index.root_page));
+            }
+            try testing.expect(depth >= 2 and depth <= 4);
+            // To see that there are no more items, the next leaf can be needed. That can be below another interior page.
+            const one = 2 * depth;
+            for ([_]struct { []const u8, usize, usize }{
+                // The most pages to read, and the rows.
+                .{ "SELECT pad FROM g WHERE id = 12345", one, 1 },
+                .{ "SELECT pad FROM g WHERE id IS '12345' AND k > 1000", one, 0 },
+                .{ "SELECT pad FROM g NOT INDEXED WHERE id = 12345", one, 1 },
+                .{ "SELECT pad FROM g WHERE id = 12345 AND k = 45 ORDER BY pad", one, 1 },
+                .{ "SELECT max(pad), count(*) FROM g WHERE id = 12345", one, 1 },
+                .{ "SELECT pad FROM g WHERE id = 1000000", depth, 0 },
+                .{ "SELECT pad FROM g WHERE id = NULL", 0, 0 },
+                .{ "SELECT pad FROM g WHERE id IN (99999, 5, 50000, 5)", 3 * one, 3 },
+                .{ "SELECT pad FROM g WHERE id BETWEEN 500 AND 509", one + 2, 10 },
+                .{ "SELECT pad FROM g WHERE id > 99990 AND s > '0'", one + 2, 10 },
+                .{ "SELECT pad FROM g WHERE id < 11 ORDER BY id DESC", one + 2, 10 },
+                .{ "SELECT pad FROM g WHERE id > 5000 LIMIT 3", one + 2, 3 },
+                .{ "SELECT pad FROM h WHERE a = 500 AND b = '07'", one, 1 },
+                .{ "SELECT pad FROM h WHERE a = 500 AND b = '07' AND n = 50007", one, 1 },
+                .{ "SELECT pad FROM h WHERE a = 500 AND b > '89'", one + 2, 10 },
+                .{ "SELECT pad FROM h WHERE a IN (500, 7) AND b IN ('07', '03')", 4 * one, 4 },
+                .{ "SELECT pad FROM h WHERE a = 500", one + 6, 100 },
+                // An index, and then the table.
+                .{ "SELECT pad FROM g WHERE s = '00012345'", one + depth, 1 },
+                .{ "SELECT pad FROM g WHERE s IN ('00012345', '00099999', '00000001', '00012345')", 3 * (one + depth), 3 },
+                .{ "SELECT pad FROM g WHERE s > '00099990' ORDER BY id", one + 9 * depth, 9 },
+                .{ "SELECT pad FROM g WHERE s = 'nope'", one, 0 },
+                .{ "SELECT pad FROM g WHERE s > NULL", 0, 0 },
+                .{ "SELECT pad FROM h WHERE a = 500 AND n = 50007", one + depth, 1 },
+                // The rows are on 1000 of more than 2500 pages, and below more than 100 interior pages.
+                .{ "SELECT pad FROM g WHERE k = 5", 1200, 1000 },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const pages = try countPages(&opened, case[0]);
+                errdefer std.debug.print("depth {d}: {d} pages\n", .{ depth, pages });
+                try testing.expect(pages <= case[1]);
+                if (std.mem.find(u8, case[0], "LIMIT") != null) continue;
+                const is_ordered = std.mem.find(u8, case[0], "ORDER BY") != null;
+                try testing.expectEqual(case[2], try compare(arena, space, sqlite3, "large-keyed.db", opened.db, &.{case[0]}, if (is_ordered) .same else .any));
+            }
+            for ([_][]const u8{
+                "SELECT pad FROM g NOT INDEXED WHERE s = '00012345'",
+                "SELECT pad FROM g WHERE +id = 12345",
+                "SELECT pad FROM g WHERE id = 12345 OR s = 'nope'",
+                "SELECT pad FROM g WHERE id LIKE '12345'",
+                "SELECT pad FROM g WHERE id GLOB '12345'",
+                "SELECT pad FROM g WHERE s = '00012345' COLLATE nocase",
+                "SELECT pad FROM h WHERE b = '07' AND +n = 50007",
+            }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expect(try countPages(&opened, sql) > 2000);
+                try testing.expectEqual(1, try compare(arena, space, sqlite3, "large-keyed.db", opened.db, &.{sql}, .any));
+            }
+            // If a range of an index has about as many items as the file has pages, the search ends after a few pages of the index.
+            const all_pages = try countPages(&opened, "SELECT count(pad) FROM g NOT INDEXED WHERE k > 5");
+            const pages = try countPages(&opened, "SELECT count(pad) FROM g WHERE k > 5");
+            errdefer std.debug.print("{d} pages, and {d} without the index\n", .{ pages, all_pages });
+            try testing.expect(pages <= all_pages + all_pages / 50);
+        }
+    }.run);
+}
+
+test "query: the primary key or an index of a WITHOUT ROWID table is never the reason to refuse a statement" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `deep` has more levels than the table, because its items have the text three times. The primary keys of `wide` are
+            // too long to collect them all.
+            try create(arena, space, sqlite3, "kept-keys.db",
+                \\PRAGMA page_size = 512;
+                \\CREATE TABLE g(id INT PRIMARY KEY, k INT, s TEXT) WITHOUT ROWID;
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO g SELECT i, i % 100, printf('%08d', i) FROM n;
+                \\CREATE INDEX gk ON g(k);
+                \\CREATE TABLE deep(id INT PRIMARY KEY, a TEXT) WITHOUT ROWID;
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO deep SELECT i, printf('%024d', i % 7) FROM n;
+                \\CREATE INDEX da ON deep(a, a COLLATE nocase, a COLLATE rtrim);
+                \\CREATE TABLE wide(id TEXT PRIMARY KEY, k INT) WITHOUT ROWID;
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3900) INSERT INTO wide SELECT printf('%0300d', i), 1 FROM n;
+                \\CREATE INDEX wk ON wide(k);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "kept-keys.db");
+            defer opened.deinit();
+
+            // The rows that are left out add nothing to what a statement can hold. Each of these holds more than the others add.
+            var retried: usize = 0;
+            for ([_][]const u8{
+                "SELECT id, {long} || s FROM g WHERE {k = 5} ORDER BY s",
+                "SELECT id, {long} || s FROM g WHERE {id > 1980} ORDER BY s DESC LIMIT 12 OFFSET 3",
+                "SELECT DISTINCT id, {long} || s FROM g WHERE {k = 5}",
+                "SELECT DISTINCT {long} || s FROM g WHERE {id BETWEEN 1800 AND 1820} LIMIT 15 OFFSET 2",
+                "SELECT group_concat({long} || s) FROM g WHERE {k > 98}",
+                "SELECT group_concat({long} || s) FROM g WHERE {id IN (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)}",
+                "SELECT id, max({long} || s) FROM g WHERE {k = 5} GROUP BY id",
+                "SELECT s FROM g WHERE {id = 5} AND {long} || s > 'x'",
+                "SELECT s FROM g WHERE {id > {long} || 'x'}",
+            }) |form| {
+                const long = "'" ++ @as([4000]u8, @splat('y')) ++ "'";
+                const with_long = try std.mem.replaceOwned(u8, arena, form, "{long}", long);
+                const sql = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, with_long, "{", ""), "}", "");
+                const without = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, with_long, "{", "(("), "}", ") OR 0)");
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const all_pages = try countPages(&opened, without);
+                try testing.expect(try countPages(&opened, sql) < all_pages);
+                for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
+                    errdefer std.debug.print("max_held: {d}\n", .{max_held});
+                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    defer db.close();
+                    const expected = try answer(arena, db, without);
+                    const outcome = try answer(arena, db, sql);
+                    try testing.expectEqual(expected.refusal, outcome.refusal);
+                    try testing.expectEqualDeep(expected.rows, outcome.rows);
+                    if (outcome.refusal) |err| try testing.expectEqual(error.TooBig, err) else {
+                        // Only with what the other rows add, there is room for so much. So the whole table was read after all.
+                        retried += @intFromBool(try countPagesOf(&opened, sql, .{ .max_held = max_held }) > all_pages);
+                    }
+                }
+                _ = try compare(arena, space, sqlite3, "kept-keys.db", opened.db, &.{sql}, .any);
+            }
+            errdefer std.debug.print("retried: {d}\n", .{retried});
+            try testing.expect(retried > 5);
+
+            // The cache has room for the table, but at first not for the index.
+            const condition = "a = '" ++ @as([23]u8, @splat('0')) ++ "3'";
+            var seen_full = false;
+            var seen_indexed = false;
+            for (3..12) |cache_pages| {
+                errdefer std.debug.print("cache: {d}\n", .{cache_pages});
+                const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = cache_pages });
+                defer db.close();
+                for ([_][2][]const u8{
+                    .{ "SELECT id FROM deep WHERE " ++ condition, "SELECT id FROM deep WHERE +" ++ condition },
+                    .{ "SELECT id FROM deep WHERE id IN (3, 150, 77)", "SELECT id FROM deep WHERE +id IN (3, 150, 77)" },
+                    .{ "SELECT k FROM wide WHERE id > 'x'", "SELECT k FROM wide WHERE +id > 'x'" },
+                }) |case| {
+                    errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                    const expected = try answer(arena, db, case[1]);
+                    const outcome = try answer(arena, db, case[0]);
+                    try testing.expectEqual(expected.refusal, outcome.refusal);
+                    try testing.expectEqualDeep(expected.rows, outcome.rows);
+                }
+                const table = try db.table("deep");
+                var cursor = try table.cursor();
+                defer cursor.deinit();
+                if (cursor.first()) |_| {} else |_| continue;
+                const path = &cursor.tree.keys.path;
+                path.reset(.none);
+                var of_index: azito.index_cursor.IndexCursor = .init(path.pager, path.usable_size, table.entry.indexes[1].root_page);
+                defer of_index.deinit();
+                if (of_index.first()) |_| {
+                    seen_indexed = true;
+                } else |err| {
+                    try testing.expectEqual(error.CacheFull, err);
+                    seen_full = true;
+                }
+            }
+            try testing.expect(seen_full and seen_indexed);
+
+            // The whole table is read after a part of the index.
+            const wide = "SELECT count(id) FROM wide WHERE k = 1";
+            try testing.expect(try countPages(&opened, wide) > try countPages(&opened, "SELECT count(id) FROM wide WHERE +k = 1"));
+            try testing.expectEqual(1, try compare(arena, space, sqlite3, "kept-keys.db", opened.db, &.{wide}, .same));
+        }
+    }.run);
+}
+
+test "query: a value that a primary key would be searched for is refused only if a row needs it" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            try create(arena, space, sqlite3, "keyed-values.db",
+                \\CREATE TABLE p(a INT, b TEXT, n INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+                \\INSERT INTO p VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30), (3, 'z', 20);
+                \\CREATE INDEX pn ON p(n);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "keyed-values.db");
+            defer opened.deinit();
+            const at_thirty = "abs(CASE WHEN n = 30 THEN -9223372036854775807 - 1 ELSE n END) > 0";
+            for ([_]struct { []const u8, usize, ?Error }{
+                .{ "a = {F}", 0, error.IntegerOverflow },
+                .{ "a IN (1, {F}, 2)", 0, error.IntegerOverflow },
+                .{ "a = 1 AND b = {F}", 0, error.IntegerOverflow },
+                .{ "a > 1 AND a < {F}", 0, error.IntegerOverflow },
+                .{ "n = {F}", 0, error.IntegerOverflow },
+                // No row gets to the value.
+                .{ "a = 9 AND b = {F}", 0, null },
+                .{ "a > 9 AND a < {F}", 0, null },
+                .{ "n = 9 AND a = {F}", 0, null },
+                // The other conditions are not computed for the rows that are left out.
+                .{ at_thirty ++ " AND a = 1", 2, null },
+                .{ at_thirty ++ " AND a = 2", 0, error.IntegerOverflow },
+                .{ at_thirty ++ " AND n = 20", 2, null },
+                .{ at_thirty ++ " AND +n = 20", 1, error.IntegerOverflow },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT a, b FROM p WHERE {s}", .{try std.mem.replaceOwned(u8, arena, case[0], "{F}", limit_failing)});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+                // sqlite3 computes the value before the first row, and refuses it even if no row needs it. Older versions compute some parts at other times.
+                if (!is_old and (case[2] != null or std.mem.find(u8, case[0], "{F}") == null)) _ = try compare(arena, space, sqlite3, "keyed-values.db", opened.db, &.{sql}, .any);
+            }
+        }
+    }.run);
+}
+
+test "query: an item of an index without a row in a WITHOUT ROWID table is corrupt" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `t` is changed into that of `other`, which has two more rows.
+            try create(arena, space, sqlite3, "missing-key.db", schema_tests.allow_schema_changes ++
+                \\CREATE TABLE t(id TEXT PRIMARY KEY, a) WITHOUT ROWID;
+                \\INSERT INTO t VALUES ('k1', 'x'), ('k2', 'x'), ('k5', 'x'), ('k6', 'z');
+                \\CREATE INDEX ta ON t(a);
+                \\CREATE TABLE other(id TEXT PRIMARY KEY, a) WITHOUT ROWID;
+                \\INSERT INTO other VALUES ('k1', 'x'), ('k2', 'x'), ('k3', 'x'), ('k5', 'x'), ('k6', 'z'), ('k7', 'after');
+                \\CREATE INDEX oa ON other(a);
+                \\UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'oa') WHERE name = 'ta';
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "missing-key.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, usize, ?Error }{
+                .{ "a = 'z'", 1, null },
+                .{ "a = 'nope'", 0, null },
+                .{ "a = 'x'", 2, error.Corrupt },
+                .{ "a = 'after'", 0, error.Corrupt },
+                // The row is not needed, or the index is not used.
+                .{ "a = 'x' LIMIT 2", 2, null },
+                .{ "a = 'x' AND id = 'k5'", 1, null },
+                .{ "+a = 'x'", 3, null },
+            }) |case| {
+                errdefer std.debug.print("WHERE {s}\n", .{case[0]});
+                const outcome = try answer(arena, opened.db, try std.fmt.allocPrint(arena, "SELECT id FROM t WHERE {s}", .{case[0]}));
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+            }
+        }
+    }.run);
+}
+
 const ordered_tables =
     \\CREATE TABLE t(id INTEGER PRIMARY KEY, x, c TEXT COLLATE NOCASE, r REAL);
     \\INSERT INTO t VALUES (-4, x'00', 'b', 2), (1, 'b', 'B', NULL), (2, 'a', 'a', -1.5), (3, NULL, 'C', 2), (5, 7, 'A ', 1e300);
@@ -3239,6 +3652,32 @@ test "query: the statements for ranges of every seed have the answers of sqlite3
     }.run);
 }
 
+test "query: the statements on WITHOUT ROWID tables of every seed have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: SeenAnswers = .{};
+            for (0..seeds.count) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                try compareScript(arena, space, sqlite3, seed, try query_gen.generateKeyed(arena, seed), &seen, &log.writer);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(query_gen.keyed_count * seeds.count, seen.with_rows + seen.without_rows);
+            // The comparison means little if the primary key or an index is hardly ever used, or never finds anything.
+            try testing.expect(seen.with_index > query_gen.keyed_count * seeds.count / 3);
+            try testing.expect(seen.with_index_and_rows > query_gen.keyed_count * seeds.count / 5);
+            try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
+            try testing.expect(seen.ordered_and_limited > seeds.count);
+            try testing.expectEqual(0, seen.with_open_row);
+        }
+    }.run);
+}
+
 /// How many statements had each kind of answer.
 const SeenAnswers = struct {
     with_rows: usize = 0,
@@ -3287,7 +3726,7 @@ const SeenAnswers = struct {
     right_longer: usize = 0,
     /// How many of `with_rows` have a `USING` or a `NATURAL JOIN`.
     shared_with_rows: usize = 0,
-    /// How many statements were made for using an index, and read fewer pages than with a `NOT INDEXED`.
+    /// How many statements were made for using an index, and read fewer pages than `Query.without_index`.
     with_index: usize = 0,
     /// How many of `with_index` gave rows.
     with_index_and_rows: usize = 0,
@@ -3392,7 +3831,7 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         if (query.without_index) |without| {
             // An index does not even change the order of the rows.
             const expected = try answer(arena, opened.db, without);
-            errdefer log.print("another answer with NOT INDEXED\nsql: {s}\n", .{query.sql}) catch {};
+            errdefer log.print("another answer without an index\nsql: {s}\n", .{query.sql}) catch {};
             try testing.expectEqual(expected.refusal, outcome.refusal);
             try testing.expectEqualDeep(expected.rows, outcome.rows);
             if (try countPages(&opened, query.sql) < try countPages(&opened, without)) {

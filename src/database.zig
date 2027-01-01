@@ -92,7 +92,8 @@ pub const Database = struct {
         /// The most bytes that the values of a running statement take at any one time, before it is refused with
         /// `error.TooBig`: those that are computed for a row, and those that an `ORDER BY`, `DISTINCT`, `GROUP BY`, or
         /// aggregate function keeps. If it keeps some, each value that it reads from the table adds to this. The rowids
-        /// that it finds with an index do not count. They take less than 64 bytes for each page of the file, or 256 KiB if that is more.
+        /// that it finds with an index do not count. They take less than 64 bytes for each page of the file, or 256 KiB if that is more. For a `WITHOUT ROWID`
+        /// table, these are primary keys, which take about four times as much at most.
         max_held: usize = @import("evaluate.zig").max_held,
         /// If given, what was learned while opening is written here, even on failure. Not used
         /// after `open` returns. When opening fails, `mayRaceWithWal` cannot be asked, so this is

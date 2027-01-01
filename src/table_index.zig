@@ -44,7 +44,12 @@ pub const Index = struct {
         return all.items;
     }
 
-    /// Compares the column and the collation, but not the sort order.
+    /// Whether an item needs only one of the two, because both are the same column with the same collation. The sort order does not count.
+    pub fn isSameValue(a: IndexColumn, b: IndexColumn) bool {
+        return std.meta.eql(a.source, b.source) and std.ascii.eqlIgnoreCase(a.collation, b.collation);
+    }
+
+    /// Finds a column by `isSameValue`.
     const SameValue = struct {
         /// Called by the hash map.
         pub fn hash(_: SameValue, column: IndexColumn) u64 {
@@ -56,7 +61,7 @@ pub const Index = struct {
 
         /// Called by the hash map.
         pub fn eql(_: SameValue, a: IndexColumn, b: IndexColumn) bool {
-            return std.meta.eql(a.source, b.source) and std.ascii.eqlIgnoreCase(a.collation, b.collation);
+            return isSameValue(a, b);
         }
     };
 };
