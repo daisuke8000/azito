@@ -15,7 +15,7 @@
 //! * `AND` with a side that is written as 0 or `false`, and `OR` with one that is written as another
 //!   number or `true`, compute nothing. A variable is not written as a number, whatever its value is.
 //! * `IN` stops at the first match, but a list of more than two constants is always computed.
-//! * In the `ON` of a `LEFT JOIN`, `AND` and `OR` with such a side are like any other, and `x IN ()` is `0 AND x`. An alias there stands
+//! * In the `ON` of a `LEFT`, `RIGHT`, or `FULL JOIN`, `AND` and `OR` with such a side are like any other, and `x IN ()` is `0 AND x`. An alias there stands
 //!   for an expression from outside of the `ON`, so this does not hold for what is in it.
 //! * `coalesce` and `ifnull` stop at the first argument that is not NULL. Other functions compute all.
 //!
@@ -58,7 +58,7 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     TooManyAggregates,
     /// There is an aggregate function where there can be none.
     MisusedAggregate,
-    /// There is a function that only sqlite3 has, `->`, `->>`, or a name for the columns of several tables of a `FULL JOIN`.
+    /// There is a function that only sqlite3 has, `->`, or `->>`.
     Unsupported,
 };
 
@@ -663,16 +663,31 @@ const Evaluator = struct {
         const operand = self.within(&memory).value(in.value) catch |err| {
             // sqlite3 computes the items first, so if one of them is refused too, that counts.
             if (in.computes_all and err != error.OutOfMemory) for (in.items) |*item| {
-                _ = try self.compareWith(.equal, &.null, item, in.rule);
+                _ = try self.isItem(in, &.null, item);
             };
             return err;
         };
         var result: ?bool = false;
         for (in.items) |*item| {
-            result = either(result, try self.compareWith(.equal, &operand, item, in.rule));
+            result = either(result, try self.isItem(in, &operand, item));
             if (result == true and !in.computes_all) break;
         }
         return ofTruth(result);
+    }
+
+    /// Whether `operand` is equal to one item. If sqlite3 computes all items first, it puts them into a table, and then only these are converted. The
+    /// operand mostly has its type already. But in a column that a `FULL JOIN` makes of several, it can be a value of a table with another type.
+    fn isItem(self: *const Evaluator, in: *const Expression.In, operand: *const Value, item: *const Expression) Error!?bool {
+        if (!in.computes_all) return self.compareWith(.equal, operand, item, in.rule);
+        var memory = self.memory.inner();
+        defer memory.deinit();
+        const found = try self.within(&memory).value(item);
+        const converted = switch (in.rule.conversion) {
+            .none => found,
+            .numeric => try convert.applyAffinity(memory.allocator(), found, .numeric),
+            .text => try convert.applyAffinity(memory.allocator(), found, .text),
+        };
+        return compareValues(memory.allocator(), .equal, operand.*, converted, .{ .collation = in.rule.collation });
     }
 
     fn caseValue(self: *const Evaluator, case: *const Expression.Case) Error!Value {
@@ -777,8 +792,8 @@ pub const Preparer = struct {
     uses: ?*std.ArrayList(usize) = null,
     /// Where to add the calls of aggregate functions. null if there can be none.
     aggregates: ?*Aggregates = null,
-    /// Whether the expression belongs to a `LEFT JOIN`. Then sqlite3 uses no truth that is known without computing anything.
-    is_left_join: bool = false,
+    /// Whether the expression belongs to a `LEFT`, `RIGHT`, or `FULL JOIN`. Then sqlite3 uses no truth that is known without computing anything.
+    is_outer_join: bool = false,
     /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
     function_error: ?functions.FindError = null,
 
@@ -816,11 +831,11 @@ pub const Preparer = struct {
         collation: Collation,
     };
 
-    /// Prepares one of the conditions that belong to a `LEFT JOIN`. It is computed for each row of the table on the right side, even if no
-    /// column matters to it.
-    pub fn prepareLeftJoinCondition(self: *Preparer, resolved: *const Resolved) PrepareError!Expression {
-        self.is_left_join = true;
-        defer self.is_left_join = false;
+    /// Prepares one of the conditions that belong to a `LEFT`, `RIGHT`, or `FULL JOIN`. It is computed for each row of the table on the right
+    /// side, even if no column matters to it.
+    pub fn prepareOuterJoinCondition(self: *Preparer, resolved: *const Resolved) PrepareError!Expression {
+        self.is_outer_join = true;
+        defer self.is_outer_join = false;
         return self.prepare(resolved);
     }
 
@@ -988,11 +1003,11 @@ pub const Preparer = struct {
             .boolean => |value| return self.known(value, &.{}),
             .column => |column| .{ .column = column },
             .rowid => |table| .{ .rowid = table },
-            .merged => return error.Unsupported,
+            .merged => |references| return self.mergedPart(references),
             .alias => |expression| {
-                const was_left_join = self.is_left_join;
-                self.is_left_join = false;
-                defer self.is_left_join = was_left_join;
+                const was_outer_join = self.is_outer_join;
+                self.is_outer_join = false;
+                defer self.is_outer_join = was_outer_join;
                 const result = try self.part(expression);
                 result.collations.is_alias = true;
                 return result;
@@ -1006,6 +1021,16 @@ pub const Preparer = struct {
             result.affinity = column.affinity;
             result.collations.column = column.collation;
         }
+        return result;
+    }
+
+    /// As in sqlite3, this is a `coalesce` with the affinity and the collation of its first argument.
+    fn mergedPart(self: *Preparer, references: []const resolve.Reference) PrepareError!*Part {
+        const columns = try self.arena.alloc(*const Part, references.len);
+        for (columns, references) |*column, reference| column.* = try self.referencePart(reference);
+        const result = try self.combine(.{ .first_not_null = try self.expressionsOf(columns) }, columns);
+        result.affinity = columns[0].affinity;
+        result.collations.column = columns[0].collations.column;
         return result;
     }
 
@@ -1109,7 +1134,7 @@ pub const Preparer = struct {
             .@"and" => both(left.known_truth, right.known_truth),
             .@"or" => either(left.known_truth, right.known_truth),
         };
-        if (!self.is_left_join) if (known_truth) |answer| return self.known(answer, &.{ left, right });
+        if (!self.is_outer_join) if (known_truth) |answer| return self.known(answer, &.{ left, right });
         return self.combine(.{ .logic = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
     }
 
@@ -1169,7 +1194,7 @@ pub const Preparer = struct {
     }
 
     fn applyIn(self: *Preparer, value: *const Part, items: []const *const Part) PrepareError!*Part {
-        if (items.len == 0) return if (self.is_left_join)
+        if (items.len == 0) return if (self.is_outer_join)
             self.combine(.{ .logic = .{ .operator = .@"and", .left = &.{ .constant = .{ .integer = 0 } }, .right = &value.expression } }, &.{value})
         else
             self.known(false, &.{value});

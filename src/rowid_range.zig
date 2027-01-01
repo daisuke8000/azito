@@ -454,7 +454,7 @@ const Finder = struct {
 
     /// Returns null if the expression needs a value of the row.
     fn constant(self: Finder, resolved: *const Resolved) Allocator.Error!?Expression {
-        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables, .is_left_join = self.is_left_join };
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables, .is_outer_join = self.is_left_join };
         const expression = preparer.prepare(resolved) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // The whole condition was not refused, so this is in a part of it whose value does not matter.

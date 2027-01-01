@@ -362,11 +362,11 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             try opened.init(space, "known.db");
             defer opened.deinit();
             const sources = [_][]const u8{
-                "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t", "SELECT 1 ORDER BY string_agg(1, 2)",
-                "SELECT 1 FROM t FULL JOIN k ON 1",             "SELECT 1 FROM t, computed",                         "SELECT 1 FROM t RIGHT JOIN k ON 1", "SELECT 1 FROM t NATURAL FULL JOIN k",
-                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION SELECT 2",           "SELECT 1 WHERE EXISTS (SELECT 1)",
-                "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",       "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
-                "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a", "SELECT count(s ORDER BY s) FROM t",
+                "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t",    "SELECT 1 ORDER BY string_agg(1, 2)",
+                "SELECT 1 FROM t FULL JOIN computed ON 1",      "SELECT 1 FROM t, computed",                         "SELECT 1 FROM t RIGHT JOIN seen ON 1", "SELECT 1 FROM t NATURAL FULL JOIN computed",
+                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION SELECT 2",              "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",          "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
+                "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a",    "SELECT count(s ORDER BY s) FROM t",
             };
             for (sources) |sql| {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
@@ -397,9 +397,7 @@ test "query: a table in parentheses is answered, joins are unsupported, and mist
             _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{ "SELECT c.y FROM (b AS c) d", "SELECT 1 FROM (nope)", "SELECT 1 FROM (a, b" }, .same);
 
             const joins = [_][]const u8{
-                "SELECT 1 FROM a RIGHT JOIN b ON a.k = b.k", "SELECT 1 FROM a, b RIGHT JOIN a c ON c.k = b.k",                 "SELECT 1 FROM a FULL JOIN b USING(k)",
-                "SELECT 1 FROM a FULL JOIN b ON 0",          "SELECT 1 FROM a RIGHT OUTER JOIN b USING (k)",                   "SELECT 1 FROM a NATURAL RIGHT JOIN b",
-                "SELECT 1 FROM (a JOIN b USING (k)) AS c",   "SELECT 1 FROM a JOIN (b JOIN a c ON c.id = b.k) ON a.id = b.id",
+                "SELECT 1 FROM (a JOIN b USING (k)) AS c", "SELECT 1 FROM a JOIN (b JOIN a c ON c.id = b.k) ON a.id = b.id",
             };
             // sqlite3 answers all of these.
             for (joins) |sql| try testing.expectError(error.Unsupported, opened.db.query(sql));
@@ -444,9 +442,11 @@ test "query: a mistake in the names of joined tables is refused for the reason o
                 try testing.expectError(expected, opened.db.query(sql));
                 if (i < 8 or !is_old) _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{sql}, .same);
             }
-            // Without a mistake, they are only not supported.
+            // Without a mistake, they are answered.
             for ([_][]const u8{ "SELECT * FROM a p RIGHT JOIN a q", "SELECT k FROM a FULL JOIN b USING (k)", "SELECT 1 FROM a NATURAL RIGHT JOIN b JOIN a c ON c.k = b.k" }) |sql| {
-                try testing.expectError(error.Unsupported, opened.db.query(sql));
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(null, outcome.refusal);
+                try testing.expectEqual(0, outcome.rows.len);
             }
         }
     }.run);
@@ -683,6 +683,212 @@ test "query: a LEFT JOIN, USING, or NATURAL is refused only for what sqlite3 com
             // As many tables as there can be.
             const names = try arena.alloc([]const u8, azito.resolve.max_tables - 1);
             for (names, 0..) |*name, i| name.* = try std.fmt.allocPrint(arena, " {s} JOIN a t{d}", .{ if (i % 2 == 0) "NATURAL LEFT" else "NATURAL", i });
+            const most = try std.mem.concat(arena, u8, &.{ "SELECT * FROM a", try std.mem.concat(arena, u8, names) });
+            _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{most}, .any);
+        }
+    }.run);
+}
+
+test "query: RIGHT JOIN and FULL JOIN have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions can have no `RIGHT JOIN`.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            for ([_]struct { usize, []const u8 }{
+                .{ 4, "SELECT * FROM a RIGHT JOIN b ON a.k = b.k" },
+                .{ 6, "SELECT * FROM a FULL JOIN b ON a.k = b.k" },
+                .{ 12, "SELECT * FROM a RIGHT OUTER JOIN b" },
+                .{ 7, "SELECT * FROM a FULL JOIN b ON 0" },
+                .{ 4, "SELECT * FROM a RIGHT JOIN b ON NULL" },
+                .{ 12, "SELECT * FROM a FULL JOIN b ON 1" },
+                .{ 0, "SELECT * FROM a RIGHT JOIN empty ON 1" },
+                .{ 3, "SELECT * FROM empty RIGHT JOIN a ON 1" },
+                .{ 3, "SELECT * FROM a FULL JOIN empty ON 1" },
+                .{ 3, "SELECT * FROM empty FULL JOIN a" },
+                .{ 6, "SELECT * FROM a FULL JOIN b USING(k)" },
+                .{ 6, "SELECT k, a.k, b.k FROM a FULL JOIN b USING(k)" },
+                .{ 2, "SELECT k, typeof(k), a.x, b.y FROM a FULL JOIN b USING (k) WHERE k = 3 OR k = 2" },
+                .{ 4, "SELECT * FROM a RIGHT JOIN b USING (k)" },
+                .{ 4, "SELECT k, a.k, * FROM a RIGHT JOIN b USING (k)" },
+                .{ 4, "SELECT k FROM b RIGHT JOIN a USING (k)" },
+                .{ 7, "SELECT * FROM a FULL JOIN b USING (k) FULL JOIN a c USING (k)" },
+                .{ 6, "SELECT k FROM a RIGHT JOIN b USING (k) FULL JOIN a c USING (k)" },
+                .{ 4, "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a c USING (k)" },
+                .{ 3, "SELECT k, c.id FROM a FULL JOIN b USING (k) JOIN a c USING (k)" },
+                .{ 6, "SELECT k, c.id FROM a FULL JOIN b USING (k) LEFT JOIN a c USING (k)" },
+                .{ 6, "SELECT * FROM a NATURAL FULL JOIN b" },
+                .{ 4, "SELECT * FROM a NATURAL RIGHT JOIN b" },
+                .{ 7, "SELECT * FROM a NATURAL FULL JOIN b NATURAL FULL JOIN a c" },
+                .{ 2, "SELECT a.id, a.k, a.x, b.id FROM a RIGHT JOIN b ON a.k = b.k WHERE a.id IS NULL" },
+                .{ 2, "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k WHERE a.id = 1" },
+                .{ 3, "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k WHERE b.id > 1" },
+                .{ 2, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE a.id > 1" },
+                .{ 3, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE b.id > 1" },
+                .{ 2, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE a.id AND b.id" },
+                .{ 4, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE a.id IS NULL OR b.id IS NULL" },
+                .{ 3, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE coalesce(a.id, b.id) > 2" },
+                .{ 0, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k WHERE 0" },
+                .{ 4, "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k AND a.id = 2" },
+                .{ 6, "SELECT a.id, b.id FROM a RIGHT JOIN b ON b.id = 1" },
+                .{ 4, "SELECT a.id, b.id FROM a RIGHT JOIN b ON x = y" },
+                .{ 3, "SELECT a.id, b.id FROM b RIGHT JOIN a ON x = y" },
+                .{ 6, "SELECT a.rowid, a.id IS NULL, b.rowid, coalesce(x, y) FROM a FULL JOIN b ON a.k = b.k" },
+                .{ 6, "SELECT v, n, x FROM w FULL JOIN a ON v = x" },
+                .{ 6, "SELECT v, n, x FROM a FULL JOIN w ON v = x" },
+                .{ 2, "SELECT a.k = b.k AS n, a.id, b.id FROM a FULL JOIN b ON n" },
+                .{ 2, "SELECT a.id IS 1 AS n, a.id, b.id FROM a RIGHT JOIN b ON n AND a.k = b.k" },
+                .{ 4, "SELECT a.id IS 1 AS n, a.id, b.id FROM a RIGHT JOIN b ON +n AND a.k = b.k" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON a.k = b.k RIGHT JOIN a c ON c.id = b.id + 2" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON a.k = b.k JOIN a c ON c.id = b.id" },
+                .{ 2, "SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON a.k = b.k JOIN a c ON c.id IS a.id" },
+                .{ 4, "SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON a.k = b.k LEFT JOIN a c ON c.id = b.id AND a.id IS NULL" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.k = b.k RIGHT JOIN a c ON c.id = b.id" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.k = b.k FULL JOIN a c ON c.id = b.id WHERE b.id IS NULL" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k FULL JOIN a c ON c.id = b.id" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a CROSS JOIN b ON a.k = b.k AND b.id > 1 RIGHT JOIN a c ON c.id = b.id OR c.id = 3" },
+                .{ 6, "SELECT a.id, b.id, e.a FROM a FULL JOIN b ON a.k = b.k FULL JOIN empty e ON 1" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a FULL JOIN empty e FULL JOIN b ON a.k = b.k RIGHT JOIN a c ON c.id = b.id WHERE e.a IS NULL" },
+                .{ 2, "SELECT a.id, count(*) FROM a RIGHT JOIN b USING (k) GROUP BY a.id" },
+                .{ 1, "SELECT a.id, count(*) FROM a RIGHT JOIN b USING (k) GROUP BY a.id HAVING a.id IS NULL" },
+                .{ 4, "SELECT DISTINCT k FROM a FULL JOIN b USING (k)" },
+                .{ 2, "SELECT DISTINCT a.k FROM a RIGHT JOIN b ON a.k = b.k" },
+                .{ 3, "SELECT k FROM a FULL JOIN b USING (k) WHERE k IN (1, 2, 5)" },
+                .{ 4, "SELECT x FROM a FULL JOIN c USING (x)" },
+                .{ 2, "SELECT x FROM a FULL JOIN c USING (x) WHERE x = 'S' OR x = 'Q'" },
+                .{ 1, "SELECT x FROM c FULL JOIN a USING (x) WHERE x = 'S' OR x = 'Q'" },
+                .{ 4, "SELECT x, count(*) FROM a FULL JOIN c USING (x) GROUP BY x" },
+                .{ 4, "SELECT x COLLATE binary, max(z) FROM a FULL JOIN c USING (x) GROUP BY x" },
+                .{ 4, "SELECT x = 'q', x > 'Q', x LIKE 'q', x IN ('q'), x IN ('a', 'b', 'q'), x BETWEEN 'Q' AND 'q', CASE x WHEN 'q' THEN 1 END, max(x, 'Z') FROM a FULL JOIN c USING (x)" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined.db", opened.db, &.{case[1]}, .any));
+            }
+            // These leave only one possible order, or read the tables in the written one.
+            for ([_]struct { usize, []const u8 }{
+                .{ 6, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k ORDER BY a.id, b.id" },
+                .{ 6, "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k ORDER BY a.id DESC, b.id DESC" },
+                .{ 4, "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k ORDER BY b.id DESC, a.id" },
+                .{ 2, "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k ORDER BY a.id, b.id LIMIT 2 OFFSET 1" },
+                .{ 6, "SELECT k, a.id, b.id FROM a FULL JOIN b USING (k) ORDER BY k NULLS LAST, a.id, b.id" },
+                .{ 3, "SELECT DISTINCT k FROM a FULL JOIN b USING (k) ORDER BY k DESC LIMIT 3" },
+                .{ 4, "SELECT x, a.id, c.z FROM a FULL JOIN c USING (x) ORDER BY x, c.z" },
+                .{ 4, "SELECT k, count(*) FROM a FULL JOIN b USING (k) GROUP BY k ORDER BY k DESC" },
+                .{ 6, "SELECT a.id, b.id FROM a NOT INDEXED FULL JOIN b NOT INDEXED ON +(a.k = b.k)" },
+                .{ 3, "SELECT a.id, b.id, c.id FROM a RIGHT JOIN b NOT INDEXED ON +(a.k = b.k) RIGHT JOIN a c NOT INDEXED ON +(c.id = b.id + 2)" },
+                .{ 3, "SELECT a.id, b.id FROM a NOT INDEXED FULL JOIN b NOT INDEXED ON +(a.k = b.k) LIMIT 3 OFFSET 2" },
+                .{ 1, "SELECT group_concat(coalesce(x, '-') || coalesce(y, '-')), x FROM a NOT INDEXED FULL JOIN b NOT INDEXED ON +(a.k = b.k)" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined.db", opened.db, &.{case[1]}, .same));
+            }
+            // A shared column can have values of another type than that of the first table, and equal ones can look different.
+            try create(arena, space, sqlite3, "mixed.db",
+                \\CREATE TABLE p(i INTEGER PRIMARY KEY, k, s TEXT COLLATE nocase);
+                \\INSERT INTO p VALUES (1, 1, 'a'), (2, 1.0, 'A'), (3, '1', 'b'), (4, 2, 'B');
+                \\CREATE TABLE q(j INTEGER PRIMARY KEY, k, s TEXT);
+                \\INSERT INTO q VALUES (1, 5.0, 'C'), (2, 5, 'c'), (3, 2, 'b'), (4, 7, 'C');
+                \\CREATE TABLE words(k TEXT);
+                \\INSERT INTO words VALUES ('x'), ('1');
+                \\CREATE TABLE whole(k INT);
+                \\INSERT INTO whole VALUES (1), (2), (3);
+                \\CREATE TABLE reals(k REAL);
+                \\INSERT INTO reals VALUES (4), (2);
+            );
+            var mixed: Opened = undefined;
+            try mixed.init(space, "mixed.db");
+            defer mixed.deinit();
+            for ([_][]const u8{ "k", "+k", "x.k", "s", "s COLLATE binary" }) |column| for ([_][]const u8{ "max(x.i)", "min(y.j)", "max(y.j)", "count(*)" }) |call| {
+                const shared: []const u8 = if (std.mem.startsWith(u8, column, "s")) "s" else "k";
+                const sql = try std.fmt.allocPrint(arena, "SELECT {s}, {s} FROM p x NOT INDEXED FULL JOIN q y NOT INDEXED USING ({s}) GROUP BY {s}", .{ column, call, shared, shared });
+                _ = try compare(arena, space, sqlite3, "mixed.db", mixed.db, &.{sql}, .same);
+            };
+            const tables = [_][]const u8{ "words", "whole", "reals" };
+            for (tables) |left| for (tables) |right| for ([_][]const u8{ "IN (1, 2, 3)", "IN ('1', '2', 'x')", "NOT IN (1, 2, 3)", "IN (1, 2)", "IN (1, NULL, 2)", "= '1'", "BETWEEN 1 AND '3'" }) |condition| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT k, typeof(k), k {s} FROM {s} FULL JOIN {s} x USING (k)", .{ condition, left, right });
+                _ = try compare(arena, space, sqlite3, "mixed.db", mixed.db, &.{sql}, .any);
+            };
+        }
+    }.run);
+}
+
+test "query: a RIGHT JOIN or FULL JOIN is refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const failing = "abs(-9223372036854775808)";
+            for ([_]struct { ?Error, []const []const u8 }{
+                .{ error.IntegerOverflow, &.{
+                    "SELECT b.id FROM a RIGHT JOIN b ON " ++ failing,
+                    "SELECT b.id FROM a RIGHT JOIN b ON " ++ failing ++ " OR 1",
+                    "SELECT b.id FROM a FULL JOIN b ON " ++ failing,
+                    "SELECT 1 FROM a RIGHT JOIN empty ON 1 WHERE " ++ failing,
+                    "SELECT b.id FROM empty e JOIN a ON " ++ failing ++ " RIGHT JOIN b ON 1 WHERE e.a = 1",
+                    "SELECT b.id FROM a JOIN a d ON " ++ failing ++ " RIGHT JOIN b ON 1",
+                    "SELECT b.id FROM empty e RIGHT JOIN b ON 1 JOIN empty f ON " ++ failing,
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 WHERE coalesce(a.id, abs(-9223372036854775808 + 0 * b.id))",
+                    "SELECT e.a FROM a RIGHT JOIN empty e ON 1 WHERE coalesce(a.id, abs(-9223372036854775808 + 0 * coalesce(a.id, 0)))",
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 RIGHT JOIN a c ON 1 WHERE coalesce(b.id, 1) AND coalesce(a.id, abs(-9223372036854775808 + 0 * c.id))",
+                    "SELECT coalesce(a.id, abs(-9223372036854775808 + 0 * b.id)) FROM a RIGHT JOIN b ON a.k = b.k",
+                    "SELECT sum(k + 9223372036854775804) FROM a FULL JOIN b USING (k)",
+                } },
+                .{ error.HexTooBig, &.{
+                    "SELECT b.id FROM a RIGHT JOIN b ON 0x10000000000000000 OR 1",
+                } },
+                .{ error.AmbiguousColumn, &.{
+                    "SELECT 1 FROM a FULL JOIN b USING (id) FULL JOIN b c USING (k)",
+                    "SELECT k FROM a FULL JOIN b ON 1",
+                    "SELECT id FROM a RIGHT JOIN b USING (k)",
+                    "SELECT rowid FROM a FULL JOIN b USING (k)",
+                } },
+                .{ error.UnknownJoinColumn, &.{
+                    "SELECT 1 FROM a FULL JOIN b USING (nope)",
+                    "SELECT 1 FROM a RIGHT JOIN b USING (x)",
+                } },
+                .{ error.TableNotJoinedYet, &.{
+                    "SELECT 1 FROM a JOIN b ON c.id RIGHT JOIN a c ON 1",
+                } },
+                .{ error.MisusedAggregate, &.{
+                    "SELECT 1 FROM a FULL JOIN b ON count(*)",
+                } },
+                .{ error.UnknownCollation, &.{
+                    "SELECT 1 FROM a RIGHT JOIN b ON x = y COLLATE nope",
+                } },
+                .{ error.DatatypeMismatch, &.{
+                    "SELECT 1 FROM a RIGHT JOIN b ON 1 LIMIT 'x'",
+                } },
+                .{ null, &.{
+                    "SELECT b.id FROM a RIGHT JOIN b ON " ++ failing ++ " IN ()",
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 OR " ++ failing,
+                    "SELECT b.id FROM a RIGHT JOIN b ON 0.0 AND " ++ failing,
+                    "SELECT b.id FROM empty RIGHT JOIN b ON " ++ failing,
+                    "SELECT b.id FROM empty FULL JOIN b ON " ++ failing,
+                    "SELECT b.id FROM a JOIN b ON 0x10000000000000000 OR 1 RIGHT JOIN w",
+                    "SELECT 1 FROM a RIGHT JOIN b ON " ++ failing ++ " WHERE 0",
+                    "SELECT b.id FROM empty e JOIN a ON " ++ failing ++ " RIGHT JOIN b ON 1",
+                    "SELECT 1 FROM empty e RIGHT JOIN empty f ON 1 JOIN a ON " ++ failing,
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 WHERE coalesce(a.id, 1)",
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 WHERE b.id > 9 AND coalesce(a.id, abs(-9223372036854775808 + 0 * b.id))",
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 JOIN a c ON coalesce(a.id, abs(-9223372036854775808 + 0 * b.id))",
+                    "SELECT b.id FROM a RIGHT JOIN b ON 1 RIGHT JOIN a c ON coalesce(b.id, abs(-9223372036854775808 + 0 * c.id))",
+                    "SELECT coalesce(a.id, abs(-9223372036854775808 + 0 * b.id)) FROM a RIGHT JOIN b ON 1",
+                } },
+            }) |case| for (case[1]) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(case[0], (try answer(arena, opened.db, sql)).refusal);
+                _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{sql}, .any);
+            };
+            // As many tables as there can be.
+            const names = try arena.alloc([]const u8, azito.resolve.max_tables - 1);
+            for (names, 0..) |*name, i| name.* = try std.fmt.allocPrint(arena, " NATURAL {s} JOIN a t{d}", .{ if (i % 2 == 0) "FULL" else "RIGHT", i });
             const most = try std.mem.concat(arena, u8, &.{ "SELECT * FROM a", try std.mem.concat(arena, u8, names) });
             _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{most}, .any);
         }
@@ -2051,6 +2257,7 @@ test "query: the joins of every seed have the answers of sqlite3" {
             try testing.expect(seen.refused_later > seeds.count / 2);
             try testing.expect(seen.of_three_tables > 5 * seeds.count);
             try testing.expect(seen.left_longer > 2 * seeds.count);
+            try testing.expect(seen.right_longer > 2 * seeds.count);
             try testing.expect(seen.shared_with_rows > 2 * seeds.count);
             try testing.expect(seen.limited_with_rows > seeds.count);
             try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
@@ -2106,6 +2313,8 @@ const SeenAnswers = struct {
     of_three_tables: usize = 0,
     /// How many of `with_rows` have more rows than with a `JOIN` in the place of each `LEFT JOIN`.
     left_longer: usize = 0,
+    /// How many of `with_rows` have a `RIGHT` or `FULL JOIN`, and more rows than without the rows that never matched.
+    right_longer: usize = 0,
     /// How many of `with_rows` have a `USING` or a `NATURAL JOIN`.
     shared_with_rows: usize = 0,
 };
@@ -2162,6 +2371,11 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         if (query.has_left_join and outcome.rows.len > 0 and outcome.refusal == null) {
             const without = try std.mem.replaceOwned(u8, arena, query.sql, " LEFT JOIN ", " JOIN ");
             if ((try answer(arena, opened.db, without)).rows.len < outcome.rows.len) seen.left_longer += 1;
+        }
+        if (query.has_right_join and outcome.rows.len > 0 and outcome.refusal == null) {
+            const without_right = try std.mem.replaceOwned(u8, arena, query.sql, " RIGHT JOIN ", " JOIN ");
+            const without = try std.mem.replaceOwned(u8, arena, without_right, " FULL JOIN ", " LEFT JOIN ");
+            if ((try answer(arena, opened.db, without)).rows.len < outcome.rows.len) seen.right_longer += 1;
         }
         if (query.has_limit and outcome.rows.len > 0 and outcome.refusal == null) seen.limited_with_rows += 1;
         if (query.is_ordered and outcome.rows.len > 1 and outcome.refusal == null) {

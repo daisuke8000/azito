@@ -21,6 +21,11 @@
 //! values of that table are NULL, also the rowid. The `WHERE` is computed after that. `conditions.zig` tells when such a join is the same as one
 //! without the `LEFT`. Only then can the `WHERE` limit which rows of its table are read. Otherwise, only its `ON` can.
 //!
+//! The `ON` of a `RIGHT JOIN` leaves out no row of its own table. Those that matched no row of the tables before it are given after all other rows,
+//! with NULLs in the place of those tables. For this, its table is read once more. A `FULL JOIN` does that and what a `LEFT JOIN` does. If a `USING`
+//! or a `NATURAL JOIN` shares a column, the name alone has the value of the side that has a row. If there is such a join, and `conditions.zig` does not
+//! find that it is the same as another one, all rows of each table are read, whatever the conditions say about the rowids.
+//!
 //! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
 //! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
 //! are not computed for a row that is already known not to be one of them. If the first term is the
@@ -54,7 +59,7 @@
 //! is read.
 //!
 //! If a column of the result is a term of the `GROUP BY` too, it has the value of the first row of the group, also beside a
-//! `min` or `max`, unless it is only the name of a column of a table.
+//! `min` or `max`, unless it is only the name of a column of one table.
 //!
 //! A `HAVING` is computed for each group. But those of its conditions that only compare terms of the `GROUP BY` count as part
 //! of the `WHERE`, so they leave out rows before there are groups. `having.zig` tells which ones these are.
@@ -64,7 +69,7 @@
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: `RIGHT` and `FULL JOIN`, `INDEXED BY`, tables that `Database.table` refuses so, files
+//! These are refused with `error.Unsupported`: joins in parentheses, `INDEXED BY`, tables that `Database.table` refuses so, files
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
@@ -76,7 +81,7 @@
 //! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
 //! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in eight ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in nine ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -105,6 +110,8 @@
 //!   all that depends on it, and a condition can be computed for rows for which it is not computed here, or the other way round.
 //! * sqlite3 leaves out a `LEFT JOIN` if nothing but its `ON` uses its table, and there is a `DISTINCT` or the `ON` uses a unique index or the
 //!   rowid to find at most one row. Then its `ON` is not computed, and here it can be refused.
+//! * Beside a `RIGHT` or `FULL JOIN`, sqlite3 looks for rowids too. Then it computes the value that the rowid is compared with before it reads the
+//!   table, and can refuse it even if the table has no rows. Here it is computed for each row, like any other condition.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
@@ -222,10 +229,6 @@ pub const Plan = struct {
             if (table.definition.hasGenerated()) return error.Unsupported;
             // sqlite3 refuses the statement if it cannot use the index, and that is not known here.
             if (table.index == .only) return error.Unsupported;
-            switch (table.join) {
-                .inner, .cross, .left => {},
-                .right, .full => return error.Unsupported,
-            }
         }
 
         const is_grouped = query.group_by.len > 0;
@@ -249,7 +252,7 @@ pub const Plan = struct {
             for (divided.moved) |condition| try conditions.add(arena, condition);
             break :having divided.rest;
         } else null;
-        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, conditions.list.items, conditions.are_left_joined);
+        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions);
         const condition_value_count = preparer.columns.items.len;
         const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
         const group_value_count = preparer.columns.items.len;
@@ -275,7 +278,8 @@ pub const Plan = struct {
         const distinct_value_count = preparer.columns.items.len;
 
         const order_by = query.order_by;
-        const has_table_order = !is_aggregated and hasTableOrder(query);
+        // A `RIGHT JOIN` gives the rows that never matched after all others.
+        const has_table_order = !is_aggregated and conditions.last_right == null and hasTableOrder(query);
         const is_sorted = order_by.len > 0 and if (grouping) |*one|
             !one.is_ordered
         else
@@ -356,13 +360,15 @@ pub const Plan = struct {
     }
 
     /// For each column of the result, the term of the `GROUP BY` that sqlite3 takes its value from, if there is one. It does not
-    /// do so for a column of the table.
+    /// do so for a column of a table. One that a `FULL JOIN` makes of several is an expression.
     fn columnKeys(arena: Allocator, query: *const resolve.Query) Allocator.Error![]const ?usize {
         const keys = try arena.alloc(?usize, query.columns.len);
         @memset(keys, null);
         for (query.group_columns, 0..) |found, index| {
             const column = found orelse continue;
-            if (keys[column] == null and resolve.withoutCollate(&query.columns[column].expression).* != .name) keys[column] = index;
+            if (keys[column] != null) continue;
+            const inner = resolve.withoutCollate(&query.columns[column].expression);
+            if (inner.* != .name or inner.name == .merged) keys[column] = index;
         }
         return keys;
     }
@@ -1070,7 +1076,7 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t FULL JOIN t AS u",                  "SELECT 1 FROM t JOIN u",
+            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t FULL JOIN u",                       "SELECT 1 FROM t JOIN u",
             "SELECT (SELECT 1)",                            "SELECT 1 UNION SELECT 2",                  "SELECT a FROM u",                                   "SELECT 1 FROM sqlite_schema",
             "INSERT INTO t VALUES (1)",                     "SELECT a -> 1 FROM t",                     "SELECT a FROM t WHERE @a",                          "SELECT json_group_array(a) FROM t",
             "SELECT json_group_array(a) FROM t GROUP BY a", "SELECT group_concat(a ORDER BY a) FROM t", "SELECT group_concat(a, 1) FILTER (WHERE a) FROM t", "SELECT count(*) OVER () FROM t",
@@ -2124,6 +2130,97 @@ test "query: failed reads and running out of memory in a LEFT JOIN are reported 
         const file = try fault.wrap(try fixture.mem.open());
         defer file.close();
         try testing.expectError(error.InputOutput, readLeftJoined(testing.allocator, WatchedLock.wrap(file)));
+    }
+}
+
+test "query: a RIGHT JOIN gives the rows that never matched after all others" {
+    var fixture: Fixture = undefined;
+    // 1, 2, and NULL. Then 2, 1, 2, and 3.
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x01\x02", "\x02\x00" } } },
+        .{ .sql = "CREATE TABLE u(a, r REAL DEFAULT 5)", .node = .{ .rows = &.{ "\x02\x01\x02", "\x02\x09", "\x02\x01\x02", "\x02\x01\x03" } } },
+        .{ .sql = "CREATE TABLE v(a)" },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const two: Value = .{ .integer = 2 };
+    const three: Value = .{ .integer = 3 };
+    const four: Value = .{ .integer = 4 };
+    const matched = [_][]const Value{ &.{ one, two }, &.{ two, one }, &.{ two, three } };
+    const right = matched ++ [_][]const Value{&.{ .null, four }};
+    const full = matched ++ [_][]const Value{ &.{ three, .null }, &.{ .null, four } };
+    const ids = "SELECT t.rowid, u.rowid FROM t ";
+    for ([_][]const u8{ "RIGHT JOIN u ON t.a = u.a", "RIGHT JOIN u USING (a)", "NATURAL RIGHT JOIN u WHERE u.rowid > 0", "FULL JOIN u USING (a) WHERE u.rowid > 0" }) |join| {
+        const sql = try std.mem.concat(testing.allocator, u8, &.{ ids, join });
+        defer testing.allocator.free(sql);
+        try expectRows(&right, db, sql);
+    }
+    try expectRows(&full, db, ids ++ "FULL JOIN u ON t.a = u.a");
+    // The `WHERE` sees the rows of NULLs too.
+    try expectRows(right[3..], db, ids ++ "RIGHT JOIN u USING (a) WHERE t.rowid IS NULL");
+    try expectRows(&matched, db, ids ++ "FULL JOIN u USING (a) WHERE t.rowid + u.rowid");
+    try expectRows(full[3..], db, ids ++ "FULL JOIN u USING (a) WHERE coalesce(t.rowid, 0) <> coalesce(u.rowid, 0) AND t.a || u.a IS NULL");
+    // Neither the rowids nor the order of the first table give the order of the answer.
+    try expectRows(&.{ &.{ .null, four }, &.{ one, two }, &.{ two, one }, &.{ two, three } }, db, ids ++ "RIGHT JOIN u USING (a) ORDER BY t.rowid, u.rowid");
+    try expectRows(&.{ &.{ .null, one }, &.{ .null, two }, &.{ .null, three }, &.{ .null, four } }, db, ids ++ "RIGHT JOIN u ON 0");
+    // The value of a shared column is that of the side that has a row.
+    try expectRows(&.{ &.{ one, one }, &.{ two, two }, &.{ two, two }, &.{ .null, .null }, &.{ three, .null } }, db, "SELECT a, t.a FROM t FULL JOIN u USING (a)");
+    // Empty tables.
+    try expectRows(&.{ &.{ one, .null }, &.{ two, .null }, &.{ three, .null } }, db, "SELECT t.rowid, v.rowid FROM v RIGHT JOIN t ON v.a = t.a");
+    try expectRows(&.{}, db, "SELECT 1 FROM t RIGHT JOIN v");
+    try expectRows(&.{&.{three}}, db, "SELECT count(*) FROM t FULL JOIN v");
+    // A row that is given for one join can match in a later one.
+    try expectRows(&.{ &.{ one, two, one }, &.{ .null, one, two }, &.{ .null, three, two }, &.{ .null, .null, three } }, db, "SELECT t.rowid, u.rowid, y.rowid FROM t RIGHT JOIN u ON t.a = u.a AND t.a = 1 RIGHT JOIN t y ON y.a = u.a");
+    try expectRows(&.{ &.{ one, two, .null }, &.{ .null, four, one } }, db, "SELECT t.rowid, u.rowid, y.rowid FROM t RIGHT JOIN u USING (a) LEFT JOIN t y ON t.rowid IS NULL AND y.rowid = 1 WHERE u.rowid IN (2, 4)");
+    try expectRows(&.{&.{ .{ .integer = 5 }, four, four }}, db, "SELECT count(*), count(u.rowid), count(t.rowid) FROM t FULL JOIN u USING (a) WHERE 1 OR t.a");
+    try expectRows(&.{&.{ .null, four }}, db, ids ++ "RIGHT JOIN u USING (a) LIMIT 1 OFFSET 3");
+}
+
+test "query: a few small tables cannot use up the memory with a FULL JOIN" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08", "\x02\x00" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{ .max_held = 64 * 1024 });
+    defer db.close();
+    const from = " FROM t FULL JOIN t b ON 1 FULL JOIN t c ON 1 FULL JOIN t d ON 1 FULL JOIN t e ON 1 FULL JOIN t f ON 1 FULL JOIN t g ON 1 FULL JOIN t h ON 1";
+    try expectRows(&.{&.{.{ .integer = 6561 }}}, db, "SELECT count(*)" ++ from);
+    try expectFailure(error.TooBig, db, "SELECT t.a" ++ from ++ " ORDER BY h.a");
+}
+
+fn readRightJoined(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    for ([_]struct { []const u8, []const ?[]const u8 }{
+        .{ "SELECT t.s || u.s FROM t RIGHT JOIN u ON t.s || '' < u.s COLLATE nocase WHERE u.s || coalesce(t.s, '') IS NOT 'dc'", &.{ "Ab", "AC", "Ad" } },
+        .{ "SELECT s FROM t FULL JOIN u USING (s) FULL JOIN u y USING (s) WHERE coalesce(t.s, 'x') || s <> 'xb' ORDER BY s || 'x'", &.{ "A", "C", "c", "d" } },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |expected| {
+            const value = (try rows.next()).?[0];
+            if (expected) |text| try testing.expectEqualStrings(text, value.text.bytes) else try testing.expectEqual(.null, value);
+        }
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: failed reads and running out of memory in a RIGHT or FULL JOIN are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0fA", "\x02\x0fc" } } },
+        .{ .sql = "CREATE TABLE u(s)", .node = .{ .rows = &.{ "\x02\x0fb", "\x02\x0fC", "\x02\x0fd" } } },
+    });
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readRightJoined, .{WatchedLock.wrap(fixture.file)});
+    // The header, page 1, and for the first statement the header again, page 2, and page 3.
+    for (1..6) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        try testing.expectError(error.InputOutput, readRightJoined(testing.allocator, WatchedLock.wrap(file)));
     }
 }
 

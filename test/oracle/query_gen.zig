@@ -29,9 +29,12 @@
 //!
 //! The statements on two or three tables are made on their own, by `generateJoins`. Their tables are small, because the number of rows grows with each
 //! table. sqlite3 chooses which table it reads first. Where the answer depends on the order of the rows, as in the cases above, the statement has only
-//! `CROSS JOIN`s and `LEFT JOIN`s, which sqlite3 keeps in the order in which they are written, besides the `NOT INDEXED` and the `+` before each
-//! condition. But sqlite3 takes a `LEFT JOIN` for an ordinary one if another condition leaves out its row of NULLs. So beside a `LEFT JOIN`, such
+//! `CROSS JOIN`s and outer joins, which sqlite3 keeps in the order in which they are written, besides the `NOT INDEXED` and the `+` before each
+//! condition. But sqlite3 takes an outer join for an ordinary one if another condition leaves out its rows of NULLs. So beside an outer join, such
 //! a statement has an `IS TRUE` after each of the other conditions, which sqlite3 does not look into.
+//!
+//! If there is a `RIGHT` or `FULL JOIN`, no `ON` can use a table that comes later, and a column that is shared with a third table has to be shared by
+//! the first two already. A few statements break the second rule, and are refused.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -69,6 +72,8 @@ pub const Query = struct {
     /// How many tables it joins.
     table_count: usize = 1,
     has_left_join: bool = false,
+    /// Whether there is a `RIGHT` or `FULL JOIN` in it.
+    has_right_join: bool = false,
     /// Whether there is a `USING` or a `NATURAL JOIN` in it.
     has_shared_columns: bool = false,
 };
@@ -774,7 +779,7 @@ const Builder = struct {
             table: *const Table,
             name: []const u8,
             /// How it is joined with the tables before it. The first one has none of this.
-            is_left: bool = false,
+            outer: enum { none, left, right, full } = .none,
             match: enum { none, on, using, natural } = .none,
             /// The columns that it shares with the tables before it. A `*` leaves these out.
             shared: []const []const u8 = &.{},
@@ -784,11 +789,20 @@ const Builder = struct {
         const joined = try self.arena.alloc(Joined, if (mistake == .later) 3 else 2 + self.below(2));
         const bad_place = if (mistake == .condition) self.below(joined.len) else null;
         var has_left_join = false;
+        var has_right_join = false;
         var has_shared_columns = false;
         for (joined, 0..) |*one, i| {
             one.* = .{ .table = &tables[self.below(tables.len)], .name = ([_][]const u8{ "x", "y", "\"z z\"" })[i] };
             if (i == 0) continue;
-            one.is_left = self.chance(1, 3) or (mistake == .later and i == 1);
+            one.outer = switch (self.below(if (mistake == .later and i == 1) 4 else 8)) {
+                0, 1 => .left,
+                2 => .right,
+                3 => .full,
+                else => .none,
+            };
+            const has_outer_join = has_left_join or has_right_join;
+            has_left_join = has_left_join or one.outer == .left;
+            has_right_join = has_right_join or one.outer == .right or one.outer == .full;
             one.match = switch (self.below(8)) {
                 0...2 => .on,
                 3, 4 => .using,
@@ -798,12 +812,18 @@ const Builder = struct {
             if (i == bad_place or (mistake == .later and i == 1)) one.match = .on;
             if (mistake == .shared) one.match = .using;
             // If a column is first in a table that can have a row of NULLs, this would make the join of that one an ordinary one.
-            if (one.match == .natural and is_pinned and has_left_join and !one.is_left) one.match = .using;
+            if (one.match == .natural and is_pinned and has_outer_join and one.outer == .none) one.match = .using;
+            // Without this, most statements would be refused, because both tables before this one have the column.
+            const is_shared_before = i == 1 or if (one.match == .natural) joined[1].match == .natural else joined[1].shared.len > 0;
+            const keeps_shared = has_right_join and i == 2 and !self.chance(1, 8);
+            if (keeps_shared and !is_shared_before and (one.match == .using or one.match == .natural) and mistake != .shared) one.match = .on;
             var shared: std.ArrayList([]const u8) = .empty;
             switch (one.match) {
                 .none, .on => {},
                 // The first table has all of these.
-                .using => {
+                .using => if (keeps_shared and is_shared_before) {
+                    try shared.append(self.arena, self.pick(joined[1].shared));
+                } else {
                     const first = if (self.chance(1, 2)) 0 else self.below(required_columns.len);
                     try shared.append(self.arena, required_columns[first]);
                     if (self.chance(1, 4)) try shared.append(self.arena, required_columns[(first + 1) % required_columns.len]);
@@ -816,7 +836,6 @@ const Builder = struct {
                 },
             }
             one.shared = shared.items;
-            has_left_join = has_left_join or one.is_left;
             has_shared_columns = has_shared_columns or shared.items.len > 0;
         }
         var names: std.ArrayList([]const u8) = .empty;
@@ -900,17 +919,20 @@ const Builder = struct {
         self.expressions.can_fail = false;
         try names.appendSlice(self.arena, aliases.items);
         self.expressions.columns = names.items;
-        // How a condition that does not belong to a `LEFT JOIN` is kept from changing how the tables are read.
-        const pin: Pin = if (!is_pinned) .none else if (has_left_join) .truth else .sign;
+        // How a condition that does not belong to an outer join is kept from changing how the tables are read.
+        const pin: Pin = if (!is_pinned) .none else if (has_left_join or has_right_join) .truth else .sign;
         try out.writeAll(" FROM ");
         for (joined, 0..) |one, i| {
             if (one.match == .natural) try out.writeAll(" NATURAL");
-            if (i > 0) try out.writeAll(if (one.is_left)
-                " LEFT JOIN "
-            else if (is_pinned)
-                " CROSS JOIN "
-            else
-                self.pick(if (one.match == .natural) &.{ " JOIN ", " INNER JOIN ", " CROSS JOIN " } else &.{ ", ", " JOIN ", " INNER JOIN ", " CROSS JOIN " }));
+            if (i > 0) try out.writeAll(switch (one.outer) {
+                .left => " LEFT JOIN ",
+                .right => " RIGHT JOIN ",
+                .full => " FULL JOIN ",
+                .none => if (is_pinned)
+                    " CROSS JOIN "
+                else
+                    self.pick(if (one.match == .natural) &.{ " JOIN ", " INNER JOIN ", " CROSS JOIN " } else &.{ ", ", " JOIN ", " INNER JOIN ", " CROSS JOIN " }),
+            });
             try out.print("{s}{s}{s}", .{ one.table.name, self.pick(&.{ " ", " AS " }), one.name });
             if (is_pinned or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
             if (one.match == .using) {
@@ -919,16 +941,18 @@ const Builder = struct {
             }
             if (one.match == .on) {
                 try out.writeAll(" ON ");
-                if (one.is_left and mistake == .later and i == 1) try out.print("{s} IS NOT {s} AND ", .{ names.items[0], try self.format("{s}.k", .{joined[2].name}) });
-                // What an `ON` names can be joined later, but not with a `LEFT JOIN`. There, the name of a column of the result can be alone.
-                const known = if (one.is_left) names.items[0..one.name_count] else names.items;
+                if (mistake == .later and i == 1) try out.print("{s} IS NOT {s} AND ", .{ names.items[0], try self.format("{s}.k", .{joined[2].name}) });
+                // What an `ON` names can be joined later, but not with an outer join. There, the name of a column of the result can be alone.
+                const is_outer = one.outer != .none;
+                const known = if (is_outer or has_right_join) names.items[0..one.name_count] else names.items;
                 self.expressions.columns = known;
                 defer self.expressions.columns = names.items;
-                const known_aliases: []const []const u8 = if (one.is_left and is_pinned) &.{} else aliases.items;
+                // Beside another condition, such a name cannot stand for a later table, and that would be a second mistake.
+                const known_aliases: []const []const u8 = if ((is_outer or has_right_join) and (is_pinned or mistake != .none)) &.{} else aliases.items;
                 for (0..if (self.chance(1, 5)) 2 else 1) |j| {
                     if (j > 0) try out.writeAll(" AND ");
                     if (i == bad_place and j == 0) try out.print("({s}) AND ", .{self.pick(&bad_join_parts)});
-                    try self.joinCondition(out, known, known_aliases, literals.items, if (one.is_left and is_pinned) .sign else pin);
+                    try self.joinCondition(out, known, known_aliases, literals.items, if (is_outer and is_pinned) .sign else pin);
                 }
             }
         }
@@ -969,6 +993,7 @@ const Builder = struct {
             .is_grouped = kind == .groups,
             .table_count = joined.len,
             .has_left_join = has_left_join,
+            .has_right_join = has_right_join,
             .has_shared_columns = has_shared_columns,
         };
     }
