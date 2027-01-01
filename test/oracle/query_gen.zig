@@ -25,6 +25,10 @@
 //! The same goes for a `GROUP BY`. sqlite3 can get the groups from a `WITHOUT ROWID` table in the order of its primary key, or its reverse, so there
 //! each name in a `GROUP BY` has a `+` before it. An `ORDER BY` ends with the terms of the `GROUP BY`, because no two groups are equal in all of them.
 //!
+//! If several rows have the result of a `min` or `max`, sqlite3 promises only that the values come from one of them. `open_row.zig` tells when that
+//! matters. But whether a statement is refused may not depend on it. So if something is refused for the values of a row, it is inside an aggregate
+//! function or a term of the `GROUP BY`, which are computed for every row, or what is around it has no column outside of these functions.
+//!
 //! Some statements have one more condition, which lets only one rowid, some, or a range of them through.
 //!
 //! The statements on two or three tables are made on their own, by `generateJoins`. Their tables are small, because the number of rows grows with each
@@ -35,6 +39,11 @@
 //!
 //! If there is a `RIGHT` or `FULL JOIN`, no `ON` can use a table that comes later, and a column that is shared with a third table has to be shared by
 //! the first two already. A few statements break the second rule, and are refused.
+//!
+//! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
+//! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
+//! together with the mistakes in its `ON`, and it can take a `FULL JOIN` for a `LEFT JOIN`. So if there is a mistake in the `ON` of an outer join, a
+//! column of its table is in the result.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -191,6 +200,9 @@ const bad_join_parts = [_][]const u8{
 /// What `Expressions.overflows` and `Expressions.bad_escapes` are, but with names that only one table has.
 const join_overflows = [_][]const u8{ "abs(-9223372036854775808)", "abs(-9223372036854775808 + 0 * length(x.k))", "abs(-9223372036854775808 + 0 * coalesce(length(y.a), 1))" };
 const join_bad_escapes = [_][]const u8{ "'a' LIKE 'a' ESCAPE 'ab'", "x.a LIKE y.b ESCAPE ''" };
+/// These are for what is computed once for each group. With only constants, sqlite3 would compute them before the first row, or for each row.
+const group_overflows = [_][]const u8{"abs(-9223372036854775808 + 0 * count(*))"};
+const group_bad_escapes = [_][]const u8{"'a' LIKE 'a' ESCAPE ('ab' || count(*))"};
 /// sqlite3 refuses these in a `USING`.
 const bad_shared_columns = [_][]const u8{ "nope", "k, nope", "rowid", "nope, a" };
 
@@ -464,8 +476,29 @@ const Builder = struct {
                 try out.print("({s}{s}{s}", .{ name, self.pick(&comparisons), self.pick(literals) });
                 try out.print(" OR {s}{s}{s})", .{ self.pick(names), self.pick(&comparisons), self.pick(literals) });
             },
-            else => try out.print("({s})", .{try self.expressions.source()}),
+            else => try self.expressionCondition(out),
         }
+    }
+
+    /// Writes an expression as a condition. If it can have a collation that does not exist, sqlite3 cannot use it to look for rows.
+    fn expressionCondition(self: *Builder, out: *Io.Writer) !void {
+        try out.print("{s}({s})", .{ if (self.expressions.trouble == .collation) "+" else "", try self.expressions.source() });
+    }
+
+    /// Makes an expression for the result of a statement with the aggregate functions `calls`. `mixed` has columns outside of these too.
+    fn expressionOfGroup(self: *Builder, calls: []const []const u8, mixed: []const []const u8) ![]const u8 {
+        const before = self.expressions;
+        defer self.expressions = before;
+        self.useGroup(calls, mixed);
+        return self.expressions.source();
+    }
+
+    /// Lets the next expressions be about `mixed`. But if something in them can be refused when it is computed, they are only about `calls`. The
+    /// other values come from one row, and sqlite3 does not always promise which one.
+    fn useGroup(self: *Builder, calls: []const []const u8, mixed: []const []const u8) void {
+        const can_be_refused = self.expressions.trouble == .computed;
+        self.expressions.columns = if (can_be_refused) calls else mixed;
+        if (can_be_refused) self.expressions.failures = if (self.expressions.can_fail) &group_overflows else &group_bad_escapes;
     }
 
     /// Makes a condition in one of the forms that limit the rowid.
@@ -560,10 +593,7 @@ const Builder = struct {
             } else switch (self.below(5)) {
                 0, 1 => try out.writeAll(self.pick(calls)),
                 2, 3 => try out.writeAll(self.pick(names.items)),
-                else => {
-                    self.expressions.columns = mixed.items;
-                    try out.writeAll(try self.expressions.source());
-                },
+                else => try out.writeAll(try self.expressionOfGroup(calls, mixed.items)),
             }
         }
         try out.print(" FROM {s} NOT INDEXED", .{from.name});
@@ -593,10 +623,8 @@ const Builder = struct {
         }
         var having: ?[]const u8 = null;
         if (misuse == .none and self.chance(1, 4)) {
-            self.expressions.columns = mixed.items;
-            having = try self.havingCondition(calls, names.items, from.literals);
+            having = try self.havingCondition(calls, mixed.items, names.items, from.literals);
             try out.print(" HAVING {s}", .{having.?});
-            self.expressions.columns = names.items;
         }
         if (misuse == .order) {
             try out.print(" ORDER BY {s}{s}", .{ if (from.has_rowid and self.chance(1, 3)) "rowid, " else "", if (self.chance(1, 2)) "count(*)" else self.pick(calls) });
@@ -669,11 +697,7 @@ const Builder = struct {
                 },
                 3, 4, 5 => try out.writeAll(self.pick(calls)),
                 6 => try out.writeAll(self.pick(names.items)),
-                else => {
-                    self.expressions.columns = mixed.items;
-                    try out.writeAll(try self.expressions.source());
-                    self.expressions.columns = names.items;
-                },
+                else => try out.writeAll(try self.expressionOfGroup(calls, mixed.items)),
             }
         }
         if (misuse == .alias) try out.writeAll(", count(*) AS total");
@@ -710,8 +734,7 @@ const Builder = struct {
         if (self.chance(1, 2)) {
             self.expressions.trouble = trouble;
             self.expressions.can_fail = can_fail;
-            self.expressions.columns = mixed.items;
-            having = try self.havingCondition(calls, values, from.literals);
+            having = try self.havingCondition(calls, mixed.items, values, from.literals);
             try out.print(" HAVING {s}", .{having.?});
         }
 
@@ -737,8 +760,11 @@ const Builder = struct {
         };
     }
 
-    /// Makes the condition of a `HAVING`. `values` can be used beside the functions.
-    fn havingCondition(self: *Builder, calls: []const []const u8, values: []const []const u8, literals: []const []const u8) ![]const u8 {
+    /// Makes the condition of a `HAVING`. `values` can be used beside the functions, and an expression is made from `calls` or `mixed`.
+    fn havingCondition(self: *Builder, calls: []const []const u8, mixed: []const []const u8, values: []const []const u8, literals: []const []const u8) ![]const u8 {
+        const before = self.expressions;
+        defer self.expressions = before;
+        self.useGroup(calls, mixed);
         var out: Io.Writer.Allocating = .init(self.arena);
         for (0..1 + self.below(2)) |i| {
             if (i > 0) try out.writer.writeAll(" AND ");
@@ -746,7 +772,7 @@ const Builder = struct {
                 0, 1 => try out.writer.print("count(*) {s} {d}", .{ self.pick(&.{ ">", "<", "=", "<>" }), 1 + self.below(3) }),
                 2 => try out.writer.print("{s}{s}{s}", .{ self.pick(calls), self.pick(&comparisons), self.pick(literals) }),
                 3 => try out.writer.writeAll(self.pick(&.{ "0", "1", "false", "0.0", "NULL", "1 = 1", "typeof(1) = 'integer'" })),
-                4 => try out.writer.print("({s})", .{try self.expressions.source()}),
+                4 => try self.expressionCondition(&out.writer),
                 else => try self.condition(&out.writer, values, literals),
             }
         }
@@ -885,7 +911,7 @@ const Builder = struct {
                     .groups => if (self.chance(1, 2)) self.pick(calls) else self.pick(terms),
                 }),
                 6, 7 => {
-                    try out.print("({s})", .{try self.expressions.source()});
+                    try out.print("({s})", .{if (has_aggregate) try self.expressionOfGroup(calls, names.items) else try self.expressions.source()});
                     if (!has_aggregate and self.chance(1, 2)) {
                         const alias = try self.format("z{d}", .{i});
                         try out.print("{s} AS {s}", .{ if (mistake == .computed) "" else self.pick(&order_collations), alias });
@@ -910,6 +936,11 @@ const Builder = struct {
             try out.print(", {s}", .{calls[0]});
             column_count += 1;
         }
+        // So that sqlite3 does not leave out the table, and the mistake with it.
+        if (bad_place) |place| if (joined[place].outer != .none) {
+            try out.print(", {s}{s}.k", .{ sign, joined[place].name });
+            column_count += 1;
+        };
         if (mistake == .column) {
             try out.print(", {s}", .{self.pick(&bad_join_parts)});
             column_count += 1;
@@ -951,7 +982,7 @@ const Builder = struct {
                 const known_aliases: []const []const u8 = if ((is_outer or has_right_join) and (is_pinned or mistake != .none)) &.{} else aliases.items;
                 for (0..if (self.chance(1, 5)) 2 else 1) |j| {
                     if (j > 0) try out.writeAll(" AND ");
-                    if (i == bad_place and j == 0) try out.print("({s}) AND ", .{self.pick(&bad_join_parts)});
+                    if (i == bad_place and j == 0) try out.print("+({s}) AND ", .{self.pick(&bad_join_parts)});
                     try self.joinCondition(out, known, known_aliases, literals.items, if (is_outer and is_pinned) .sign else pin);
                 }
             }
@@ -959,7 +990,7 @@ const Builder = struct {
         // With many conditions, hardly any row is left.
         for (0..self.below(2) + @intFromBool(bad_place == 0)) |i| {
             try out.writeAll(if (i == 0) " WHERE " else " AND ");
-            if (bad_place == 0 and i == 0) try out.print("({s}) AND ", .{self.pick(&bad_join_parts)});
+            if (bad_place == 0 and i == 0) try out.print("+({s}) AND ", .{self.pick(&bad_join_parts)});
             try self.joinCondition(out, names.items, aliases.items, literals.items, pin);
         }
 

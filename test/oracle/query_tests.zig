@@ -10,6 +10,7 @@ const fixtures_tests = @import("fixtures_tests.zig");
 const forEach = evaluate_tests.forEach;
 const Generator = evaluate_tests.Generator;
 const Opened = @import("database_tests.zig").Opened;
+const open_row = @import("open_row.zig");
 const oracle = @import("sqlite3.zig");
 const query_gen = @import("query_gen.zig");
 const schema_tests = @import("schema_tests.zig");
@@ -2381,7 +2382,9 @@ fn compareRandom(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, ra
             // With a `+`, sqlite3 does not use the rowid to skip rows. It would not compute the other conditions for those.
             var condition: []const u8 = try std.fmt.allocPrint(arena, "({s})", .{try generator.source()});
             for ([_][2][]const u8{ .{ "(k)", "(+k)" }, .{ "(rowid)", "(+rowid)" } }) |change| condition = try std.mem.replaceOwned(u8, arena, condition, change[0], change[1]);
-            try rest.writer.print(" {s} {s}", .{ if (i == 0) "WHERE" else "AND", condition });
+            // If sqlite3 thinks of using a comparison to look for the rows, it can look up another collation than the one that it compares with.
+            const sign = if (generator.trouble == .collation) "+" else "";
+            try rest.writer.print(" {s} {s}{s}", .{ if (i == 0) "WHERE" else "AND", sign, condition });
         }
         source.* = try std.fmt.allocPrint(arena, "SELECT {s} {s}", .{ columns, rest.written() });
         outcome.* = try answer(arena, opened.db, source.*);
@@ -2472,6 +2475,7 @@ test "query: the statements of every seed have the answers of sqlite3" {
             try testing.expect(seen.having_shorter > seeds.count);
             try testing.expect(seen.joined > seeds.count);
             try testing.expect(seen.joined_distinct > seeds.count / 10);
+            try testing.expect(seen.with_open_row <= seeds.count / 50);
         }
     }.run);
 }
@@ -2507,6 +2511,7 @@ test "query: the joins of every seed have the answers of sqlite3" {
             try testing.expect(seen.distinct_shorter > seeds.count);
             try testing.expect(seen.aggregated > seeds.count);
             try testing.expect(seen.grouped_with_rows > seeds.count);
+            try testing.expect(seen.with_open_row <= seeds.count / 50);
         }
     }.run);
 }
@@ -2559,6 +2564,9 @@ const SeenAnswers = struct {
     right_longer: usize = 0,
     /// How many of `with_rows` have a `USING` or a `NATURAL JOIN`.
     shared_with_rows: usize = 0,
+    /// How many were compared without what depends on a row that sqlite3 leaves open, because the rest of the answers differed. Less than 1
+    /// in 20,000, so many of these are a mistake.
+    with_open_row: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -2591,14 +2599,17 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         try testing.expectEqual(null, stored.refusal);
         const outcome = try answer(arena, opened.db, query.sql);
         const compared = if (query.is_ordered) expectSameOrder(arena, stored.rows, inserted.refusal, outcome) else expectSameAnswer(arena, stored.rows, inserted.refusal, outcome);
-        compared catch |err| {
+        const asked: Asked = .{ .sql = query.sql };
+        if (compared) |_| {} else |difference| if (compareWithoutOpenRow(arena, space, sqlite3, database, opened.db, asked, asked, query.is_ordered, difference, log)) |_| {
+            seen.with_open_row += 1;
+        } else |err| {
             try log.print("{t}\nsql: {s}\nsqlite3: {?s}\n", .{ err, query.sql, inserted.refusal });
             const format = if (query.is_ordered) &formatRows else &sorted;
             for (try format(arena, stored.rows)) |line| try log.print("  {s}\n", .{line});
             try log.print("azito: {?t}\n", .{outcome.refusal});
             for (try format(arena, outcome.rows)) |line| try log.print("  {s}\n", .{line});
             return err;
-        };
+        }
         const kind = if (outcome.column_count == null)
             &seen.refused_at_start
         else if (outcome.refusal != null)
@@ -2656,6 +2667,55 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         };
     }
     try space.dir.deleteFile(space.io, database);
+}
+
+/// A statement with the values of its variables.
+pub const Asked = struct { sql: []const u8, parameters: []const statements.Parameter = &.{} };
+
+/// Compares the answers to one statement once more after they had a `difference`, now without what depends on a row that sqlite3 leaves open.
+/// Returns `difference` if there is no such row, or if it is about a refusal. `by_sqlite3` and `by_azito` are the same statement, but the
+/// constants of one can be variables in the other.
+pub fn compareWithoutOpenRow(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, db: *azito.Database, by_sqlite3: Asked, by_azito: Asked, is_ordered: bool, difference: anyerror, log: *Io.Writer) !void {
+    switch (difference) {
+        error.AnotherRow, error.AnotherRowCount, error.AnotherOrder => {},
+        else => return difference,
+    }
+    const expected_parts = try open_row.divide(arena, by_sqlite3.sql) orelse return difference;
+    const parts = try open_row.divide(arena, by_azito.sql) orelse return difference;
+
+    var prepared = try db.prepare(parts.rest);
+    defer prepared.deinit();
+    for (by_azito.parameters) |parameter| {
+        const number = try numberOf(parts.variables, parameter.name);
+        // What was taken out can have had the last variables.
+        if (number <= prepared.select.variables.count) try prepared.bind(number, .fromRecord(parameter.value, .utf8));
+    }
+    const outcome = try collect(arena, if (prepared.query()) |rows| rows else |err| switch (err) {
+        error.StatementRunning => |e| return e,
+        else => |e| e,
+    });
+
+    const numbered = try arena.dupe(statements.Parameter, by_sqlite3.parameters);
+    for (numbered) |*parameter| parameter.name = try std.fmt.allocPrint(arena, "?{d}", .{try numberOf(expected_parts.variables, parameter.name)});
+    var columns: Io.Writer.Allocating = .init(arena);
+    const column_count = outcome.column_count orelse return difference;
+    for (0..column_count) |i| try columns.writer.print("{s}c{d}", .{ if (i == 0) "" else ", ", i });
+    const answers = try statements.run(arena, space, sqlite3, database, &.{
+        .{ .sql = expected_parts.check, .columns = 1, .parameters = numbered },
+        .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer({s})", .{columns.written()}), .columns = 0 },
+        .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer {s}", .{expected_parts.rest}), .columns = 0, .parameters = numbered },
+        .{ .sql = "SELECT * FROM answer ORDER BY rowid", .columns = column_count },
+    }, log);
+    const check, const made, const inserted, const stored = answers[0..4].*;
+    for ([_]?[]const u8{ check.refusal, made.refusal, stored.refusal }) |refusal| try testing.expectEqual(null, refusal);
+    if (check.rows[0][0].integer == 0) return difference;
+    const expectSame = if (is_ordered and parts.keeps_order) &expectSameOrder else &expectSameAnswer;
+    try expectSame(arena, stored.rows, inserted.refusal, outcome);
+}
+
+/// The number of a variable, from its name or its number after a `?`.
+fn numberOf(variables: azito.sql_expression.Variables, name: []const u8) !usize {
+    return if (name[0] == '?') std.fmt.parseInt(usize, name[1..], 10) else variables.find(name) orelse error.UnknownVariable;
 }
 
 /// Unlike `compare`, this does not accept that azito does not support a statement. The order of the rows can be another one.
@@ -2729,4 +2789,48 @@ test "query: the comparison of a seed does not accept another order of the rows 
     try testing.expectError(error.AnotherRowCount, expectSameOrder(arena, &.{one}, null, found));
     try testing.expectError(error.NotRefusedByAzito, expectSameOrder(arena, &.{}, "Error near line 1: integer overflow", found));
     try expectSameOrder(arena, &.{}, "Error near line 1: integer overflow", .{ .refusal = error.IntegerOverflow });
+}
+
+test "query: the comparison of a seed leaves out what depends on an open row, but nothing else" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "open.db", "CREATE TABLE t(a, n);\nINSERT INTO t VALUES (1, 5), (2, 5), (3, 4), (4, 7);\n");
+            var opened: Opened = undefined;
+            try opened.init(space, "open.db");
+            defer opened.deinit();
+            const three: []const statements.Parameter = &.{ .{ .name = "?1", .value = .{ .integer = 3 } }, .{ .name = ":v", .value = .{ .integer = 1 } } };
+            const four: []const statements.Parameter = &.{.{ .name = "?1", .value = .{ .integer = 4 } }};
+            const Case = struct { Asked, Asked, ?anyerror };
+            for ([_]Case{
+                // Two rows have the largest value, so `a` can be 1 or 2.
+                .{ .{ .sql = "SELECT a, max(n), count(*) FROM t WHERE a <= 3" }, .{ .sql = "SELECT a, max(n), count(*) FROM t WHERE a <= 3" }, null },
+                .{ .{ .sql = "SELECT a, max(n), count(*) FROM t WHERE a <= 3" }, .{ .sql = "SELECT a + 1, max(n), count(*) FROM t WHERE a <= 3" }, null },
+                // Another difference is still one.
+                .{ .{ .sql = "SELECT a, max(n), count(*) FROM t WHERE a <= 3" }, .{ .sql = "SELECT a, max(n), count(*) + 1 FROM t WHERE a <= 3" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3 HAVING count(*) > 1" }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3 HAVING count(*) > 5" }, error.AnotherRowCount },
+                .{ .{ .sql = "SELECT a, max(n) FROM t GROUP BY n ORDER BY n" }, .{ .sql = "SELECT a, max(n) FROM t GROUP BY n ORDER BY n DESC" }, error.AnotherOrder },
+                // Only one row has the largest value, or nothing depends on the row.
+                .{ .{ .sql = "SELECT a, max(n) FROM t" }, .{ .sql = "SELECT a, max(n) FROM t" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT max(n) FROM t WHERE a <= 3" }, .{ .sql = "SELECT max(n) FROM t WHERE a <= 3" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT a, count(*) FROM t" }, .{ .sql = "SELECT a, count(*) FROM t" }, error.AnotherRow },
+                // The last variable is only in the part that is left out.
+                .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3 HAVING a > 1" }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, null },
+                .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, null },
+                // A wrong value is a difference.
+                .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3" }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1", .parameters = four }, error.AnotherRow },
+            }) |case| {
+                const by_sqlite3, const by_azito, const expected = case;
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}sqlite3: {s}\nazito: {s}\n", .{ log.written(), by_sqlite3.sql, by_azito.sql });
+                const result = compareWithoutOpenRow(arena, space, sqlite3, "open.db", opened.db, by_sqlite3, by_azito, true, error.AnotherRow, &log.writer);
+                if (expected) |err| try testing.expectError(err, result) else try result;
+            }
+            // What only one of the two refuses is always a difference.
+            var log: Io.Writer.Allocating = .init(arena);
+            const open: Asked = .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3" };
+            for ([_]anyerror{ error.NotRefused, error.NotRefusedByAzito, error.RefusedForAnotherReason }) |difference| {
+                try testing.expectError(difference, compareWithoutOpenRow(arena, space, sqlite3, "open.db", opened.db, open, open, true, difference, &log.writer));
+            }
+        }
+    }.run);
 }
