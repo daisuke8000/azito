@@ -47,6 +47,8 @@ const Seen = struct {
     same_as_literal: usize = 0,
     /// Runs where only one of these two was refused. sqlite3 can leave out more of a statement if it knows the values when it reads it.
     refused_once: usize = 0,
+    /// Comparisons without what depends on a row that sqlite3 leaves open, because the rest of the answers differed.
+    with_open_row: usize = 0,
 };
 
 /// Sets the values and runs the statement. Adds what sqlite3 needs to set the same values to `parameters`.
@@ -80,6 +82,7 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database
     errdefer std.debug.print("{s}", .{log.written()});
     var list: std.ArrayList(statements.Statement) = .empty;
     var outcomes: std.ArrayList(Outcome) = .empty;
+    var parameters_of_runs: std.ArrayList([]const statements.Parameter) = .empty;
     for (cases) |case| {
         errdefer std.debug.print("sql: {s}\n", .{case.sql});
         const prepared: query_tests.Error!*azito.database.Statement = db.prepare(case.sql);
@@ -90,30 +93,40 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database
             try outcomes.append(arena, outcome);
             const given = try arena.alloc(statements.Parameter, parameters.count());
             for (given, parameters.keys(), parameters.values()) |*parameter, name, value| parameter.* = .{ .name = name, .value = value };
+            try parameters_of_runs.append(arena, given);
             try addQuery(arena, &list, case.sql, given, outcome.column_count);
             if (run.literal) |sql| try addQuery(arena, &list, sql, &.{}, outcome.column_count);
         }
     }
     var answers = try statements.run(arena, space, sqlite3, database, list.items, &log.writer);
     var rest = outcomes.items;
+    var rest_of_parameters = parameters_of_runs.items;
     for (cases) |case| for (case.runs, 0..) |run, i| {
         const outcome = rest[0];
         rest = rest[1..];
+        const asked: query_tests.Asked = .{ .sql = case.sql, .parameters = rest_of_parameters[0] };
+        rest_of_parameters = rest_of_parameters[1..];
         errdefer std.debug.print("sql: {s}\nrun {d}: {any}\nliteral: {?s}\nazito: {any}\n", .{ case.sql, i, run.bindings, run.literal, outcome });
         const bound = takeAnswer(&answers, outcome.column_count);
         errdefer std.debug.print("sqlite3: {any} {?s}\n", .{ bound.rows, bound.refusal });
         const expectSame = if (case.is_ordered) &query_tests.expectSameOrder else &query_tests.expectSameAnswer;
-        try expectSame(arena, bound.rows, bound.refusal, outcome);
+        expectSame(arena, bound.rows, bound.refusal, outcome) catch |difference| {
+            try query_tests.compareWithoutOpenRow(arena, space, sqlite3, database, db, asked, asked, case.is_ordered, difference, &log.writer);
+            seen.with_open_row += 1;
+        };
         const kind = if (outcome.refusal != null) &seen.refused else if (outcome.rows.len > 0) &seen.with_rows else &seen.without_rows;
         kind.* += 1;
-        if (run.literal == null) continue;
+        const literal_sql = run.literal orelse continue;
         const literal = takeAnswer(&answers, outcome.column_count);
         errdefer std.debug.print("sqlite3 with the literals: {any} {?s}\n", .{ literal.rows, literal.refusal });
         if (outcome.refusal != null or literal.refusal != null) {
             seen.refused_once += @intFromBool((outcome.refusal == null) != (literal.refusal == null));
             continue;
         }
-        try expectSame(arena, literal.rows, null, outcome);
+        expectSame(arena, literal.rows, null, outcome) catch |difference| {
+            try query_tests.compareWithoutOpenRow(arena, space, sqlite3, database, db, .{ .sql = literal_sql }, asked, case.is_ordered, difference, &log.writer);
+            seen.with_open_row += 1;
+        };
         seen.same_as_literal += 1;
     };
 }
@@ -478,6 +491,7 @@ test "variables: the statements of every seed have the answers of sqlite3 with v
             try testing.expect(seen.without_rows > 5 * seeds.count);
             try testing.expect(seen.refused > 3 * seeds.count);
             try testing.expect(seen.refused_once <= seeds.count / 5);
+            try testing.expect(seen.with_open_row <= seeds.count / 50);
         }
     }.run);
 }
