@@ -86,11 +86,13 @@ pub const Database = struct {
         /// The maximum number of pages kept in memory. At least 1. A cursor that points to a row
         /// keeps as many pages borrowed as the tree is deep (20 at most), and one more while it
         /// reads a large row. A statement has a cursor for each table that it joins. If there is not
-        /// enough room, moving or reading gives `error.CacheFull`.
+        /// enough room, moving or reading gives `error.CacheFull`. A statement uses an index only if
+        /// there is room for its pages too.
         cache_pages: usize = 256,
         /// The most bytes that the values of a running statement take at any one time, before it is refused with
         /// `error.TooBig`: those that are computed for a row, and those that an `ORDER BY`, `DISTINCT`, `GROUP BY`, or
-        /// aggregate function keeps. If it keeps some, each value that it reads from the table adds to this.
+        /// aggregate function keeps. If it keeps some, each value that it reads from the table adds to this. The rowids
+        /// that it finds with an index do not count. They take less than 64 bytes for each page of the file, or 256 KiB if that is more.
         max_held: usize = @import("evaluate.zig").max_held,
         /// If given, what was learned while opening is written here, even on failure. Not used
         /// after `open` returns. When opening fails, `mayRaceWithWal` cannot be asked, so this is

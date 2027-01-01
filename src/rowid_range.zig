@@ -392,8 +392,9 @@ fn unite(gpa: Allocator, a: []const Range, b: []const Range) Allocator.Error![]c
     return merge(gpa, &all);
 }
 
-/// Sorts the ranges of `list`, and joins those with no other rowid between them. Takes the memory of `list` if there is no error.
-fn merge(gpa: Allocator, list: *std.ArrayList(Range)) Allocator.Error![]const Range {
+/// Sorts the ranges of `list`, and joins those with no other rowid between them. The result is in the form that `Set.ranges` returns. Takes the memory of
+/// `list` if there is no error.
+pub fn merge(gpa: Allocator, list: *std.ArrayList(Range)) Allocator.Error![]const Range {
     const ranges = list.items;
     if (ranges.len == 0) return list.toOwnedSlice(gpa);
     std.mem.sortUnstable(Range, ranges, {}, struct {

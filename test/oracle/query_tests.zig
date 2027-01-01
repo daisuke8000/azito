@@ -1653,6 +1653,367 @@ test "query: a condition on the rowid reads only the pages from the root to the 
     }.run);
 }
 
+const indexed_tables =
+    \\CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, s TEXT, c TEXT COLLATE NOCASE, r REAL, v);
+    \\INSERT INTO t VALUES (1, 5, '5', 'Ab', 1.0, 5), (2, NULL, NULL, NULL, NULL, NULL), (3, 'abc', 'abc', 'AB', 1.5, '5'), (4, 7, '05', 'b', 9007199254740992.0, 5.0);
+    \\INSERT INTO t VALUES (5, 5, '5.0', 'ab', 2, x'35'), (6, x'35', x'35', 'B ', -0.0, 'abc'), (7, 9007199254740993, '7', '', '1e400', 9007199254740993), (8, -1.5, 'Abc', 'a', NULL, 9007199254740992.0);
+    \\CREATE INDEX tn ON t(n);
+    \\CREATE INDEX ts ON t(s);
+    \\CREATE INDEX tc ON t(c);
+    \\CREATE INDEX tr ON t(r);
+    \\CREATE INDEX tv ON t(v);
+    \\CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b TEXT, d INT);
+    \\INSERT INTO p VALUES (1, 1, 'x', 10), (2, 1, 'y', 20), (3, 1, NULL, 30), (4, 2, 'x', 40), (5, 2, 'y', NULL), (6, NULL, 'x', 60), (7, NULL, NULL, 70), (8, 1, 'y', 80), (9, 3, 'z', 90);
+    \\CREATE INDEX pabd ON p(a, b DESC, d);
+    \\CREATE TABLE u(a INT UNIQUE, b TEXT COLLATE RTRIM, c, UNIQUE(b, a DESC));
+    \\INSERT INTO u VALUES (1, 'x', 1), (2, 'x ', 2), (NULL, 'x', 3), (NULL, NULL, 4), (3, 'y', 5);
+    \\ALTER TABLE u ADD COLUMN later INT DEFAULT 7;
+    \\INSERT INTO u VALUES (4, 'X', 6, 8), (5, 'y  ', 7, NULL);
+    \\CREATE INDEX ul ON u(later);
+    \\CREATE TABLE w(k TEXT PRIMARY KEY, n INT, UNIQUE(n)) WITHOUT ROWID;
+    \\INSERT INTO w VALUES ('a', 1), ('b', 2), ('c', NULL);
+    \\CREATE TABLE odd(id INTEGER PRIMARY KEY, a, b);
+    \\INSERT INTO odd VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 1, 'X');
+    \\CREATE INDEX oa ON odd(a) WHERE b = 'x';
+    \\CREATE INDEX ob ON odd(b COLLATE nocase, a);
+    \\CREATE INDEX ol ON odd(length(b));
+;
+
+test "query: conditions on indexed columns have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "indexed.db", indexed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "indexed.db");
+            defer opened.deinit();
+            var unordered: std.ArrayList([]const u8) = .empty;
+            var ordered: std.ArrayList([]const u8) = .empty;
+            for ([_]struct { []const u8, []const i64 }{
+                // The collation of the index, and others.
+                .{ "t WHERE c = 'AB'", &.{ 1, 3, 5 } },
+                .{ "t WHERE c = 'AB' COLLATE BINARY", &.{3} },
+                .{ "t WHERE c COLLATE RTRIM = 'B'", &.{6} },
+                .{ "t WHERE c IN ('A', 'B')", &.{ 4, 8 } },
+                .{ "u WHERE b = 'x'", &.{ 1, 2, 3 } },
+                .{ "u WHERE b = 'x   ' AND a = 2.0", &.{2} },
+                .{ "odd WHERE b = 'x'", &.{ 1, 2 } },
+                .{ "odd WHERE b = 'x' COLLATE nocase AND a = 1", &.{ 1, 3 } },
+                // The value is converted as by the column, but the column is not.
+                .{ "t WHERE s = 5", &.{1} },
+                .{ "t WHERE s = CAST(5 AS INT)", &.{ 1, 4, 5 } },
+                .{ "t WHERE s IN (CAST(5 AS INT))", &.{1} },
+                .{ "t WHERE s = x'35'", &.{6} },
+                .{ "t WHERE n = '5'", &.{ 1, 5 } },
+                .{ "t WHERE n = ' 5.0 '", &.{ 1, 5 } },
+                .{ "t WHERE n = CAST(5 AS TEXT)", &.{ 1, 5 } },
+                .{ "t WHERE n = 'abc'", &.{3} },
+                .{ "t WHERE n = x'35'", &.{6} },
+                .{ "t WHERE n = 9007199254740992.0", &.{} },
+                .{ "t WHERE r = 9007199254740993", &.{} },
+                .{ "t WHERE r = '9007199254740992'", &.{4} },
+                .{ "t WHERE r = 0", &.{6} },
+                .{ "t WHERE r = 9e999", &.{7} },
+                .{ "t WHERE v = 5", &.{ 1, 4 } },
+                .{ "t WHERE v = '5'", &.{3} },
+                .{ "t WHERE v = CAST(5 AS TEXT)", &.{3} },
+                .{ "t WHERE v = CAST('5' AS INT)", &.{ 1, 3, 4 } },
+                .{ "t WHERE v IN (5, '5', x'35')", &.{ 1, 3, 4, 5 } },
+                .{ "t WHERE v = 9007199254740993", &.{7} },
+                // Each row comes once.
+                .{ "p WHERE a IN (1, 1.0, '1', NULL)", &.{ 1, 2, 3, 8 } },
+                .{ "p WHERE a IN (3, 1) AND b IN ('z', 'y', 'y')", &.{ 2, 8, 9 } },
+                // NULL.
+                .{ "p WHERE a = NULL", &.{} },
+                .{ "p WHERE a IS NULL", &.{ 6, 7 } },
+                .{ "p WHERE a ISNULL AND b IS NULL", &.{7} },
+                .{ "p WHERE NULL IS a AND b = 'x'", &.{6} },
+                .{ "p WHERE a IS ?", &.{ 6, 7 } },
+                .{ "p WHERE a IS (9e999 - 9e999)", &.{ 6, 7 } },
+                .{ "p WHERE a IN (NULL)", &.{} },
+                .{ "p WHERE a = 2 AND b = 'y' AND d IS NULL", &.{5} },
+                .{ "u WHERE a IS NULL", &.{ 3, 4 } },
+                // The first columns of the index, and conditions that no index helps with.
+                .{ "p WHERE a = 1", &.{ 1, 2, 3, 8 } },
+                .{ "p WHERE b = 'y' AND a = 1", &.{ 2, 8 } },
+                .{ "p WHERE a = 1 AND d = 80", &.{8} },
+                .{ "p WHERE a = 1 AND b IS NOT NULL AND d > 10", &.{ 2, 8 } },
+                .{ "p WHERE b = 'x'", &.{ 1, 4, 6 } },
+                .{ "p WHERE +a = 1", &.{ 1, 2, 3, 8 } },
+                .{ "p WHERE a = 1 OR b = 'z'", &.{ 1, 2, 3, 8, 9 } },
+                .{ "p WHERE a = 1 AND a = 2", &.{} },
+                .{ "p WHERE a = 1 AND a IN (1, 2)", &.{ 1, 2, 3, 8 } },
+                .{ "p NOT INDEXED WHERE a = 1", &.{ 1, 2, 3, 8 } },
+                .{ "odd WHERE a = 1", &.{ 1, 3 } },
+                .{ "odd WHERE length(b) = 1 AND a = 2", &.{2} },
+                // Beside the rowid.
+                .{ "p WHERE a = 1 AND id > 2", &.{ 3, 8 } },
+                .{ "p WHERE a = 1 AND id BETWEEN 2 AND 3", &.{ 2, 3 } },
+                .{ "p WHERE a = 1 AND id > 8", &.{} },
+                .{ "p WHERE a = 1 AND id = 8", &.{8} },
+                .{ "p WHERE a = 1 AND id IN (1, 4, 8)", &.{ 1, 8 } },
+                .{ "p WHERE a = 1 AND (id < 2 OR id > 7)", &.{ 1, 8 } },
+                // Rows that are older than the column.
+                .{ "u WHERE later = 7", &.{ 1, 2, 3, 4, 5 } },
+                .{ "u WHERE later IS NULL", &.{7} },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT rowid, * FROM {s}", .{case[0]});
+                try expectIds(arena, opened.db, case[1], sql);
+                try unordered.append(arena, sql);
+                for ([_][]const u8{ "", " DESC", " LIMIT 2", " DESC LIMIT 1 OFFSET 1" }) |end| try ordered.append(arena, try std.fmt.allocPrint(arena, "{s} ORDER BY rowid{s}", .{ sql, end }));
+                for ([_][]const u8{ "min(rowid)", "max(rowid)", "count(*), sum(rowid)", "max(rowid), *", "DISTINCT count(*)" }) |result| try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT {s} FROM {s}", .{ result, case[0] }));
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT rowid, count(*) FROM {s} GROUP BY rowid ORDER BY rowid DESC", .{case[0]}));
+            }
+            try unordered.append(arena, "SELECT * FROM w WHERE n = 2");
+            try unordered.append(arena, "SELECT * FROM w WHERE n IS NULL");
+            try unordered.append(arena, "SELECT p.id, t.id FROM p, t WHERE p.a = 1 AND t.n = 5");
+            try ordered.append(arena, "SELECT a, count(*) FROM p GROUP BY a HAVING a = 1");
+            try testing.expect(try compare(arena, space, sqlite3, "indexed.db", opened.db, unordered.items, .any) > 100);
+            try testing.expect(try compare(arena, space, sqlite3, "indexed.db", opened.db, ordered.items, .same) > 500);
+        }
+    }.run);
+}
+
+/// Has 100 different values in `k`, and each value of `s` once.
+const large_indexed_table =
+    \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, s TEXT, pad TEXT);
+    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO g SELECT i, i % 100, printf('%08d', i * 7919 % 100000), printf('%0100d', i) FROM n;
+    \\CREATE INDEX gk ON g(k);
+    \\CREATE INDEX gs ON g(s DESC);
+;
+
+test "query: a condition on an indexed column reads only the pages from the roots to the rows" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "large.db", large_indexed_table);
+            var opened: Opened = undefined;
+            try opened.init(space, "large.db");
+            defer opened.deinit();
+            const depth = depth: {
+                var cursor = try (try opened.db.table("g")).cursor();
+                defer cursor.deinit();
+                try testing.expect(try cursor.first());
+                const path = &cursor.tree.rows.path;
+                var deepest = path.depth;
+                for ((try opened.db.table("g")).entry.indexes) |index| {
+                    var of_index: azito.index_cursor.IndexCursor = .init(path.pager, path.usable_size, index.root_page);
+                    defer of_index.deinit();
+                    try testing.expect(try of_index.first());
+                    deepest = @max(deepest, of_index.path.depth);
+                }
+                break :depth deepest;
+            };
+            try testing.expect(depth >= 2 and depth <= 4);
+            // To see that there are no more items, the next leaf can be needed.
+            const both = 2 * depth + 1;
+            for ([_]struct { []const u8, usize, usize }{
+                // The most pages to read, and the rows.
+                .{ "SELECT pad FROM g WHERE s = '00012345'", both, 1 },
+                .{ "SELECT pad FROM g WHERE s IS '00012345' AND k > 1000", both, 0 },
+                .{ "SELECT pad FROM g WHERE k >= 0 AND '00012345' = s ORDER BY pad", both, 1 },
+                .{ "SELECT max(id), count(*) FROM g WHERE s = '00012345'", both, 1 },
+                .{ "SELECT pad FROM g WHERE s = '00012345' AND k IN (1, 2, 3)", both, 0 },
+                .{ "SELECT pad FROM g WHERE s = 'nope'", depth + 1, 0 },
+                .{ "SELECT pad FROM g WHERE s IS NULL", depth + 1, 0 },
+                .{ "SELECT pad FROM g WHERE s IN ('00012345', '00099999', '00000001', '00012345')", 3 * both, 3 },
+                // The rows are on 1000 of more than 2500 pages.
+                .{ "SELECT pad FROM g WHERE k = 5", 1100, 1000 },
+                .{ "SELECT pad FROM g WHERE k = 5 ORDER BY id DESC LIMIT 3", 20, 3 },
+                .{ "SELECT max(id) FROM g WHERE k = 5", 20, 1 },
+                // With a rowid, the index is not needed.
+                .{ "SELECT pad FROM g WHERE id = 5 AND k = 5", depth, 1 },
+                .{ "SELECT pad FROM g WHERE id IN (5, 105) AND k = 5", 2 * depth, 2 },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const pages = try countPages(&opened, case[0]);
+                errdefer std.debug.print("depth {d}: {d} pages\n", .{ depth, pages });
+                try testing.expect(pages <= case[1]);
+                const is_ordered = std.mem.find(u8, case[0], "ORDER BY") != null;
+                try testing.expectEqual(case[2], try compare(arena, space, sqlite3, "large.db", opened.db, &.{case[0]}, if (is_ordered) .same else .any));
+            }
+            for ([_][]const u8{
+                "SELECT pad FROM g NOT INDEXED WHERE s = '00012345'",
+                "SELECT pad FROM g WHERE +s = '00012345'",
+                "SELECT pad FROM g WHERE s = '00012345' COLLATE nocase",
+                "SELECT pad FROM g WHERE s = CAST(12345 AS INT)",
+                "SELECT pad FROM g WHERE s = '00012345' OR s = 'nope'",
+                "SELECT pad FROM g WHERE s LIKE '00012345'",
+            }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expect(try countPages(&opened, sql) > 2000);
+                try testing.expectEqual(1, try compare(arena, space, sqlite3, "large.db", opened.db, &.{sql}, .any));
+            }
+        }
+    }.run);
+}
+
+test "query: an index is never the reason to refuse a statement" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `deep` has more levels than the table, because only a few of its items fit on an interior page.
+            try create(arena, space, sqlite3, "kept-index.db",
+                \\PRAGMA page_size = 512;
+                \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, s TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO g SELECT i, i % 100, printf('%08d', i) FROM n;
+                \\CREATE INDEX gk ON g(k);
+                \\CREATE TABLE deep(id INTEGER PRIMARY KEY, a TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO deep SELECT i, printf('%090d', i % 7) FROM n;
+                \\CREATE INDEX da ON deep(a);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "kept-index.db");
+            defer opened.deinit();
+
+            // The rows that an index leaves out add nothing to what a statement can hold. Each of these holds more than the others add.
+            var retried: usize = 0;
+            for ([_][]const u8{
+                "SELECT id, {long} || s FROM g WHERE k = 5 ORDER BY s",
+                "SELECT id, {long} || s FROM g WHERE k = 5 ORDER BY s DESC LIMIT 12 OFFSET 3",
+                "SELECT DISTINCT id, {long} || s FROM g WHERE k = 5",
+                "SELECT DISTINCT {long} || s FROM g WHERE k = 5 LIMIT 15 OFFSET 2",
+                "SELECT group_concat({long} || s) FROM g WHERE k = 5",
+                "SELECT id, max({long} || s) FROM g WHERE k = 5 GROUP BY s ORDER BY s",
+                "SELECT id, max({long} || s) FROM g WHERE k = 5 GROUP BY id",
+                "SELECT s FROM g WHERE k = 5 AND {long} || s > 'x'",
+            }) |form| {
+                const sql = try std.mem.replaceOwned(u8, arena, form, "{long}", "'" ++ @as([4000]u8, @splat('y')) ++ "'");
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
+                    errdefer std.debug.print("max_held: {d}\n", .{max_held});
+                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    defer db.close();
+                    const without = try std.mem.replaceOwned(u8, arena, sql, " g WHERE", " g NOT INDEXED WHERE");
+                    const expected = try answer(arena, db, without);
+                    const outcome = try answer(arena, db, sql);
+                    try testing.expectEqual(expected.refusal, outcome.refusal);
+                    try testing.expectEqualDeep(expected.rows, outcome.rows);
+                    if (outcome.refusal) |err| try testing.expectEqual(error.TooBig, err) else try testing.expect(outcome.rows.len > 0);
+                    // Only with what the other rows add, there is room for so much. So the whole table was read after all.
+                    if (outcome.refusal == null) {
+                        const all_pages = try countPages(&opened, without);
+                        try testing.expect(try countPages(&opened, sql) < all_pages);
+                        retried += @intFromBool(try countPagesOf(&opened, sql, .{ .max_held = max_held }) > all_pages);
+                    }
+                }
+                _ = try compare(arena, space, sqlite3, "kept-index.db", opened.db, &.{sql}, .any);
+            }
+            errdefer std.debug.print("retried: {d}\n", .{retried});
+            try testing.expect(retried > 5);
+
+            // The cache has room for the table, but not for the index.
+            const table_depth = depth: {
+                var cursor = try (try opened.db.table("deep")).cursor();
+                defer cursor.deinit();
+                try testing.expect(try cursor.first());
+                break :depth cursor.tree.rows.path.depth;
+            };
+            const sql = "SELECT id FROM deep WHERE a = '" ++ @as([89]u8, @splat('0')) ++ "3'";
+            var ids: [29]i64 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast(3 + 7 * i);
+            for (table_depth..table_depth + 6) |cache_pages| {
+                errdefer std.debug.print("cache: {d}\n", .{cache_pages});
+                const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = cache_pages });
+                defer db.close();
+                try expectIds(arena, db, &ids, sql);
+            }
+            {
+                const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = table_depth });
+                defer db.close();
+                var cursor = try (try db.table("deep")).cursor();
+                defer cursor.deinit();
+                const path = &cursor.tree.rows.path;
+                var of_index: azito.index_cursor.IndexCursor = .init(path.pager, path.usable_size, (try db.table("deep")).entry.indexes[0].root_page);
+                defer of_index.deinit();
+                try testing.expectError(error.CacheFull, of_index.first());
+            }
+        }
+    }.run);
+}
+
+test "query: a value that an index would be searched for is refused only if a row needs it" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "indexed.db", indexed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "indexed.db");
+            defer opened.deinit();
+            const failing = limit_failing;
+            const at_four = "abs(CASE WHEN id = 4 THEN -9223372036854775807 - 1 ELSE id END) > 0";
+            for ([_]struct { []const u8, []const i64, ?Error }{
+                .{ "p WHERE a = " ++ failing, &.{}, error.IntegerOverflow },
+                .{ "p WHERE a IN (1, 2, " ++ failing ++ ")", &.{}, error.IntegerOverflow },
+                .{ "p WHERE b = " ++ failing ++ " AND a = 9", &.{}, error.IntegerOverflow },
+                .{ "p WHERE b = " ++ failing ++ " AND a = NULL", &.{}, error.IntegerOverflow },
+                .{ "p WHERE a = NULL AND b = " ++ failing, &.{}, null },
+                .{ "p WHERE a = 1 AND b = " ++ failing, &.{}, error.IntegerOverflow },
+                // The other conditions are not computed for the rows that are left out.
+                .{ "p WHERE " ++ at_four ++ " AND a = 1 ORDER BY id", &.{ 1, 2, 3, 8 }, null },
+                .{ "p WHERE " ++ at_four ++ " AND a = 1 ORDER BY id DESC", &.{ 8, 3, 2, 1 }, null },
+                .{ "p WHERE " ++ at_four ++ " AND +a = 1 ORDER BY id", &.{ 1, 2, 3 }, error.IntegerOverflow },
+                .{ "p WHERE " ++ at_four ++ " AND a = 2 ORDER BY id", &.{}, error.IntegerOverflow },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id FROM {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1].len, outcome.rows.len);
+                for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+                // In `a = NULL`, sqlite3 knows the answer before it computes anything.
+                if (std.mem.find(u8, sql, "= NULL") != null) continue;
+                const expected = try statements.run(arena, space, sqlite3, "indexed.db", &.{.{ .sql = sql, .columns = 1 }}, &log.writer);
+                try testing.expectEqualDeep(expected[0].rows, outcome.rows);
+                if (outcome.refusal) |err| try expectReason(err, expected[0].refusal) else try testing.expectEqual(null, expected[0].refusal);
+            }
+        }
+    }.run);
+}
+
+test "query: an item of an index without a row is corrupt" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `t` is changed into that of `other`, which has the rows 3, 4, and 7 too.
+            try create(arena, space, sqlite3, "missing.db", schema_tests.allow_schema_changes ++
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+                \\INSERT INTO t VALUES (1, 'x'), (2, 'x'), (5, 'x'), (6, 'z');
+                \\CREATE INDEX ta ON t(a);
+                \\CREATE TABLE other(id INTEGER PRIMARY KEY, a);
+                \\INSERT INTO other VALUES (1, 'x'), (2, 'x'), (3, 'x'), (4, 'y'), (5, 'x'), (6, 'z'), (7, 'after');
+                \\CREATE INDEX oa ON other(a);
+                \\UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'oa') WHERE name = 'ta';
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "missing.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, []const i64, ?Error }{
+                .{ "a = 'z'", &.{6}, null },
+                .{ "a = 'nope'", &.{}, null },
+                // Between two rows, between rows with other values, and after the last one.
+                .{ "a = 'x'", &.{ 1, 2 }, error.Corrupt },
+                .{ "a = 'x' ORDER BY id DESC", &.{5}, error.Corrupt },
+                .{ "a = 'y'", &.{}, error.Corrupt },
+                .{ "a = 'after'", &.{}, error.Corrupt },
+                .{ "a = 'after' ORDER BY id DESC", &.{}, error.Corrupt },
+                .{ "a IN ('y', 'z') ORDER BY id DESC", &.{6}, error.Corrupt },
+                // The row is not needed, or the index is not used.
+                .{ "a = 'x' LIMIT 2", &.{ 1, 2 }, null },
+                .{ "a = 'x' AND id > 3", &.{5}, null },
+                .{ "+a = 'x'", &.{ 1, 2, 5 }, null },
+            }) |case| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT id FROM t WHERE {s}", .{case[0]});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1].len, outcome.rows.len);
+                for (case[1], outcome.rows) |id, row| try testing.expectEqual(id, row[0].integer);
+            }
+            try testing.expectEqual(error.Corrupt, (try answer(arena, opened.db, "SELECT count(*) FROM t WHERE a = 'x'")).refusal.?);
+        }
+    }.run);
+}
+
 const ordered_tables =
     \\CREATE TABLE t(id INTEGER PRIMARY KEY, x, c TEXT COLLATE NOCASE, r REAL);
     \\INSERT INTO t VALUES (-4, x'00', 'b', 2), (1, 'b', 'B', NULL), (2, 'a', 'a', -1.5), (3, NULL, 'C', 2), (5, 7, 'A ', 1e300);
@@ -2516,6 +2877,32 @@ test "query: the joins of every seed have the answers of sqlite3" {
     }.run);
 }
 
+test "query: the statements for indexes of every seed have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: SeenAnswers = .{};
+            for (0..seeds.count) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                try compareScript(arena, space, sqlite3, seed, try query_gen.generateIndexed(arena, seed), &seen, &log.writer);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(query_gen.indexed_count * seeds.count, seen.with_rows + seen.without_rows);
+            // The comparison means little if an index is hardly ever used, or never finds anything.
+            try testing.expect(seen.with_index > query_gen.indexed_count * seeds.count / 2);
+            try testing.expect(seen.with_index_and_rows > query_gen.indexed_count * seeds.count / 4);
+            try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
+            try testing.expect(seen.ordered_and_limited > 2 * seeds.count);
+            try testing.expect(seen.with_open_row <= seeds.count / 50);
+        }
+    }.run);
+}
+
 /// How many statements had each kind of answer.
 const SeenAnswers = struct {
     with_rows: usize = 0,
@@ -2564,6 +2951,10 @@ const SeenAnswers = struct {
     right_longer: usize = 0,
     /// How many of `with_rows` have a `USING` or a `NATURAL JOIN`.
     shared_with_rows: usize = 0,
+    /// How many statements were made for using an index, and read fewer pages than with a `NOT INDEXED`.
+    with_index: usize = 0,
+    /// How many of `with_index` gave rows.
+    with_index_and_rows: usize = 0,
     /// How many were compared without what depends on a row that sqlite3 leaves open, because the rest of the answers differed. Less than 1
     /// in 20,000, so many of these are a mistake.
     with_open_row: usize = 0,
@@ -2662,11 +3053,41 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             if (std.ascii.findIgnoreCase(query.sql, "group_concat(DISTINCT ") != null) seen.joined_distinct += 1;
         }
         if (query.is_misused and outcome.column_count == null) seen.misused += 1;
+        if (query.without_index) |without| {
+            // An index does not even change the order of the rows.
+            const expected = try answer(arena, opened.db, without);
+            errdefer log.print("another answer with NOT INDEXED\nsql: {s}\n", .{query.sql}) catch {};
+            try testing.expectEqual(expected.refusal, outcome.refusal);
+            try testing.expectEqualDeep(expected.rows, outcome.rows);
+            if (try countPages(&opened, query.sql) < try countPages(&opened, without)) {
+                seen.with_index += 1;
+                if (outcome.rows.len > 0) seen.with_index_and_rows += 1;
+            }
+        }
         if (outcome.refusal) |err| if (err == error.DatatypeMismatch) {
             seen.refused_limit += 1;
         };
     }
     try space.dir.deleteFile(space.io, database);
+}
+
+/// How many pages azito reads for `sql` if none of them is in its cache, besides those that it reads to open the file.
+fn countPages(opened: *Opened, sql: []const u8) !u64 {
+    return countPagesOf(opened, sql, .{});
+}
+
+fn countPagesOf(opened: *Opened, sql: []const u8, options: azito.Database.Options) !u64 {
+    var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+    const file = try counted.wrap(try opened.files.openReadOnly());
+    defer file.close();
+    const db: *azito.Database = try .open(testing.allocator, file, options);
+    defer db.close();
+    const before = counted.count;
+    var rows = try db.query(sql);
+    defer rows.deinit();
+    while (try rows.next()) |_| {}
+    // One more for the header of the file.
+    return counted.count - before - 1;
 }
 
 /// A statement with the values of its variables.

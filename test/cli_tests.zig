@@ -495,7 +495,8 @@ test "cli: a row without a value for an expression default stops query only if t
             bytes[start..][0..new.len].* = new.*;
             try space.dir.writeFile(space.io, .{ .sub_path = "old.db", .data = bytes });
             try expectFailure(arena, space.dir, &.{ "query", "old.db", "SELECT t FROM people" }, "azito: old.db: " ++ unsupported ++ "\n");
-            try testing.expectEqualStrings("30\tbob\n", try output(arena, space.dir, &.{ "query", "old.db", "SELECT age, name FROM people WHERE name = 'bob'" }));
+            // The index on `name` is still sorted without regard to case, which is not the order of the column any more.
+            try testing.expectEqualStrings("30\tbob\n", try output(arena, space.dir, &.{ "query", "old.db", "SELECT age, name FROM people NOT INDEXED WHERE name = 'bob'" }));
         }
     }.run, .{});
 }

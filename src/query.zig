@@ -12,6 +12,12 @@
 //! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
+//! If there is one table and the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)` or `a IS NULL`, an index that starts with these columns
+//! tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`, for one `WITHOUT ROWID`, and if the
+//! conditions list the rowids. The rowids are all found before the first row is read, and the rows are read in the order of the table, so the
+//! answer is the same as without the index. If there is no room for the pages of the index, or for what the statement holds, it runs again without it.
+//! A rowid in the index that the table does not have gives `error.Corrupt`.
+//!
 //! If a condition compares the rowid of a table with a value of the tables before it, as in `a JOIN b ON a.k = b.rowid`, only the row with that rowid
 //! is looked for. This is so with `=` and `IS`, and also in the `ON` of a `LEFT JOIN`.
 //!
@@ -84,7 +90,7 @@
 //! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
 //! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in ten ways:
+//! sqlite3 can use an index where none is used here, or another one, and it reads the rows in the order of the index. This can be seen in ten ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -101,8 +107,10 @@
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
 //!   its first row.
-//! * With an index, sqlite3 can skip rows without computing anything from them. Here a condition before the
-//!   one that uses the index is computed for those rows too, and can be refused. The other way round, sqlite3
+//! * With an index, sqlite3 can skip rows without computing anything from them. If that index is not used here, a condition before the
+//!   one that uses the index is computed for those rows too, and can be refused. sqlite3 also computes the value that it looks for in the
+//!   index before the first row, and refuses it even if there are no rows. Here the index is not used then, and the value is computed only for a row that needs
+//!   it. The other way round, sqlite3
 //!   uses only one condition for each end of a range of rowids, and here all of them count. So of
 //!   `rowid < 5 AND rowid < 3`, only sqlite3 computes the other conditions for the row 3. For an `OR` that has
 //!   more than `rowid = value` in it, sqlite3 can read the whole table, or look for the rows of one side after the
@@ -145,6 +153,7 @@ const FaultStorage = @import("fault_storage.zig").FaultStorage;
 const Fixture = @import("database_fixture.zig").Fixture;
 const having_conditions = @import("having.zig");
 const header_reader = @import("header.zig");
+const Index = @import("table_index.zig").Index;
 const Needs = @import("scan.zig").Needs;
 const record = @import("record.zig");
 const resolve = @import("resolve.zig");
@@ -258,7 +267,7 @@ pub const Plan = struct {
             for (divided.moved) |condition| try conditions.add(arena, condition);
             break :having divided.rest;
         } else null;
-        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions);
+        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions, usableIndexes(query));
         const condition_value_count = preparer.columns.items.len;
         const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
         const group_value_count = preparer.columns.items.len;
@@ -341,6 +350,13 @@ pub const Plan = struct {
     pub fn deinit(self: *Plan) void {
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// The indexes that the rows can be found with. Each of them can still have `Index.is_usable` as false.
+    fn usableIndexes(query: *const resolve.Query) []const Index {
+        if (query.tables.len != 1) return &.{};
+        const table = &query.tables[0];
+        return if (table.index == .none or table.definition.without_rowid) &.{} else table.entry.indexes;
     }
 
     /// Whether something of a row is still needed after the next one was read.
@@ -678,6 +694,8 @@ pub const Rows = struct {
     remaining: ?u64 = null,
     /// How many more rows to skip, of those for which the `WHERE` is true and that a `DISTINCT` keeps.
     to_skip: u64 = 0,
+    /// How many rows `next` has returned.
+    given_count: u64 = 0,
 
     const State = union(enum) {
         start,
@@ -726,13 +744,42 @@ pub const Rows = struct {
     pub fn next(self: *Rows) Error!?[]const Value {
         const budget = self.memory.budget;
         budget.is_full = false;
-        const found = self.findRow() catch |err| {
-            const reason = budget.explain(err);
+        const found = self.findRow() catch |err| self.findWithoutIndex(budget.explain(err)) catch |last_err| {
+            const reason = budget.explain(last_err);
             self.state = .{ .failed = reason };
             return reason;
         };
-        if (found == null) self.state = .end;
+        if (found == null) self.state = .end else self.given_count += 1;
         return found;
+    }
+
+    /// Called if the next row was refused for `reason`. If that can be the fault of an index, starts again without it, and returns the row that comes after those that
+    /// were returned already. Otherwise this returns `reason`.
+    ///
+    /// An index needs pages in the cache too, and it can be deeper than the table. And the rows that it leaves out do not add to what the statement can hold.
+    /// So without this, an index could be the only reason to refuse a statement. The rows are the same both times, and so is their order.
+    fn findWithoutIndex(self: *Rows, reason: Error) Error!?[]const Value {
+        switch (reason) {
+            error.TooBig, error.CacheFull => if (!self.source.uses_index) return reason,
+            else => return reason,
+        }
+        if (self.sorter) |*sorter| sorter.deinit();
+        if (self.seen) |*seen| seen.deinit();
+        if (self.groups) |*groups| groups.deinit();
+        self.sorter = null;
+        self.seen = null;
+        self.groups = null;
+        self.source.restartWithoutIndex();
+        self.memory.reset(.free_all);
+        const budget = self.memory.budget;
+        std.debug.assert(budget.total == 0);
+        budget.max = self.statement.database.max_held;
+        self.remaining = null;
+        self.to_skip = 0;
+        self.state = .start;
+        var to_repeat = self.given_count;
+        while (to_repeat > 0) : (to_repeat -= 1) _ = try self.findRow() orelse return null;
+        return self.findRow();
     }
 
     fn findRow(self: *Rows) Error!?[]const Value {
