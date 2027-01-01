@@ -38,8 +38,8 @@ carol	1	25
   - [ ] Subqueries, `UNION`, and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Files whose text is UTF-16
-  - [x] Finding rows with an index, for `=`, `IS`, `IN`, and ranges on one table
-  - [ ] Finding rows with an index, for joins and `WITHOUT ROWID` tables
+  - [x] Finding rows with an index, or the primary key of a `WITHOUT ROWID` table, for `=`, `IS`, `IN`, and ranges on one table
+  - [ ] Finding rows with an index, for joins
 - [ ] Writes
 - [ ] Crash safety
 - [ ] Faster than SQLite

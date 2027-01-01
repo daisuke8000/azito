@@ -43,6 +43,7 @@
 //! The statements whose conditions sqlite3 and azito can use an index for are made on their own too, by `generateIndexed`. Their tables have rowids, a
 //! `UNIQUE` constraint or index, other indexes, and only a few different values, so that many rows have the same ones. The order of the rows does not matter in
 //! these, or an `ORDER BY` leaves only one. `generateRanges` makes such statements with a `<`, `<=`, `>`, `>=`, or `BETWEEN` in each of them.
+//! `generateKeyed` makes both kinds for `WITHOUT ROWID` tables, and their conditions can be about the primary key too.
 //!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
@@ -66,6 +67,9 @@ pub const indexed_count = 60;
 
 /// How many statements with ranges of indexed columns each seed has.
 pub const range_count = 60;
+
+/// How many statements with conditions on the primary key or an index of a `WITHOUT ROWID` table each seed has.
+pub const keyed_count = 60;
 
 /// How many statements on several tables each seed has.
 pub const join_count = 60;
@@ -95,7 +99,8 @@ pub const Query = struct {
     has_right_join: bool = false,
     /// Whether there is a `USING` or a `NATURAL JOIN` in it.
     has_shared_columns: bool = false,
-    /// The same statement with a `NOT INDEXED`, if it was made for using an index.
+    /// The same statement with a `NOT INDEXED`, if it was made for using an index. For a `WITHOUT ROWID` table, its conditions are also below an `OR`, because
+    /// the primary key is used in spite of a `NOT INDEXED`.
     without_index: ?[]const u8 = null,
 };
 
@@ -148,15 +153,23 @@ pub fn generateJoins(arena: Allocator, seed: u64) !Script {
 
 /// Like `generate`, but the conditions of all statements are about columns that have an index.
 pub fn generateIndexed(arena: Allocator, seed: u64) !Script {
-    return generateForIndexes(arena, seed, indexed_count, false);
+    return generateForIndexes(arena, seed, indexed_count, .rowid, .equalities);
 }
 
 /// Like `generateIndexed`, but each statement limits a column to a range, after columns with other conditions if it is not the first one of its index.
 pub fn generateRanges(arena: Allocator, seed: u64) !Script {
-    return generateForIndexes(arena, seed, range_count, true);
+    return generateForIndexes(arena, seed, range_count, .rowid, .ranges);
 }
 
-fn generateForIndexes(arena: Allocator, seed: u64, count: usize, has_ranges: bool) !Script {
+/// Like `generateIndexed` and `generateRanges`, but the tables are `WITHOUT ROWID`, and the conditions are about their primary keys or about an index.
+pub fn generateKeyed(arena: Allocator, seed: u64) !Script {
+    return generateForIndexes(arena, seed, keyed_count, .primary_key, .both);
+}
+
+/// What a table is stored by.
+const StoredBy = enum { rowid, primary_key };
+
+fn generateForIndexes(arena: Allocator, seed: u64, count: usize, stored_by: StoredBy, kind: enum { equalities, ranges, both }) !Script {
     var prng: std.Random.DefaultPrng = .init(seed);
     var builder: Builder = .{
         .arena = arena,
@@ -166,21 +179,27 @@ fn generateForIndexes(arena: Allocator, seed: u64, count: usize, has_ranges: boo
     var setup: Io.Writer.Allocating = .init(arena);
     try setup.writer.writeAll("PRAGMA page_size = 512;\nBEGIN;\n");
     var tables: [2]IndexedTable = undefined;
-    for (&tables, 1..) |*table, number| table.* = try builder.indexedTable(&setup.writer, number);
+    for (&tables, 1..) |*table, number| table.* = try builder.indexedTable(&setup.writer, number, stored_by);
     try setup.writer.writeAll("COMMIT;\n");
 
     const queries = try arena.alloc(Query, count);
-    for (queries) |*query| query.* = try builder.indexedQuery(&tables[builder.below(tables.len)], has_ranges);
+    for (queries) |*query| query.* = try builder.indexedQuery(&tables[builder.below(tables.len)], switch (kind) {
+        .equalities => false,
+        .ranges => true,
+        .both => builder.chance(1, 2),
+    });
     return .{ .setup = setup.written(), .queries = queries };
 }
 
-/// A table with rowids. Its last column is `pad`, which makes the rows long and is in no index.
+/// Its last column is `pad`, which makes the rows long and is in no index.
 const IndexedTable = struct {
     name: []const u8,
     /// Without `pad`.
     columns: []const []const u8,
     /// The columns of each index, in order.
     keys: []const []const []const u8,
+    /// The columns of the primary key if the table is `WITHOUT ROWID`. Then `keys` has them too.
+    primary_key: ?[]const []const u8,
     literals: []const []const u8,
 };
 
@@ -484,14 +503,15 @@ const Builder = struct {
     }
 
     /// Writes the SQL that makes one table for `indexedQuery`.
-    fn indexedTable(self: *Builder, out: *Io.Writer, number: usize) !IndexedTable {
+    fn indexedTable(self: *Builder, out: *Io.Writer, number: usize, stored_by: StoredBy) !IndexedTable {
         const name = try self.format("t{d}", .{number});
         const columns: []const []const u8 = (&[_][]const u8{ "a", "b", "c", "d" })[0 .. 3 + self.below(2)];
         var keys: std.ArrayList([]const []const u8) = .empty;
-        try out.print("CREATE TABLE {s}({s}", .{ name, self.pick(&.{ "", "id INTEGER PRIMARY KEY, " }) });
+        try out.print("CREATE TABLE {s}({s}", .{ name, if (stored_by == .rowid) self.pick(&.{ "", "id INTEGER PRIMARY KEY, " }) else "" });
         for (columns) |column| {
             try out.print("{s} {s}{s}", .{ column, self.pick(&types), self.pick(&collations) });
-            if (self.chance(1, 8)) {
+            // Without rowids, a table with such a column would have few rows.
+            if (stored_by == .rowid and self.chance(1, 8)) {
                 try out.writeAll(" UNIQUE");
                 try keys.append(self.arena, try self.arena.dupe([]const u8, &.{column}));
             }
@@ -503,13 +523,24 @@ const Builder = struct {
             try keys.append(self.arena, try self.indexedColumns(out, columns, 2));
             try out.writeAll(")");
         }
-        try out.writeAll(");\n");
+        var primary_key: ?[]const []const u8 = null;
+        if (stored_by == .primary_key) {
+            try out.writeAll(", PRIMARY KEY(");
+            // With only a few columns, there are few rows, because no two can have the same values.
+            primary_key = try self.indexedColumns(out, columns, if (self.chance(1, 5)) 1 else 3);
+            try out.writeAll(")");
+            // About half of the statements are about the primary key.
+            try keys.appendNTimes(self.arena, primary_key.?, 1 + keys.items.len + self.below(3));
+        }
+        try out.print("){s};\n", .{if (stored_by == .rowid) "" else " WITHOUT ROWID"});
         // Most of them come before all rows. A unique one leaves out a row whose values are there already.
         const late_index = self.below(6);
+        // Most rows of a `WITHOUT ROWID` table are left out, because they have a NULL or the values of another one in the primary key.
+        const tries: usize = if (stored_by == .rowid) 1 else 4;
         for (0..1 + self.below(4)) |i| {
-            if (i == late_index) try self.indexedRows(out, name, columns, null);
+            if (i == late_index) try self.indexedRows(out, name, columns, tries, null);
             // Rows that are there already can have the same values.
-            const is_unique = i < late_index and self.chance(1, 3);
+            const is_unique = i < late_index and self.chance(1, if (stored_by == .rowid) 3 else 8);
             try out.print("CREATE {s}INDEX {s}_{d} ON {s}(", .{ if (is_unique) "UNIQUE " else "", name, i, name });
             try keys.append(self.arena, try self.indexedColumns(out, columns, if (is_unique) 2 else 1));
             // azito may not use these.
@@ -521,10 +552,11 @@ const Builder = struct {
             try out.writeAll(";\n");
         }
         var literals: std.ArrayList([]const u8) = .empty;
-        try self.indexedRows(out, name, columns, &literals);
-        if (self.chance(1, 2)) try out.print("DELETE FROM {s} WHERE rowid % 5 = 2;\n", .{name});
-        if (self.chance(1, 2)) try out.print("UPDATE OR IGNORE {s} SET {s} = {s} WHERE rowid % 7 = 3;\n", .{ name, self.pick(columns), self.pick(literals.items) });
-        return .{ .name = name, .columns = columns, .keys = keys.items, .literals = literals.items };
+        try self.indexedRows(out, name, columns, tries, &literals);
+        const number_of_row = if (stored_by == .rowid) "rowid" else "length(a || b)";
+        if (self.chance(1, 2)) try out.print("DELETE FROM {s} WHERE {s} % 5 = 2;\n", .{ name, number_of_row });
+        if (self.chance(1, 2)) try out.print("UPDATE OR IGNORE {s} SET {s} = {s} WHERE {s} % 7 = 3;\n", .{ name, self.pick(columns), self.pick(literals.items), number_of_row });
+        return .{ .name = name, .columns = columns, .keys = keys.items, .primary_key = primary_key, .literals = literals.items };
     }
 
     /// Writes the terms of an index, and returns their columns.
@@ -538,14 +570,14 @@ const Builder = struct {
         return key;
     }
 
-    /// Writes rows with only a few different values in each column. Adds these to `literals`.
-    fn indexedRows(self: *Builder, out: *Io.Writer, name: []const u8, columns: []const []const u8, literals: ?*std.ArrayList([]const u8)) !void {
+    /// Writes rows with only a few different values in each column. Adds these to `literals`. There are about 50 rows for each of `tries`.
+    fn indexedRows(self: *Builder, out: *Io.Writer, name: []const u8, columns: []const []const u8, tries: usize, literals: ?*std.ArrayList([]const u8)) !void {
         var pool: [7]Value = undefined;
         for (&pool) |*value| {
             value.* = self.cell();
             if (literals) |list| try list.append(self.arena, try self.literal(value.*));
         }
-        for (0..20 + self.below(60)) |_| {
+        for (0..tries * (20 + self.below(60))) |_| {
             try out.print("INSERT OR IGNORE INTO {s}(", .{name});
             for (columns) |column| try out.print("{s}, ", .{column});
             try out.writeAll("pad) VALUES (");
@@ -571,7 +603,10 @@ const Builder = struct {
         while (self.chance(1, 3)) {
             var other: Io.Writer.Allocating = .init(self.arena);
             switch (self.below(4)) {
-                0 => try other.writer.print("rowid {s} {d}", .{ self.pick(&.{ ">", ">=", "<", "<=" }), self.below(70) }),
+                0 => if (from.primary_key) |primary_key|
+                    try other.writer.writeAll(try self.rangeCondition(self.pick(primary_key), from))
+                else
+                    try other.writer.print("rowid {s} {d}", .{ self.pick(&.{ ">", ">=", "<", "<=" }), self.below(70) }),
                 1 => try other.writer.writeAll(try self.indexedCondition(self.pick(from.columns), from.literals)),
                 else => try self.condition(&other.writer, from.columns, from.literals),
             }
@@ -580,6 +615,7 @@ const Builder = struct {
         self.random.shuffle([]const u8, conditions.items);
         const where = try std.mem.join(self.arena, " AND ", conditions.items);
 
+        if (from.primary_key) |primary_key| return self.keyedQuery(from, primary_key, where);
         const column = self.pick(from.columns);
         const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
             0, 1, 2 => .rows,
@@ -611,6 +647,37 @@ const Builder = struct {
             .without_index = try self.format("SELECT {s} FROM {s} NOT INDEXED WHERE {s}{s}", .{ start, from.name, where, rest.written() }),
             .column_count = if (column_count == 0) from.columns.len + 2 else column_count,
             .has_limit = has_limit,
+            .is_ordered = kind == .ordered or kind == .groups,
+            .has_aggregate = kind == .all_rows,
+            .is_grouped = kind == .groups,
+        };
+    }
+
+    /// Makes a statement with the condition `where` on a `WITHOUT ROWID` table. Nothing in it depends on the order of the rows, or on which of several equal
+    /// values is given.
+    fn keyedQuery(self: *Builder, from: *const IndexedTable, primary_key: []const []const u8, where: []const u8) !Query {
+        const column = self.pick(from.columns);
+        const result, const rest: []const u8, const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
+            0, 1, 2 => .{ self.pick(&.{ "*", "a, pad", "typeof(b), c", "a || b", "pad, a, b, c" }), "", .rows },
+            3, 4, 5 => ordered: {
+                var order: Io.Writer.Allocating = .init(self.arena);
+                try order.writer.writeAll(" ORDER BY ");
+                if (self.chance(1, 2)) try order.writer.print("{s}{s}, ", .{ column, self.pick(&directions) });
+                // Two rows can have the same key with the collation of the column, if another one is written in the `PRIMARY KEY`.
+                for (primary_key, 0..) |one, i| try order.writer.print("{s}{s} COLLATE binary{s}", .{ if (i == 0) "" else ", ", one, self.pick(&directions) });
+                if (self.chance(1, 2)) try self.limit(&order.writer, false);
+                break :ordered .{ self.pick(&.{ "*", "a, b, pad", "typeof(c), b" }), order.written(), .ordered };
+            },
+            6 => .{ self.pick(&.{ "count(*), count(a)", "count(b), count(DISTINCT typeof(b))", "max(length(pad)), min(length(a)), total(length(b))" }), "", .all_rows },
+            else => .{ try self.format("typeof({s}), count(*)", .{column}), try self.format(" GROUP BY typeof({s}) ORDER BY 1", .{column}), .groups },
+        };
+        // sqlite3 and azito use the primary key in spite of it.
+        const not_indexed = if (self.chance(1, 6)) " NOT INDEXED" else "";
+        return .{
+            .sql = try self.format("SELECT {s} FROM {s}{s} WHERE {s}{s}", .{ result, from.name, not_indexed, where, rest }),
+            .without_index = try self.format("SELECT {s} FROM {s} NOT INDEXED WHERE (({s}) OR 0){s}", .{ result, from.name, where, rest }),
+            .column_count = if (result[0] == '*') from.columns.len + 1 else 1 + std.mem.count(u8, result, ","),
+            .has_limit = std.mem.find(u8, rest, " LIMIT ") != null,
             .is_ordered = kind == .ordered or kind == .groups,
             .has_aggregate = kind == .all_rows,
             .is_grouped = kind == .groups,
@@ -1394,4 +1461,21 @@ test "query_gen: a seed always makes the same statements for ranges, and each ha
         try testing.expectEqualStrings(query.sql, try std.mem.replaceOwned(u8, arena, query.without_index.?, " NOT INDEXED", ""));
         try testing.expect(std.mem.findAny(u8, query.sql, "<>") != null or std.mem.find(u8, query.sql, "BETWEEN") != null);
     }
+}
+
+test "query_gen: a seed always makes the same statements for WITHOUT ROWID tables, and some have a NOT INDEXED" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generateKeyed(arena, 1);
+    try testing.expectEqualDeep(first, try generateKeyed(arena, 1));
+    try testing.expectEqual(keyed_count, first.queries.len);
+    try testing.expectEqual(2, std.mem.count(u8, first.setup, " WITHOUT ROWID;"));
+    var not_indexed: usize = 0;
+    for (first.queries) |query| {
+        not_indexed += @intFromBool(std.mem.find(u8, query.sql, " NOT INDEXED") != null);
+        try testing.expect(std.mem.find(u8, query.without_index.?, " OR 0)") != null);
+        try testing.expect(std.mem.find(u8, query.sql, "rowid") == null);
+    }
+    try testing.expect(not_indexed > 0 and not_indexed < keyed_count / 2);
 }

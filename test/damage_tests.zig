@@ -205,8 +205,7 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             defer rows.deinit();
             try countRows(&rows, steps);
         }
-        if (table.definition.without_rowid) continue;
-        try runPrepared(gpa, db, entry.name, steps);
+        if (!table.definition.without_rowid) try runPrepared(gpa, db, entry.name, steps);
         for (entry.indexes) |index| if (index.is_usable) {
             const column = columns[index.key[0].source.column].name;
             try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" IN (?1, 7, 'bob') AND \"{s}\" IS ?1", gpa, db, entry.name, column, steps);

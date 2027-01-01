@@ -154,6 +154,30 @@ pub const IndexCursor = struct {
         };
     }
 
+    /// Reads some values of the current item. `places` has one entry for each value that the item has: where it goes in `values`, or
+    /// null if it is not needed. `arena` owns the texts and blobs. Can be called only while the cursor points to an item. An item
+    /// with more or fewer values gives `error.Corrupt`.
+    pub fn readValues(self: *const IndexCursor, arena: Allocator, places: []const ?usize, values: []Value) Error!void {
+        const reader = try self.path.contentReader();
+        var fields: ItemFields = undefined;
+        try fields.init(reader);
+        var contents = reader.forward();
+        for (places) |place| {
+            const field = try fields.next() orelse return error.Corrupt;
+            const at = place orelse continue;
+            const bytes = try arena.alloc(u8, field.len);
+            try contents.read(bytes, @intCast(field.offset));
+            values[at] = try field.decode(bytes);
+        }
+        if (try fields.next() != null) return error.Corrupt;
+    }
+
+    /// The length of the whole content of the current item, which fits in the file. Can be called only while the cursor points to
+    /// an item.
+    pub fn contentLen(self: *const IndexCursor) Error!usize {
+        return (try self.path.contentReader()).payload.len;
+    }
+
     /// How many overflow pages the current item has. Can be called only while the cursor points to an item.
     pub fn overflowPageCount(self: *const IndexCursor) Error!usize {
         return (try self.path.contentReader()).page_count;
@@ -866,6 +890,28 @@ test "index cursor: too small a cache is reported while searching and walking ba
     try testing.expectError(error.CacheFull, cursor.last());
     try testing.expectError(error.CacheFull, seekInteger(&cursor, 5, .first));
     try testing.expectEqual(0, fixture.borrowed());
+}
+
+test "index cursor: the values that are asked for are read from an item, which has no more and no fewer" {
+    // The values are `a`, 7, `bc`, and NULL.
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .index_items = &.{"\x05\x0f\x01\x11\x00a\x07bc"} }}, .{});
+    defer fixture.deinit();
+    var cursor = fixture.indexCursor(2);
+    defer cursor.deinit();
+    try testing.expect(try cursor.first());
+    try testing.expectEqual(9, try cursor.contentLen());
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var values: [2]Value = undefined;
+    try cursor.readValues(arena, &.{ 1, null, 0, null }, &values);
+    try testing.expectEqualDeep(&[_]Value{ .{ .text = "bc" }, .{ .text = "a" } }, &values);
+    try cursor.readValues(arena, &.{ null, 1, null, 0 }, &values);
+    try testing.expectEqualDeep(&[_]Value{ .null, .{ .integer = 7 } }, &values);
+    for ([_][]const ?usize{ &.{}, &.{ 0, 1, null }, &.{ 0, 1, null, null, null } }) |places| {
+        try testing.expectError(error.Corrupt, cursor.readValues(arena, places, &values));
+    }
 }
 
 test "index cursor: the rowid is the last value of an item, and anything else there is corrupt" {

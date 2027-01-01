@@ -13,7 +13,8 @@
 //!
 //! If there is only one table, `index_search.zig` can find the rowids of the rows that can meet the conditions with an index. This is done before the
 //! first row is read, and then these rows are read in the order of the table. It is not done if the conditions list the rowids anyway, or if they limit
-//! the rowid and have only a range for the index.
+//! the rowid and have only a range for the index. In a `WITHOUT ROWID` table, the index gives the primary keys of these rows instead. If the conditions are about the
+//! primary key itself, the rows are looked for in the table alone, one after the other.
 //!
 //! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
 //! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
@@ -35,6 +36,7 @@ const Entry = @import("schema.zig").Entry;
 const evaluate = @import("evaluate.zig");
 const index_search = @import("index_search.zig");
 const Index = @import("table_index.zig").Index;
+const IndexCursor = @import("index_cursor.zig").IndexCursor;
 const Expression = @import("evaluate.zig").Expression;
 const missingValue = @import("default_value.zig").missingValue;
 const Outer = @import("conditions.zig").Outer;
@@ -110,8 +112,8 @@ pub const Conditions = struct {
         }
     };
 
-    /// `rows` has prepared nothing before. Adds the values that the conditions need to it. `indexes` are those that can be used. There can be some only
-    /// if there is one table, and that has rowids.
+    /// `rows` has prepared nothing before. Adds the values that the conditions need to it. `indexes` are those that can be used, as for `index_search.Finder`. There can
+    /// be some only if there is one table.
     pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected, indexes: []const Index) evaluate.PrepareError!Conditions {
         std.debug.assert(indexes.len == 0 or rows.definitions.len == 1);
         var finder: ?index_search.Finder = if (indexes.len > 0) try .init(arena, rows.definitions[0], rows.variables, indexes) else null;
@@ -288,6 +290,8 @@ pub const Scan = struct {
         first_row_error: ?evaluate.Error = null,
         /// The way through `ranges`. It starts again each time the table is read.
         walk: ?Walk = null,
+        /// Which rows of a `WITHOUT ROWID` table are read, if its primary key or an index tells that. There is only one table then, so it is read only once.
+        key_walk: ?KeyWalk = null,
         /// Whether the cursor is at a row, or `is_null_row`.
         is_at_row: bool = false,
         /// Whether the current row is the one of NULLs, because no row of the table matches, or because a row of a later table never matched. Then
@@ -306,7 +310,8 @@ pub const Scan = struct {
         counted: std.ArrayList(Counted) = .empty,
         /// The same by rowid, for a table with `Conditions.OfTable.lookup`. Of that one, other rows are read each time, so they have no numbers.
         counted_rowids: std.AutoHashMapUnmanaged(i64, Counted) = .empty,
-        /// Owns what was read from the current row while the tables after it are read. The last table does not need it for that.
+        /// Owns what was read from the current row while the tables after it are read. The last table does not need it for that. Also owns the values in `key_walk`
+        /// if that goes through the primary key.
         memory: evaluate.Memory,
         /// Those of this table and of the ones before it that the conditions need.
         values: []const record.Value = &.{},
@@ -362,6 +367,7 @@ pub const Scan = struct {
             level.counted.deinit(level.memory.budget.gpa);
             level.counted_rowids.deinit(level.memory.budget.gpa);
             level.matched.deinit(level.memory.budget.gpa);
+            if (level.key_walk) |*walk| walk.deinit();
             level.memory.deinit();
         }
         self.levels = &.{};
@@ -443,19 +449,34 @@ pub const Scan = struct {
         if (self.plan.conditions.by_table[table].index) |*search| try self.limitToIndex(table, search);
     }
 
-    /// Leaves only the rowids in `ranges` that `search` finds, unless the index should not be used.
+    /// Leaves only the rows that `search` finds, unless the index should not be used.
     fn limitToIndex(self: *Scan, table: usize, search: *const index_search.Search) Error!void {
         const level = &self.levels[table];
         // If a value was refused, that counts as soon as there is a row, whether the other conditions are true for it or not.
         if (self.avoids_indexes or level.first_row_error != null) return;
         if (level.ranges) |ranges| if (ranges.len == 0) return;
         const path = switch (self.cursors.items[table].tree) {
-            .rows => |*tree| &tree.path,
-            .keys => unreachable, // No index is given for a table without rowids.
+            inline else => |*tree| &tree.path,
         };
         const memory = &level.memory;
         const gpa = memory.budget.gpa;
         self.uses_index = true;
+        switch (search.target) {
+            .rowid => {},
+            .row => {
+                // The values are needed until the last row, so they stay in `memory`.
+                if (try search.start(memory, path.pager)) |items| {
+                    level.key_walk = .{ .items = items };
+                    return;
+                }
+                self.uses_index = false;
+                return memory.reset(.free_all);
+            },
+            .primary_key => {
+                if (try search.findKeys(gpa, memory, path.pager, path.usable_size)) |keys| level.key_walk = .{ .found_keys = keys } else self.uses_index = false;
+                return memory.reset(.free_all);
+            },
+        }
         var ranges = try search.find(gpa, memory, path.pager, path.usable_size) orelse {
             self.uses_index = false;
             return memory.reset(.free_all);
@@ -628,6 +649,8 @@ pub const Scan = struct {
         }
         level.is_at_row = if (level.walk) |*walk|
             try walk.next(cursor)
+        else if (level.key_walk) |*walk|
+            try walk.next(&cursor.tree.keys)
         else if (is_backward)
             try if (is_first) cursor.last() else cursor.previous()
         else
@@ -821,6 +844,28 @@ const TableNeeds = struct {
             } else try missingValue(arena, stored.column.*);
             values[stored.place] = Cursor.convertStored(value, stored.column.*);
         }
+    }
+};
+
+/// Moves a cursor through some rows of a `WITHOUT ROWID` table, in the order of the table.
+const KeyWalk = union(enum) {
+    /// The conditions are about the primary key.
+    items: index_search.Items,
+    /// An index gave their primary keys.
+    found_keys: index_search.FoundKeys,
+
+    fn deinit(self: *KeyWalk) void {
+        switch (self.*) {
+            .items => {},
+            .found_keys => |*keys| keys.deinit(),
+        }
+    }
+
+    /// Returns false when there are no more rows.
+    fn next(self: *KeyWalk, cursor: *IndexCursor) Cursor.Error!bool {
+        return switch (self.*) {
+            inline else => |*rows| rows.next(cursor),
+        };
     }
 };
 
