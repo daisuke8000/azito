@@ -1053,15 +1053,42 @@ fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
         var statements: std.ArrayList([]const u8) = .empty;
         try statements.appendSlice(arena, &fixed_statements);
         for (script.queries) |query| try statements.append(arena, query.sql);
-        for (statements.items) |sql| for (std.enums.values(Target.Way)) |way| {
-            const measured = try target.measure(way, sql);
-            try testing.expect(measured.allocations > 0);
-            var reported: usize = 0;
-            for (0..measured.allocations) |index| reported += @intFromBool(try target.failAllocation(way, sql, index, measured.answer));
-            try testing.expect(reported > 0);
-            // The same connection still gives the same answer.
-            try testing.expectEqualDeep(measured, try target.measure(way, sql));
-        };
+        for (statements.items) |sql| try failEveryAllocation(&target, sql);
+    }
+
+    // Each statement finds 400 rows with an index, so that what is kept of them does not fit in memory that is there already.
+    _ = arena_state.reset(.retain_capacity);
+    var target: Target = undefined;
+    try target.init(try createDatabase(arena, space, sqlite3,
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800) INSERT INTO t SELECT i, i % 2, i FROM n;
+        \\CREATE INDEX ta ON t(a);
+        \\CREATE TABLE w(id INT PRIMARY KEY, a INT, b INT) WITHOUT ROWID;
+        \\INSERT INTO w SELECT * FROM t;
+        \\CREATE INDEX wa ON w(a);
+    ));
+    defer target.deinit();
+    for ([_][]const u8{
+        // The index has all that is needed.
+        "SELECT id, a FROM t WHERE a = 1",
+        "SELECT sum(id) FROM t WHERE a = 1 AND id > 10",
+        "SELECT id, a FROM w WHERE a = 1",
+        // The table is needed too.
+        "SELECT b FROM t WHERE a = 1",
+        "SELECT b FROM w WHERE a = 1",
+    }) |sql| try failEveryAllocation(&target, sql);
+}
+
+/// Runs `sql` once for each of its allocations, which then fails with all later ones.
+fn failEveryAllocation(target: *Target, sql: []const u8) !void {
+    for (std.enums.values(Target.Way)) |way| {
+        const measured = try target.measure(way, sql);
+        try testing.expect(measured.allocations > 0);
+        var reported: usize = 0;
+        for (0..measured.allocations) |index| reported += @intFromBool(try target.failAllocation(way, sql, index, measured.answer));
+        try testing.expect(reported > 0);
+        // The same connection still gives the same answer.
+        try testing.expectEqualDeep(measured, try target.measure(way, sql));
     }
 }
 

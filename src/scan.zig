@@ -483,8 +483,10 @@ pub const Scan = struct {
         if (search.cover) |*cover| {
             if (try search.findItems(gpa, memory, path.pager, path.usable_size)) |items| {
                 defer gpa.free(items);
+                // Before the assignment, because one that fails in the middle would leave a walk without a cursor, which is freed later.
+                const within = try itemsWithin(self.arena.allocator(), items, level.ranges orelse rowid_range.everything);
                 level.item_walk = .{
-                    .items = try itemsWithin(self.arena.allocator(), items, level.ranges orelse rowid_range.everything),
+                    .items = within,
                     .is_backward = self.plan.tables[table].is_backward,
                     .cover = cover,
                     .cursor = .init(path.pager, path.usable_size, search.root_page),
