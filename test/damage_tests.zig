@@ -1460,10 +1460,12 @@ fn runJoins() !void {
     const deepest = azito.sql_expression.max_depth - 1;
     // How many times a part is there, how the statement ends, and what is around the part.
     for ([_]struct { usize, ?anyerror, []const u8, []const u8, []const u8, []const u8, []const u8 }{
-        .{ 100_000, error.Unsupported, from, "a,", "a", "", "" },
-        .{ 20_000, error.Unsupported, from ++ "a", " NATURAL LEFT JOIN a", "", "", "" },
-        .{ 20_000, error.Unsupported, from ++ "a", " JOIN a ON 1", "", "", "" },
-        .{ 100_000, error.Unsupported, from ++ "a JOIN b USING (", "k,", "k", "", ")" },
+        .{ 100_000, error.TooManyTables, from, "a,", "a", "", "" },
+        .{ 20_000, error.TooManyTables, from ++ "a", " NATURAL LEFT JOIN a", "", "", "" },
+        .{ 20_000, error.TooManyTables, from ++ "a", " JOIN a ON 1", "", "", "" },
+        .{ 63, error.Unsupported, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
+        .{ 64, error.TooManyTables, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
+        .{ 40_000, error.Unsupported, from ++ "people a JOIN people b USING (", "name,", "name", "", ")" },
         .{ 100_000, error.Syntax, from ++ "a ", "LEFT ", "JOIN b", "", "" },
         // Parentheses that change nothing, and those that never end.
         .{ 100_000, null, from, "(", "people", ")", "" },
@@ -1482,4 +1484,12 @@ fn runJoins() !void {
         _ = arena_state.reset(.free_all);
         try bounded.expect(expected, try nested(arena_state.allocator(), head, before, count, middle, after, tail));
     }
+    // Each of these names stands for the columns of all 64 tables.
+    _ = arena_state.reset(.free_all);
+    const arena = arena_state.allocator();
+    const joins = try nested(arena, " FROM people", " NATURAL FULL JOIN people", 63, "", "", "");
+    try bounded.expect(error.StatementTooLarge, try nested(arena, "SELECT 1 IN (", "name,", 40_000, "name", "", try std.mem.concat(arena, u8, &.{ ")", joins })));
+    const pairs = try nested(arena, " JOIN people USING (", "name,", 40_000, "name", "", ") FULL JOIN people");
+    try bounded.expect(error.TooManyTables, try std.mem.concat(arena, u8, &.{ "SELECT 1", joins, " NATURAL FULL JOIN people" }));
+    try bounded.expect(error.StatementTooLarge, try std.mem.concat(arena, u8, &.{ "SELECT 1", joins, pairs }));
 }

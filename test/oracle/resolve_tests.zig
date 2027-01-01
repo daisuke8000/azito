@@ -2,7 +2,8 @@
 //!
 //! sqlite3 cannot be asked what a name stands for. Instead, every table has a copy with the same rows, whose columns are
 //! called `c0`, `c1`, and so on. sqlite3 answers the source on the table, and the statement that azito resolved on the copy.
-//! No name that a source uses exists there, so a name that azito takes for something else gives other rows.
+//! No name that a source uses exists there, so a name that azito takes for something else gives other rows. Of several tables, the
+//! copies are called `t0`, `t1`, and so on.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,7 @@ const Io = std.Io;
 const testing = std.testing;
 const azito = @import("azito");
 const oracle = @import("sqlite3.zig");
+const query_tests = @import("query_tests.zig");
 const seeds = @import("seeds.zig");
 const statements = @import("statements.zig");
 const Workspace = @import("workspace.zig").Workspace;
@@ -17,6 +19,7 @@ const Entry = azito.schema.Entry;
 const Query = azito.resolve.Query;
 const resolve = azito.resolve;
 const sql_select = azito.sql_select;
+const sql_token = azito.sql_token;
 
 const Table = struct {
     name: []const u8,
@@ -42,8 +45,19 @@ const tables = [_]Table{
     .{ .name = "d", .columns = &.{ .{ "i", "INTEGER PRIMARY KEY DESC" }, .{ "false", "" }, .{ "x", "" } }, .rows = "(7, 1, 'a'), (6, 0, 'b'), (8, 1, 'A')" },
 };
 
-fn writeTables(arena: Allocator, list: *std.ArrayList(statements.Statement), entries: *std.ArrayList(Entry)) !void {
-    for (&tables, 0..) |*table, number| {
+/// These are for joins. Some of their columns have the same name.
+const joined_tables = [_]Table{
+    .{ .name = "a", .columns = &.{ .{ "id", "INTEGER PRIMARY KEY" }, .{ "k", "" }, .{ "x", "TEXT COLLATE NOCASE" } }, .rows = "(1, 1, 'P'), (2, 2, 'q'), (3, NULL, 'r')" },
+    .{ .name = "b", .columns = &.{ .{ "id", "INTEGER PRIMARY KEY" }, .{ "k", "INT" }, .{ "y", "TEXT" } }, .rows = "(1, 1, 'p'), (2, 1, 'pp'), (3, 3, 'Q'), (4, NULL, 'n')" },
+    // Here, `id` is an ordinary column.
+    .{ .name = "c", .columns = &.{ .{ "k", "INT" }, .{ "z", "INT" }, .{ "id", "INT" } }, .rows = "(1, 7, 4), (3, 8, 1), (5, 9, 2), (2, 6, NULL)" },
+    .{ .name = "w", .columns = &.{ .{ "k", "INTEGER PRIMARY KEY" }, .{ "v", "INT" } }, .options = " WITHOUT ROWID", .rows = "(1, 5), (3, 1), (6, 2)" },
+    // This hides one name of the rowid.
+    .{ .name = "o", .columns = &.{ .{ "oid", "INT" }, .{ "z", "INT" } }, .rows = "(12, 7), (13, 3)" },
+};
+
+fn writeTables(arena: Allocator, tables_to_write: []const Table, list: *std.ArrayList(statements.Statement), entries: *std.ArrayList(Entry)) !void {
+    for (tables_to_write, 0..) |*table, number| {
         const sql = try definitionOf(arena, table, null);
         try entries.append(arena, .{
             .object = .{ .table = .{ .definition = (try azito.create_table.parse(arena, sql)).? } },
@@ -73,17 +87,50 @@ fn definitionOf(arena: Allocator, table: *const Table, copy: ?usize) ![]const u8
     return out.written();
 }
 
-/// Writes the statement for the copy of its table.
-fn writeQuery(out: *Io.Writer, query: *const Query, entries: []const Entry) !void {
+/// Writes the statement for the copies of its tables.
+fn writeQuery(arena: Allocator, out: *Io.Writer, query: *const Query, entries: []const Entry) !void {
+    if (query.tables.len < 2) return writeClauses(out, query, entries);
+    var text: Io.Writer.Allocating = .init(arena);
+    try writeClauses(&text.writer, query, entries);
+    // The names of the first table have nothing before them.
+    var tokens: sql_token.Tokenizer = .{ .source = text.written() };
+    var end: usize = 0;
+    var follows_dot = false;
+    while (try tokens.next()) |token| {
+        try out.writeAll(tokens.source[end..token.start]);
+        const word = tokens.source[token.start..token.end];
+        const is_column = word[0] == 'c' and word.len > 1 and std.mem.findNone(u8, word[1..], "0123456789") == null;
+        if (token.tag == .word and !follows_dot and (is_column or std.mem.eql(u8, word, "rowid"))) try out.writeAll("t0.");
+        try out.writeAll(word);
+        follows_dot = token.tag == .dot;
+        end = token.end;
+    }
+}
+
+fn writeClauses(out: *Io.Writer, query: *const Query, entries: []const Entry) !void {
     try out.writeAll(if (query.is_distinct) "SELECT DISTINCT " else "SELECT ");
     for (query.columns, 0..) |*column, i| try out.print("{s}{f}", .{ if (i == 0) "" else ", ", &column.expression });
-    if (query.table) |table| {
+    for (query.tables, 0..) |*table, t| {
         const number = for (entries, 0..) |*entry, i| {
             if (entry == table.entry) break i;
         } else return error.UnknownEntry;
-        try out.print(" FROM copy{d}", .{number});
+        try out.writeAll(if (t == 0) " FROM" else switch (table.join) {
+            .inner => " JOIN",
+            .cross => " CROSS JOIN",
+            .left => " LEFT JOIN",
+            .right => " RIGHT JOIN",
+            .full => " FULL JOIN",
+        });
+        try out.print(" copy{d}", .{number});
+        if (query.tables.len > 1) try out.print(" AS t{d}", .{t});
+        switch (table.condition) {
+            .none => {},
+            .on => |conditions| for (conditions, 0..) |condition, i| try out.print("{s}{f}", .{ if (i == 0) " ON " else " AND ", condition }),
+            .equal => |pairs| for (pairs, 0..) |pair, i| try out.print("{s}{f} = {f}", .{ if (i == 0) " ON " else " AND ", pair.left, pair.right }),
+        }
     }
     if (query.where) |*where| try out.print(" WHERE {f}", .{where});
+    for (query.moved, 0..) |condition, i| try out.print("{s}{f}", .{ if (i == 0 and query.where == null) " WHERE " else " AND ", condition });
     for (query.group_by, 0..) |*term, i| {
         try out.writeAll(if (i == 0) " GROUP BY " else ", ");
         try writeTerm(out, term);
@@ -122,13 +169,22 @@ const Seen = struct {
     excluded: usize = 0,
 };
 
-/// Compares every one of `sources`.
+/// Compares every one of `sources`, which use `tables`.
 fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources: []const []const u8, seen: *Seen) !void {
+    return compareWith(&tables, .same, arena, space, sqlite3, sources, seen);
+}
+
+/// Compares every one of `sources`, which use `joined_tables`. sqlite3 can read the tables of a join in any order.
+fn compareJoins(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources: []const []const u8, seen: *Seen) !void {
+    return compareWith(&joined_tables, .any, arena, space, sqlite3, sources, seen);
+}
+
+fn compareWith(used_tables: []const Table, order: query_tests.Order, arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources: []const []const u8, seen: *Seen) !void {
     var log: Io.Writer.Allocating = .init(arena);
     errdefer std.debug.print("{s}", .{log.written()});
     var list: std.ArrayList(statements.Statement) = .empty;
     var entries: std.ArrayList(Entry) = .empty;
-    try writeTables(arena, &list, &entries);
+    try writeTables(arena, used_tables, &list, &entries);
     const setup_len = list.items.len;
 
     const Outcome = union(enum) { written: []const u8, refused: resolve.Error };
@@ -139,7 +195,7 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources:
         const select = (try reader.next()).?;
         if (resolve.resolve(arena, &select, entries.items)) |query| {
             var out: Io.Writer.Allocating = .init(arena);
-            try writeQuery(&out.writer, &query, entries.items);
+            try writeQuery(arena, &out.writer, &query, entries.items);
             outcome.* = .{ .written = out.written() };
             for ([_][]const u8{ source, out.written() }) |sql| try list.append(arena, .{ .sql = sql, .columns = query.columns.len });
         } else |err| {
@@ -164,7 +220,10 @@ fn compare(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, sources:
                 errdefer std.debug.print("azito: {s}\nafter azito: {any} {?s}\n", .{ written, answer_to_written.rows, answer_to_written.refusal });
                 try testing.expectEqual(null, answer.refusal);
                 try testing.expectEqual(null, answer_to_written.refusal);
-                try testing.expectEqualDeep(answer.rows, answer_to_written.rows);
+                switch (order) {
+                    .same => try testing.expectEqualDeep(answer.rows, answer_to_written.rows),
+                    .any => try testing.expectEqualDeep(try query_tests.sorted(arena, answer.rows), try query_tests.sorted(arena, answer_to_written.rows)),
+                }
                 seen.answered += 1;
             },
             .refused => |err| {
@@ -192,6 +251,10 @@ fn reasonsOf(err: resolve.Error) []const []const u8 {
         error.MissingTable => &.{"no tables specified"},
         error.UnknownIndex => &.{"no such index: "},
         error.UnknownColumn => &.{"no such column: "},
+        error.AmbiguousColumn => &.{ "ambiguous column name: ", "ambiguous reference to " },
+        error.UnknownJoinColumn => &.{"cannot join using column "},
+        error.TableNotJoinedYet => &.{"ON clause references tables to its right"},
+        error.TooManyTables => &.{ "at most 64 tables in a join", "too many FROM clause terms, max: 200" },
         error.MisusedAlias => &.{ "misuse of aliased aggregate ", "misuse of aggregate: ", "aggregate functions are not allowed in the GROUP BY clause" },
         error.MisusedAggregate => &.{ "misuse of aggregate function ", "aggregate functions are not allowed in the GROUP BY clause" },
         error.MisusedHaving => &.{"HAVING clause on a non-aggregate query"},
@@ -580,6 +643,252 @@ test "resolve: random statements have the same rows after their names are resolv
             // The comparison means little if few of them have an answer.
             try testing.expect(seen.answered > per_seed * seeds.count / 2);
             try testing.expect(seen.refused > per_seed * seeds.count / 20);
+        }
+    }.run);
+}
+
+test "resolve: well-known joins have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            const answered = [_][]const u8{
+                "SELECT * FROM a, b",
+                "SELECT * FROM a p, a q",
+                "SELECT p.id, q.id, p.x, main.Q.x FROM a p, a q",
+                "SELECT x, y, a.id, B.k FROM a, b",
+                "SELECT b.*, 1, a.* FROM a JOIN b ON a.k = b.k",
+                "SELECT x, z FROM a CROSS JOIN c WHERE a.k = c.k ORDER BY z",
+                "SELECT k FROM a JOIN b USING (k)",
+                "SELECT k, a.k, b.k, * FROM a LEFT JOIN b USING (K)",
+                "SELECT k, id, * FROM a NATURAL JOIN b",
+                "SELECT k, * FROM a NATURAL LEFT JOIN b NATURAL LEFT JOIN w",
+                "SELECT a.*, b.* FROM a JOIN b USING (id, k)",
+                "SELECT * FROM a JOIN a USING (id, k, x)",
+                "SELECT a.* FROM a JOIN a USING (id, k, x)",
+                // The first of the two is compared.
+                "SELECT count(*) FROM a, c JOIN b USING (k)",
+                "SELECT count(*) FROM c, a JOIN b USING (k)",
+                "SELECT count(*) FROM a JOIN b ON b.id = c.id JOIN c",
+                "SELECT x, z FROM a JOIN b ON y = 'p' AND b.k = c.k JOIN c",
+                "SELECT x, y FROM a LEFT JOIN b ON 0 AND c.id JOIN c",
+                "SELECT a.id + 1 AS n, y FROM a LEFT JOIN b ON n = b.id",
+                "SELECT 0 AS n, x FROM a LEFT JOIN b ON n",
+                "SELECT a.k = b.k AS n, x, y FROM a LEFT JOIN b ON n COLLATE nocase AND a.id = 1",
+                "SELECT a.k = b.k AS n, x, y FROM a LEFT JOIN b ON n IS 1 AND +n",
+                "SELECT x, count(*) AS n FROM a, b GROUP BY x HAVING n > 1 ORDER BY n",
+                "SELECT 7 AS id FROM a, b ORDER BY id",
+                "SELECT * FROM a, b ORDER BY id, y",
+                "SELECT w.k, w.v, z FROM w JOIN c ON v = z OR w.k = c.k",
+            };
+            // Older versions have no `RIGHT` and `FULL JOIN`, or choose another table for the rowid.
+            const only_new = [_][]const u8{
+                "SELECT count(*) FROM a JOIN b ON b.id = c.id JOIN c LEFT JOIN w",
+                "SELECT count(*) FROM a LEFT JOIN w ON 1 JOIN b ON b.id = c.id JOIN c",
+                "SELECT c.id AS n FROM a LEFT JOIN b ON n JOIN c",
+                "SELECT rowid, oid FROM a, w",
+                "SELECT oid, o.rowid, a._rowid_ FROM a, o",
+                "SELECT k, a.k, b.k FROM a RIGHT JOIN b USING (k)",
+                "SELECT * FROM a RIGHT JOIN b USING (k)",
+                "SELECT a.* FROM a RIGHT JOIN b USING (k)",
+                "SELECT k, a.k, b.k FROM a FULL JOIN b USING (k)",
+                "SELECT * FROM a FULL JOIN b USING (k)",
+                "SELECT a.*, b.* FROM a FULL JOIN b USING (k)",
+                "SELECT k, * FROM a FULL JOIN b USING (k) FULL JOIN c USING (k)",
+                "SELECT k, * FROM a FULL JOIN b USING (k) JOIN c USING (k)",
+                "SELECT k, * FROM a FULL JOIN b USING (k) RIGHT JOIN c USING (k)",
+                "SELECT k, * FROM a RIGHT JOIN b USING (k) JOIN c USING (k)",
+                "SELECT k, * FROM a RIGHT JOIN b USING (k) FULL JOIN c USING (k)",
+                "SELECT k, * FROM a LEFT JOIN b USING (k) RIGHT JOIN c USING (k)",
+                "SELECT k, * FROM a FULL JOIN b USING (k) JOIN c USING (k) RIGHT JOIN w USING (k)",
+                "SELECT k, count(*) FROM a FULL JOIN b USING (k) GROUP BY k HAVING k > 1",
+                "SELECT id, a.id FROM a FULL JOIN a USING (id)",
+                "SELECT * FROM a NATURAL FULL JOIN a",
+                "SELECT * FROM a RIGHT JOIN b ON a.k = b.k JOIN c ON a.k = c.k",
+            };
+            const refused = [_][]const u8{
+                "SELECT id FROM a, b",                  "SELECT * FROM a, a",                                       "SELECT a.id FROM a, a",                                                 "SELECT a.* FROM a, a",
+                "SELECT z.id FROM a, b",                "SELECT z.* FROM a, b",                                     "SELECT a.y FROM a, b",                                                  "SELECT a.id FROM a p, b",
+                "SELECT x.* FROM a x, b x",             "SELECT 1 FROM a, nope",                                    "SELECT 1 FROM a, b INDEXED BY nope",                                    "SELECT 1 FROM a, b LIMIT id",
+                "SELECT 1 AS k FROM a, b WHERE k",      "SELECT 1 AS k FROM a, b ORDER BY k + 1",                   "SELECT 1 FROM a, b GROUP BY id",                                        "SELECT count(*) FROM a, b GROUP BY x HAVING id",
+                "SELECT count(id) FROM a, b",           "SELECT \"id\" FROM a, b",                                  "SELECT 1 FROM a JOIN b ON id",                                          "SELECT k FROM a JOIN b USING (k), c",
+                "SELECT k FROM a, c JOIN b USING (k)",  "SELECT 1 FROM a JOIN b USING (x)",                         "SELECT 1 FROM a JOIN b USING (y)",                                      "SELECT 1 FROM a JOIN b USING (id, nope)",
+                "SELECT 1 FROM a JOIN b USING (rowid)", "SELECT nope FROM a JOIN b USING (nope)",                   "SELECT 1 FROM a JOIN b ON count(*)",                                    "SELECT count(*) AS n FROM a JOIN b ON n",
+                "SELECT 1 FROM a JOIN b ON nope",       "SELECT count(*) FROM a LEFT JOIN b ON b.id = c.id JOIN c", "SELECT c.id AS n FROM a JOIN b LEFT JOIN w ON w.k + (z IN (1)) JOIN c",
+            };
+            const only_new_refused = [_][]const u8{
+                "SELECT rowid FROM a, b",                                   "SELECT a.rowid FROM a, a",
+                "SELECT 5 AS rowid FROM a, b WHERE rowid",                  "SELECT _rowid_ FROM a, o",
+                "SELECT 1 FROM a, c RIGHT JOIN b USING (k)",                "SELECT 1 FROM a, c JOIN b USING (k) RIGHT JOIN w ON 1",
+                "SELECT k FROM a FULL JOIN b USING (k) JOIN c ON 1",        "SELECT * FROM a FULL JOIN a USING (id)",
+                "SELECT 1 FROM a RIGHT JOIN b ON b.id = c.id JOIN c",       "SELECT 1 FROM a FULL JOIN b ON b.id = c.id JOIN c",
+                "SELECT 1 FROM a JOIN b ON b.id = c.id FULL JOIN c",        "SELECT 1 FROM a RIGHT JOIN w JOIN b ON b.id = c.id JOIN c",
+                "SELECT z AS n FROM a LEFT JOIN b ON 1 AND n JOIN c",       "SELECT z AS n FROM a LEFT JOIN b ON 1 OR n JOIN c",
+                "SELECT 1 FROM a LEFT JOIN b ON c.id JOIN c ORDER BY nope",
+            };
+            var seen: Seen = .{};
+            try compareJoins(arena, space, sqlite3, &answered, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = answered.len }, seen);
+            try compareJoins(arena, space, sqlite3, &refused, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = answered.len, .refused = refused.len }, seen);
+            if (is_old) return;
+            try compareJoins(arena, space, sqlite3, &only_new, &seen);
+            try compareJoins(arena, space, sqlite3, &only_new_refused, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = answered.len + only_new.len, .refused = refused.len + only_new_refused.len }, seen);
+        }
+    }.run);
+}
+
+test "resolve: as many tables can be joined as in sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const joins: [resolve.max_tables][]const u8 = @splat(" NATURAL JOIN a");
+            const most = try std.mem.concat(arena, u8, joins[1..]);
+            const too_many = try std.mem.concat(arena, u8, &joins);
+            var seen: Seen = .{};
+            try compareJoins(arena, space, sqlite3, &.{
+                try std.fmt.allocPrint(arena, "SELECT * FROM a{s}", .{most}),
+                try std.fmt.allocPrint(arena, "SELECT * FROM a{s}", .{too_many}),
+                try std.fmt.allocPrint(arena, "SELECT nope FROM a{s}", .{too_many}),
+                try std.fmt.allocPrint(arena, "SELECT nope FROM a{0s}{0s}{0s}{0s}", .{too_many}),
+            }, &seen);
+            try testing.expectEqualDeep(Seen{ .answered = 1, .refused = 3 }, seen);
+        }
+    }.run);
+}
+
+/// Makes joins whose names are mostly in one or more of the tables.
+const JoinGenerator = struct {
+    out: *Io.Writer,
+    random: std.Random,
+    /// The tables of the statement, and what each of them is called.
+    chosen: std.ArrayList(struct { table: *const Table, name: []const u8 }),
+    /// The alias of the first column of the result, if its name can be used.
+    alias: ?[]const u8 = null,
+
+    const aliases = [_][]const u8{ "n", "k", "id", "rowid", "z" };
+
+    fn statement(self: *JoinGenerator) !void {
+        const count = self.random.intRangeAtMost(usize, 2, 4);
+        var from_buffer: [1024]u8 = undefined;
+        var from: Io.Writer = .fixed(&from_buffer);
+        const out = self.out;
+        // The names of the tables have to be known first.
+        for (0..count) |i| {
+            const table = &joined_tables[self.random.uintLessThan(usize, joined_tables.len)];
+            // Two tables can get the same name.
+            const name = if (self.chance(1, 3)) table.name else if (self.chance(1, 8)) "p" else ([_][]const u8{ "p", "q", "r", "s" })[i];
+            self.chosen.appendAssumeCapacity(.{ .table = table, .name = name });
+        }
+
+        try out.writeAll("SELECT ");
+        const alias = if (self.chance(1, 2)) self.pick(&aliases) else null;
+        try self.expression(1);
+        if (alias) |name| try out.print(" AS {s}", .{name});
+        for (0..self.random.uintAtMost(usize, 2)) |_| {
+            try out.writeAll(", ");
+            switch (self.random.uintLessThan(u8, 4)) {
+                0 => try out.writeAll("*"),
+                1 => try out.print("{s}.*", .{self.chosen.items[self.random.uintLessThan(usize, count)].name}),
+                2 => try self.column(true),
+                else => try self.column(false),
+            }
+        }
+
+        self.alias = alias;
+        self.out = &from;
+        for (0..count) |i| try self.source(i);
+        self.out = out;
+        try out.print(" FROM {s}", .{from.buffered()});
+        if (self.chance(1, 3)) {
+            try out.writeAll(" WHERE ");
+            try self.expression(1);
+        }
+        if (self.chance(1, 4)) {
+            try out.writeAll(" ORDER BY ");
+            try self.expression(self.random.uintAtMost(usize, 1));
+        }
+    }
+
+    fn source(self: *JoinGenerator, index: usize) !void {
+        const is_natural = index > 0 and self.chance(1, 5);
+        if (index > 0) {
+            if (is_natural) try self.out.writeAll(" NATURAL");
+            const joins = [_][]const u8{ " JOIN ", " LEFT JOIN ", " RIGHT JOIN ", " FULL JOIN ", " CROSS JOIN ", " JOIN " };
+            try self.out.writeAll(self.pick(&joins));
+        }
+        const item = &self.chosen.items[index];
+        try self.out.writeAll(item.table.name);
+        if (item.name.ptr != item.table.name.ptr) try self.out.print(" AS {s}", .{item.name});
+        if (index == 0 or is_natural) return;
+        switch (self.random.uintLessThan(u8, 8)) {
+            0 => {},
+            1, 2 => {
+                try self.out.writeAll(" ON ");
+                try self.expression(1);
+            },
+            3 => try self.out.print(" USING ({s})", .{self.pick(&.{ "id", "z", "k, id", "oid", "nope" })}),
+            else => try self.out.writeAll(" USING (k)"),
+        }
+    }
+
+    /// There is no `IS` and no function, because around these, sqlite3 can name another one of two mistakes.
+    fn expression(self: *JoinGenerator, depth: usize) !void {
+        if (depth == 0) return if (self.chance(5, 6)) self.column(false) else self.out.writeAll(self.pick(&.{ "0", "1", "3" }));
+        try self.out.writeAll(self.pick(&.{ "(", "(", "(NOT ", "(-" }));
+        try self.expression(depth - 1);
+        try self.out.print(" {s} ", .{self.pick(&.{ "=", "=", "<", "+", "AND", "OR" })});
+        try self.expression(depth - 1);
+        try self.out.writeAll(")");
+    }
+
+    /// Writes a name that is mostly there. A column with text comes only if `is_alone`, because in an expression, `coalesce` does not
+    /// have the affinity and the collation of its first column, unlike the columns that sqlite3 makes one of.
+    fn column(self: *JoinGenerator, is_alone: bool) !void {
+        if (self.alias) |name| if (self.chance(1, 6)) return self.out.writeAll(name);
+        if (self.chance(1, 40)) return self.out.writeAll(self.pick(&.{ "nope", "z.id", "a.y" }));
+        const item = &self.chosen.items[self.random.uintLessThan(usize, self.chosen.items.len)];
+        const columns = item.table.columns;
+        const chosen_column = columns[self.random.uintLessThan(usize, columns.len)];
+        const is_text = std.mem.startsWith(u8, chosen_column[1], "TEXT");
+        const name = if (self.chance(1, 8)) self.pick(&.{ "rowid", "oid", "_rowid_" }) else if (is_text and !is_alone) "k" else chosen_column[0];
+        if (self.chance(3, 4)) try self.out.print("{s}.", .{item.name});
+        try self.out.writeAll(name);
+    }
+
+    fn chance(self: *JoinGenerator, numerator: u8, denominator: u8) bool {
+        return self.random.uintLessThan(u8, denominator) < numerator;
+    }
+
+    fn pick(self: *JoinGenerator, from: []const []const u8) []const u8 {
+        return from[self.random.uintLessThan(usize, from.len)];
+    }
+};
+
+test "resolve: random joins have the same rows after their names are resolved" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions have no `RIGHT` and `FULL JOIN`, or other rules for them.
+            if (is_old) return;
+            const per_seed = 400;
+            var seen: Seen = .{};
+            for (0..seeds.count) |seed| {
+                errdefer std.debug.print("seed: {d}\n", .{seed});
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var prng: std.Random.DefaultPrng = .init(seed);
+                const sources = try arena.alloc([]const u8, per_seed);
+                for (sources) |*source| {
+                    var out: Io.Writer.Allocating = .init(arena);
+                    var generator: JoinGenerator = .{ .out = &out.writer, .random = prng.random(), .chosen = try .initCapacity(arena, 4) };
+                    try generator.statement();
+                    source.* = out.written();
+                }
+                try compareJoins(arena, space, sqlite3, sources, &seen);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            // The comparison means little if few of them have an answer.
+            try testing.expect(seen.answered > per_seed * seeds.count / 5);
+            try testing.expect(seen.refused > per_seed * seeds.count / 5);
         }
     }.run);
 }

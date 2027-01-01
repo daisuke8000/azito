@@ -124,7 +124,7 @@ const Divider = struct {
         if (expression.* == .binary) return expression.binary.operator == .concat;
         const inner = resolve.withoutCollate(expression);
         return switch (inner.*) {
-            .name => |reference| reference == .column and self.definition.?.columns[reference.column].affinity == .text,
+            .name => |reference| reference == .column and self.definition.?.columns[reference.column.index].affinity == .text,
             .cast => |*cast| Affinity.ofType(cast.type_name) == .text,
             else => false,
         };
@@ -151,7 +151,7 @@ fn divideSource(arena: Allocator, source: []const u8) ![]const u8 {
     const query = try resolve.resolve(arena, &select, &.{entry});
     const terms = try arena.alloc(*const Expression, query.group_by.len);
     for (terms, query.group_by) |*term, *resolved| term.* = resolved;
-    const divided = try divide(arena, &query.having.?, terms, query.table.?.definition);
+    const divided = try divide(arena, &query.having.?, terms, query.tables[0].definition);
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("{f}", .{divided.rest});
     for (divided.moved) |moved| try out.writer.print("; {f}", .{moved});
