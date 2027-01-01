@@ -4,7 +4,7 @@
 //! looked for. What is done with the rows sees each one only as a list of values. Those that the conditions need are there when
 //! the row is given. The others are read when `Scan.read` asks for them, so nothing is read for a row that is left out before.
 //!
-//! With several tables, a row is made of one row of each. The tables are read in the order in which they are written: for each row of the first
+//! With several tables, a row is made of one row of each. The tables are read in the order of `Plan.tables`, which `join_order.zig` chose: for each row of the first
 //! one, all rows of the second one are read, and so on. A condition is computed as soon as all tables that it needs are at a row. If it is
 //! not true, the tables after these are not read for that row. So if no row of the first table is left, nothing of the others is read.
 //!
@@ -448,6 +448,20 @@ pub const Scan = struct {
         self.uses_index = false;
         self.uses_order = false;
         self.avoided = avoided;
+    }
+
+    /// Continues with another plan for the same tables. The one with the index `i` in the old plan has the index `places[i]` in the new one. Call it only between `restartWithout` and `start`. `keeps_rows` is as for `init`.
+    pub fn changePlan(self: *Scan, plan: *const Plan, places: []const usize, keeps_rows: bool) void {
+        var wanted: [resolve.max_tables]usize = undefined;
+        const left = wanted[0..places.len];
+        @memcpy(left, places);
+        for (left, 0..) |*place, i| while (place.* != i) {
+            const to = place.*;
+            std.mem.swap(Cursor, &self.cursors.items[i], &self.cursors.items[to]);
+            std.mem.swap(usize, place, &left[to]);
+        };
+        self.plan = plan;
+        self.keeps_rows = keeps_rows;
     }
 
     /// Whether the rows come in the order that `Plan.init` was asked for. Known from `start` on.

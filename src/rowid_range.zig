@@ -177,7 +177,7 @@ pub const Lookup = struct {
     is_late: bool,
 
     /// Returns null if `condition` is no such condition for the table with the index `table`. `prepared` was made from it, and `uses` are the places
-    /// that it needs, in the order in which they are written. `sources` are those of all places. `index` is its place among the conditions.
+    /// that it needs, in the order in which they are written. `sources` are those of all places. The other tables that it needs count as read before this one. `index` is its place among the conditions.
     pub fn of(table: usize, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize, index: usize) ?Lookup {
         const inner = resolve.withoutCollate(condition);
         if (inner.* != .binary or (inner.binary.operator != .equal and inner.binary.operator != .is)) return null;
@@ -189,7 +189,7 @@ pub const Lookup = struct {
         const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
         // A constant is for a `Search`.
         if (others.len == 0) return null;
-        for (others) |place| if (sources[place].table().? >= table) return null;
+        for (others) |place| if (sources[place].table() == table) return null;
         const other = resolve.withoutCollate(if (is_left) inner.binary.right else inner.binary.left);
         const is_column = other.* == .name and (other.name == .column or other.name == .rowid);
         return .{ .condition = index, .value = if (is_left) prepared.comparison.right else prepared.comparison.left, .is_late = !is_left and is_column };

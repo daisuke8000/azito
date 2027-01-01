@@ -56,7 +56,9 @@ pub const Conditions = struct {
         if (query.where) |*where| try self.add(arena, where);
         // Every `ON` is in this list once.
         var ons = query.ons;
-        for (query.tables, joins, 0..) |*table, *join, i| {
+        for (query.written_places) |i| {
+            const table = &query.tables[i];
+            const join = &joins[i];
             join.* = switch (table.join) {
                 .inner, .cross => .{ .is_left = false, .is_right = false },
                 .left => .{ .is_left = true, .is_right = false },

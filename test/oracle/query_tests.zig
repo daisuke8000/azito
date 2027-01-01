@@ -2967,6 +2967,37 @@ test "query: a join on indexed columns has the answers of sqlite3" {
                 .{ 3, "SELECT DISTINCT b.y FROM a JOIN b ON b.k >= 1 ORDER BY b.y" },
                 .{ 2, "SELECT b.y, a.x FROM a JOIN b ON b.k = a.k ORDER BY b.y DESC LIMIT 2" },
                 .{ 1, "SELECT b.y, a.x FROM a JOIN b ON b.k = a.k ORDER BY b.y LIMIT 5 OFFSET 1" },
+                // The tables are read in another order than the written one, which changes nothing about the columns, the value of a `USING`, and the collation.
+                .{ 3, "SELECT a.id, pk FROM a JOIN q USING (x)" },
+                .{ 1, "SELECT a.id, pk FROM q JOIN a USING (x)" },
+                .{ 1, "SELECT * FROM q JOIN a USING (x)" },
+                .{ 1, "SELECT x, a.x, q.x, * FROM q INNER JOIN a USING (x)" },
+                .{ 0, "SELECT * FROM q NATURAL JOIN a" },
+                .{ 3, "SELECT * FROM q, a WHERE a.x = q.x" },
+                .{ 1, "SELECT *, a.*, q.* FROM q, a WHERE q.x = a.x" },
+                .{ 2, "SELECT * FROM b JOIN a USING (k) JOIN q ON q.pk = b.id" },
+                .{ 1, "SELECT rowid, v, y FROM w, b WHERE w.v = +b.y" },
+                .{ 4, "SELECT * FROM m JOIN a ON a.x = m.x" },
+                .{ 0, "SELECT * FROM m JOIN a ON m.r = a.k AND m.x = a.x COLLATE binary" },
+                .{ 2, "SELECT * FROM m, q, a WHERE m.x = a.x AND q.pk = m.v AND a.id = 1 AND q.k = '1'" },
+                .{ 3, "SELECT q.pk, a.id FROM q JOIN a ON a.x = q.x ORDER BY q.pk" },
+                .{ 3, "SELECT q.pk, a.id FROM q JOIN a ON a.x = q.x ORDER BY q.pk DESC, a.id DESC" },
+                .{ 3, "SELECT q.pk, a.id FROM q JOIN a ON a.x = q.x ORDER BY a.id DESC, q.rowid" },
+                .{ 1, "SELECT q.pk, a.id FROM q JOIN a ON a.x = q.x ORDER BY q.pk LIMIT 1 OFFSET 1" },
+                .{ 3, "SELECT a.id || q.x FROM q JOIN a ON a.x = q.x ORDER BY q.pk" },
+                .{ 2, "SELECT DISTINCT a.id FROM q JOIN a ON a.x = q.x ORDER BY 1" },
+                .{ 1, "SELECT count(*), sum(pk), min(pk), max(a.id) FROM q JOIN a ON a.x = q.x" },
+                .{ 2, "SELECT a.id, count(*), sum(q.pk) FROM q JOIN a ON a.x = q.x GROUP BY a.id HAVING a.id < 3 ORDER BY a.id" },
+                .{ 1, "SELECT a.id, count(*) FROM q JOIN a ON a.x = q.x GROUP BY a.id ORDER BY a.id DESC LIMIT 1" },
+                .{ 3, "SELECT a.id, pk FROM q JOIN a ON a.x = q.x AND (a.id > 0) IS TRUE" },
+                // A value of two tables, and a table that has nothing to do with the others.
+                .{ 2, "SELECT * FROM q, a, b WHERE q.pk = a.id + b.id AND b.k = 1 AND a.id = 2" },
+                .{ 9, "SELECT q.pk, a.id, c.z FROM q, c, a WHERE q.x = a.x COLLATE nocase" },
+                // These stay in the written order.
+                .{ 3, "SELECT a.id, pk FROM q CROSS JOIN a ON a.x = q.x" },
+                .{ 3, "SELECT a.id, pk FROM q JOIN a ON a.x = q.x AND abs(pk) > 0" },
+                .{ 2, "SELECT a.id, pk FROM q JOIN a ON a.x = q.x WHERE a.x LIKE 'p'" },
+                .{ 4, "SELECT a.id, pk FROM q LEFT JOIN a ON a.x = q.x" },
             }) |case| {
                 errdefer std.debug.print("sql: {s}\n", .{case[1]});
                 try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined-indexes.db", opened.db, &.{case[1]}, if (std.mem.find(u8, case[1], "ORDER BY") == null) .any else .same));
@@ -3043,6 +3074,15 @@ test "query: a join on an indexed column reads only as many pages as the rows of
                 // Three tables.
                 .{ "SELECT i.pad FROM h JOIN g ON g.s = h.s LEFT JOIN g i ON i.s = g.s AND i.pad = g.pad WHERE h.id <= 10", 20 * both, 10 },
                 .{ "SELECT keyed.pad FROM h LEFT JOIN g ON g.s = h.s JOIN keyed ON keyed.n = g.id WHERE h.id <= 10", 20 * both, 10 },
+                // The table of which only ten rows count is written after the others.
+                .{ "SELECT count(*), sum(h.id+g.id) FROM g JOIN h ON h.s=g.s WHERE h.id<=10", 10 * (depth + 1), 1 },
+                .{ "SELECT g.pad FROM g JOIN h ON h.s = g.s WHERE h.id <= 10", 10 * both, 10 },
+                .{ "SELECT g.pad FROM g, h WHERE h.s IS g.s AND h.id <= 10 ORDER BY g.id", 10 * both, 10 },
+                .{ "SELECT g.pad FROM g INNER JOIN h USING (s) WHERE h.id <= 10 ORDER BY g.id DESC LIMIT 3", 10 * both, 3 },
+                .{ "SELECT abs(g.id) FROM g JOIN h ON h.id = g.id AND g.s = h.s WHERE h.id <= 10", 10 * both, 10 },
+                .{ "SELECT g.k, count(*) FROM g JOIN h ON h.s = g.s GROUP BY g.k, h.id HAVING h.id <= 10", 10 * both, 10 },
+                .{ "SELECT keyed.pad FROM keyed NOT INDEXED, h WHERE keyed.s = h.s AND h.id <= 10", 10 * (depth + 1), 10 },
+                .{ "SELECT i.pad FROM g i, keyed, h WHERE i.s = keyed.s AND keyed.n = h.id + 7 AND h.id <= 10", 20 * both, 10 },
             }) |case| {
                 errdefer std.debug.print("sql: {s}\n", .{case[0]});
                 const pages = try countPages(&opened, case[0]);
@@ -3063,6 +3103,12 @@ test "query: a join on an indexed column reads only as many pages as the rows of
                 "SELECT g.pad FROM h JOIN g ON g.s = h.id WHERE h.id = 1",
                 // The `WHERE` does not tell which rows match.
                 "SELECT g.pad FROM h LEFT JOIN g ON g.k >= 0 AND g.id = g.s / 7919 WHERE h.id = 1 AND g.s IS h.s",
+                // The first of these tables is read first, although there are only ten rows of the other one.
+                "SELECT g.pad FROM g CROSS JOIN h ON h.id = g.id AND h.s = g.s WHERE h.id <= 10",
+                "SELECT g.pad FROM g LEFT JOIN h ON h.id = g.id AND h.s = g.s WHERE h.id <= 10",
+                "SELECT g.pad FROM g JOIN h ON h.id = g.id AND h.s = g.s WHERE h.id <= 10 AND abs(h.id) < 11",
+                "SELECT g.pad FROM g JOIN h ON h.id = g.id AND h.s = g.s AND h.s GLOB '*' WHERE h.id <= 10",
+                "SELECT h.s NOT LIKE 'x' AS n FROM g JOIN h ON h.id = g.id AND h.s = g.s WHERE h.id <= 10 AND n",
                 // Beside these, every table is read as a whole, also if the join turns out to be an ordinary one.
                 "SELECT g.pad FROM h RIGHT JOIN g ON g.s = h.s WHERE h.id = 1",
                 "SELECT g.pad FROM h FULL JOIN g ON g.s = h.s WHERE h.id = 1 AND g.id = 1",
@@ -3102,12 +3148,18 @@ test "query: as many tables as there can be are joined by indexes with the usual
                 .{ "n", "next", 2 * depth + 1 },
                 .{ "n", "id", depth + 1 },
                 .{ "w", "next", depth + 1 },
-            }) |case| for ([_][]const u8{ "CROSS", "LEFT" }) |join| {
+            }) |case| for ([_][]const u8{ "CROSS", "LEFT", "INNER" }) |join| {
                 const table, const value, const pages_per_row = case;
                 var sql: Io.Writer.Allocating = .init(arena);
                 const last = azito.resolve.max_tables - 1;
-                try sql.writer.print("SELECT t{d}.{s} FROM {s} t0", .{ last, value, table });
-                for (1..last + 1) |i| try sql.writer.print(" {s} JOIN {s} t{d} ON t{d}.k = t{d}.{s}", .{ join, table, i, i, i - 1, value });
+                if (join[0] == 'I') {
+                    // Only the order from the last one to the first finds each of them.
+                    try sql.writer.print("SELECT t{d}.{s} FROM {s} t{d}", .{ last, value, table, last });
+                    for (0..last) |i| try sql.writer.print(" JOIN {s} t{d} ON t{d}.k = t{d}.{s}", .{ table, last - 1 - i, last - i, last - 1 - i, value });
+                } else {
+                    try sql.writer.print("SELECT t{d}.{s} FROM {s} t0", .{ last, value, table });
+                    for (1..last + 1) |i| try sql.writer.print(" {s} JOIN {s} t{d} ON t{d}.k = t{d}.{s}", .{ join, table, i, i, i - 1, value });
+                }
                 try sql.writer.writeAll(" WHERE t0.k = 5");
                 errdefer std.debug.print("sql: {s}\n", .{sql.written()});
                 // If it had started again without the indexes, it would have read all of the table.
@@ -3224,6 +3276,82 @@ test "query: an index is never the reason to refuse a join" {
                 }
                 _ = try compare(arena, space, sqlite3, "kept-joins.db", opened.db, &.{sql}, .any);
             }
+
+            // The same for the order of the tables. With a `CROSS JOIN`, they are read in the written one. With little room, a statement starts again with that one.
+            const pad = "'" ++ @as([4000]u8, @splat('y')) ++ "'";
+            var refused: usize = 0;
+            var started_again: usize = 0;
+            for ([_][]const u8{
+                "SELECT a.id, {long} || g.s FROM g {J} a ON g.k = a.k",
+                "SELECT a.id, {long} || g.s FROM g {J} a ON g.k = a.k ORDER BY g.id, a.id",
+                "SELECT a.id, {long} || g.s FROM g {J} a ON g.k = a.k ORDER BY g.id DESC, a.id DESC LIMIT 12 OFFSET 3",
+                "SELECT a.id, {long} || g.s FROM g {J} a ON g.k = a.k ORDER BY g.s, a.id",
+                "SELECT DISTINCT {long} || g.s FROM g {J} a ON g.k = a.k",
+                "SELECT DISTINCT {long} || a.k FROM g {J} a ON g.k = a.k",
+                "SELECT a.k, count({long} || g.s) FROM g {J} a ON g.k = a.k GROUP BY a.k",
+                "SELECT {long} || g.id, count(*) FROM g {J} a ON g.k = a.k GROUP BY g.id",
+                "SELECT max({long} || g.s) FROM g {J} a ON g.k = a.k",
+                "SELECT a.id, {long} || w.s FROM w {J} a ON w.k = a.k",
+                "SELECT a.id, g.id, {long} || w.s FROM w {J} g ON w.k = g.id {J} a ON g.id = a.k",
+                "SELECT deep.id, deep.a FROM deep {J} a ON deep.a = a.t",
+                "SELECT deep.id, deep.a FROM deep {J} a ON deep.a = a.t ORDER BY deep.id, a.id",
+                // In the written order, no row of `a` is read, so this condition is not computed.
+                "SELECT a.id, g.id FROM g {J} a ON g.k = a.k AND +g.id < 0 AND {long} || {long} || a.id > ''",
+                // The rows before the one that is refused are those of the written order too.
+                "SELECT a.id, g.id, abs(CASE g.id WHEN 505 THEN -9223372036854775808 END) FROM g {J} a ON g.k = a.k",
+                "SELECT a.k, sum(CASE g.id WHEN 505 THEN 'x' LIKE 'x' ESCAPE 'ab' END) FROM g {J} a ON g.k = a.k GROUP BY a.k",
+                "SELECT g.id FROM g {J} a ON g.k = a.k LIMIT 'x'",
+                // This sum is too large only if the rows come in the written order, and then only if they do not.
+                "SELECT sum(CASE g.id * 10 + a.id WHEN 13 THEN 9223372036854775807 WHEN 24 THEN 1 WHEN 52 THEN -10 END) FROM g {J} a ON g.k = a.k",
+                "SELECT sum(CASE g.id * 10 + a.id WHEN 13 THEN 1 WHEN 24 THEN -10 WHEN 52 THEN 9223372036854775807 END) FROM g {J} a ON g.k = a.k",
+            }) |form| {
+                const long = try std.mem.replaceOwned(u8, arena, form, "{long}", pad);
+                const sql = try std.mem.replaceOwned(u8, arena, long, "{J}", "JOIN");
+                const in_written_order = try std.mem.replaceOwned(u8, arena, long, "{J}", "CROSS JOIN");
+                errdefer std.debug.print("sql: {s}\n", .{form});
+                for ([_]azito.Database.Options{
+                    .{},                      .{ .max_held = 1024 }, .{ .max_held = 9 * 1024 }, .{ .max_held = 16 * 1024 }, .{ .max_held = 48 * 1024 },
+                    .{ .max_held = 1 << 20 }, .{ .cache_pages = 3 }, .{ .cache_pages = 4 },     .{ .cache_pages = 5 },      .{ .cache_pages = 6 },
+                    .{ .cache_pages = 7 },    .{ .cache_pages = 8 }, .{ .cache_pages = 9 },     .{ .cache_pages = 10 },
+                }) |options| {
+                    errdefer std.debug.print("{any}\n", .{options});
+                    const db: *azito.Database = try .open(testing.allocator, opened.file, options);
+                    defer db.close();
+                    const expected = try answer(arena, db, in_written_order);
+                    const statement = try db.prepare(sql);
+                    defer statement.deinit();
+                    try testing.expect(statement.plan.reordered != null);
+                    // The second time, nothing is left of the first one.
+                    for (0..2) |_| {
+                        const outcome = try collect(arena, if (statement.query()) |rows| rows else |err| switch (err) {
+                            error.StatementRunning => |e| return e,
+                            else => |e| e,
+                        });
+                        // What is not read cannot be refused, but nothing else is.
+                        if (outcome.refusal == null and expected.refusal != null) {
+                            try testing.expect(expected.refusal.? == error.TooBig or expected.refusal.? == error.CacheFull);
+                            continue;
+                        }
+                        try testing.expectEqual(expected.refusal, outcome.refusal);
+                        if (outcome.refusal == null) {
+                            try testing.expectEqualDeep(try sorted(arena, expected.rows), try sorted(arena, outcome.rows));
+                        } else {
+                            refused += 1;
+                            // How much fits also depends on where the allocator finds room to grow, which differs each time.
+                            const count = if (outcome.refusal.? == error.TooBig) @min(expected.rows.len, outcome.rows.len) else expected.rows.len;
+                            try testing.expectEqualDeep(expected.rows[0..count], outcome.rows[0..@min(count, outcome.rows.len)]);
+                            continue;
+                        }
+                        if (std.mem.find(u8, form, "ORDER BY") != null) try testing.expectEqualDeep(expected.rows, outcome.rows);
+                    }
+                    if (options.max_held < 1 << 30 and expected.refusal == null) {
+                        started_again += @intFromBool(try countPagesOf(&opened, sql, options) > try countPagesOf(&opened, in_written_order, options));
+                    }
+                }
+            }
+            errdefer std.debug.print("refused: {d}, started again: {d}\n", .{ refused, started_again });
+            try testing.expect(refused > 30);
+            try testing.expect(started_again > 5);
         }
     }.run);
 }
@@ -4353,6 +4481,44 @@ test "query: a database that stays open sees what sqlite3 changed before each st
     }.run);
 }
 
+test "query: a prepared join reads the tables in the order that fits the indexes of each time" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const database = "live-join.db";
+            try create(arena, space, sqlite3, database, "CREATE TABLE a(id INTEGER PRIMARY KEY, k);\nCREATE TABLE b(k, n);\nINSERT INTO a VALUES (1, 1), (2, 2), (3, 2);\nINSERT INTO b VALUES (2, 'x'), (2, 'y'), (1, 'z');\n");
+            var opened: Opened = undefined;
+            try opened.init(space, database);
+            defer opened.deinit();
+            const sql = "SELECT *, ?1 FROM b JOIN a USING (k) WHERE a.id + 0 > ?1 ORDER BY b.n, a.id";
+            const statement = try opened.db.prepare(sql);
+            defer statement.deinit();
+            for ([_]struct { []const u8, bool }{
+                .{ "SELECT 1", false },
+                .{ "CREATE INDEX bk ON b(k)", true },
+                .{ "DROP INDEX bk", false },
+                .{ "CREATE INDEX bk ON b(k); CREATE INDEX ak ON a(k)", false },
+                .{ "DROP INDEX ak; INSERT INTO b VALUES (2, 'w')", true },
+            }) |case| {
+                errdefer std.debug.print("{s}\n", .{case[0]});
+                const result = try sqlite3.run(space, database, &.{case[0]}, .{});
+                defer result.deinit(space.gpa);
+                try testing.expect(result.term.success());
+                for ([_]i64{ 0, 2, 9 }) |least| {
+                    try statement.bind(1, .{ .integer = least });
+                    const outcome = try collect(arena, try statement.query());
+                    try testing.expectEqual(case[1], statement.plan.reordered != null);
+                    const text = try std.fmt.allocPrint(arena, "{d}", .{least});
+                    const written = try std.mem.replaceOwned(u8, arena, sql, " JOIN ", " CROSS JOIN ");
+                    const expected = try answer(arena, opened.db, try std.mem.replaceOwned(u8, arena, written, "?1", text));
+                    try testing.expectEqual(null, outcome.refusal);
+                    try testing.expectEqualDeep(expected, outcome);
+                }
+                _ = try compare(arena, space, sqlite3, database, opened.db, &.{try std.mem.replaceOwned(u8, arena, sql, "?1", "1")}, .same);
+            }
+        }
+    }.run);
+}
+
 test "query: random statements have the answers of sqlite3" {
     try compareRandomSeeds(.none);
 }
@@ -4683,6 +4849,7 @@ test "query: the joins by indexes of every seed have the answers of sqlite3" {
             try testing.expect(seen.left_longer > seeds.count);
             try testing.expect(seen.ordered_with_rows > 3 * seeds.count);
             try testing.expect(seen.ordered_and_limited > seeds.count / 2);
+            try testing.expect(seen.reordered_with_rows > seeds.count / 2);
             try testing.expectEqual(0, seen.with_open_row);
         }
     }.run);
@@ -4740,6 +4907,8 @@ const SeenAnswers = struct {
     with_index: usize = 0,
     /// How many of `with_index` gave rows.
     with_index_and_rows: usize = 0,
+    /// How many of `with_rows` read the tables in another order than the written one.
+    reordered_with_rows: usize = 0,
     /// How many were compared without what depends on a row that sqlite3 leaves open, because the rest of the answers differed. Less than 1
     /// in 20,000, so many of these are a mistake.
     with_open_row: usize = 0,
@@ -4839,13 +5008,36 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         }
         if (query.is_misused and outcome.column_count == null) seen.misused += 1;
         if (query.without_index) |without| {
-            // An index does not even change the order of the rows.
             const expected = try answer(arena, opened.db, without);
             errdefer log.print("another answer without an index\nsql: {s}\n", .{query.sql}) catch {};
             try testing.expectEqual(expected.refusal, outcome.refusal);
-            try testing.expectEqualDeep(expected.rows, outcome.rows);
+            // If the tables stay in the same order, an index does not even change the order of the rows.
+            const has_same_order = query.keeps_table_order or query.is_ordered;
+            if (has_same_order) try testing.expectEqualDeep(expected.rows, outcome.rows) else try testing.expectEqualDeep(try sorted(arena, expected.rows), try sorted(arena, outcome.rows));
             // With room for all pages, it does not show how often a table of a join is read.
             const options: azito.Database.Options = if (query.table_count > 1) .{ .cache_pages = 12 } else .{};
+            if (!query.keeps_table_order) {
+                const statement = try opened.db.prepare(query.sql);
+                defer statement.deinit();
+                // A `CROSS JOIN` has the same rows in each order of the tables, and with none of them are fewer tables read as a whole.
+                const written_count = countWholeTables(&statement.plan);
+                var fewest = written_count;
+                for (query.in_every_order) |other_sql| {
+                    errdefer log.print("another answer than in this order: {s}\n", .{other_sql}) catch {};
+                    const other = try answer(arena, opened.db, other_sql);
+                    try testing.expectEqual(other.refusal, outcome.refusal);
+                    if (query.is_ordered) try testing.expectEqualDeep(other.rows, outcome.rows) else try testing.expectEqualDeep(try sorted(arena, other.rows), try sorted(arena, outcome.rows));
+                    const other_statement = try opened.db.prepare(other_sql);
+                    defer other_statement.deinit();
+                    try testing.expectEqual(null, other_statement.plan.reordered);
+                    fewest = @min(fewest, countWholeTables(&other_statement.plan));
+                }
+                errdefer log.print("not the order with the fewest whole tables, which are {d}\n", .{fewest}) catch {};
+                if (hasFunctionInWhere(query.in_every_order[0]) or fewest == written_count) {
+                    try testing.expectEqual(null, statement.plan.reordered);
+                } else try testing.expectEqual(fewest, countWholeTables(statement.plan.reordered orelse return error.NotReordered));
+                if (outcome.rows.len > 0 and statement.plan.reordered != null) seen.reordered_with_rows += 1;
+            }
             if (try countPagesOf(&opened, query.sql, options) < try countPagesOf(&opened, without, options)) {
                 seen.with_index += 1;
                 if (outcome.rows.len > 0) seen.with_index_and_rows += 1;
@@ -4856,6 +5048,22 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         };
     }
     try space.dir.deleteFile(space.io, database);
+}
+
+/// Whether the `WHERE` of a statement of `query_gen.generateIndexedJoins` has a function, a `LIKE`, or a `GLOB`. The names of functions are in lower case there, and no other word with a parenthesis is.
+fn hasFunctionInWhere(sql: []const u8) bool {
+    const start = std.mem.find(u8, sql, " WHERE ").?;
+    const end = std.mem.find(u8, sql, " GROUP BY ") orelse std.mem.find(u8, sql, " ORDER BY ") orelse sql.len;
+    const where = sql[start..end];
+    for (where[1..], where[0 .. where.len - 1]) |byte, before| if (byte == '(' and std.ascii.isLower(before)) return true;
+    return std.mem.find(u8, where, " LIKE ") != null or std.mem.find(u8, where, " GLOB ") != null;
+}
+
+/// How many tables of a join the conditions find no rows of.
+fn countWholeTables(plan: *const azito.query.Plan) usize {
+    var count: usize = 0;
+    for (plan.source.conditions.by_table) |*table| count += @intFromBool(table.searches.len == 0 and table.lookup == null and table.index == null);
+    return count;
 }
 
 /// How many pages azito reads for `sql` if none of them is in its cache, besides those that it reads to open the file.

@@ -309,6 +309,7 @@ pub const Statement = struct {
     /// The value of each variable, in the order of the numbers. The text and blobs are owned by `database.gpa`. All
     /// text is UTF-8. `plan` points to these.
     values: []record.Value,
+    /// The one that reads the tables in the written order.
     plan: Plan,
     /// What the current run holds. Set each time it starts.
     budget: Budget,
@@ -423,15 +424,16 @@ pub const Statement = struct {
             self.plan = plan;
             self.schema_count = database.schemas.items.len;
         }
-        var source: Scan = try .init(gpa, &self.plan.source, self.plan.keepsRows());
+        const plan = self.plan.reordered orelse &self.plan;
+        var source: Scan = try .init(gpa, &plan.source, plan.keepsRows());
         errdefer source.deinit();
-        for (self.plan.source.tables) |*from| source.addCursor((try database.choose(from.entry)).startCursor());
+        for (plan.source.tables) |*from| source.addCursor((try database.choose(from.entry)).startCursor());
         self.is_running = true;
         self.budget = .{ .gpa = gpa, .max = database.max_held };
         return .{
             .statement = self,
             .owns_statement = false,
-            .plan = &self.plan,
+            .plan = plan,
             .source = source,
             .memory = .init(&self.budget),
         };

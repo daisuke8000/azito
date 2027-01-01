@@ -46,7 +46,8 @@
 //! `generateKeyed` makes both kinds for `WITHOUT ROWID` tables, and their conditions can be about the primary key too. Some of all these have an `ORDER BY`
 //! that starts with the terms of an index, or with the reverse of them.
 //!
-//! `generateIndexedJoins` joins two or three such tables, of both kinds. Each join has a condition that compares a column of an index with a value of a table before.
+//! `generateIndexedJoins` joins two or three such tables, of both kinds. Each join has a condition that compares a column of an index with a value of a table before, or if they are
+//! written the other way round, of a table after it.
 //!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
@@ -100,6 +101,10 @@ pub const Query = struct {
     rowid_condition: ?[]const u8 = null,
     /// How many tables it joins.
     table_count: usize = 1,
+    /// Whether azito reads the tables in the order in which they are written, as it does beside a `CROSS` or `LEFT JOIN`.
+    keeps_table_order: bool = true,
+    /// If it does not, the same statement with a `CROSS JOIN` in every order of the tables.
+    in_every_order: []const []const u8 = &.{},
     has_left_join: bool = false,
     /// Whether there is a `RIGHT` or `FULL JOIN` in it.
     has_right_join: bool = false,
@@ -742,10 +747,15 @@ const Builder = struct {
         var with: Io.Writer.Allocating = .init(self.arena);
         var without: Io.Writer.Allocating = .init(self.arena);
         var where: [2]std.ArrayList([]const u8) = @splat(.empty);
+        // How each table is joined, and its `ON` for both of them.
+        const kinds = try self.arena.alloc([]const u8, joined.len);
+        const ons = try self.arena.alloc([2]?[]const u8, joined.len);
+        @memset(ons, @splat(null));
         var names: std.ArrayList([]const u8) = .empty;
         var keys: std.ArrayList([]const u8) = .empty;
         var order: std.ArrayList([]const u8) = .empty;
         var has_left_join = false;
+        var keeps_table_order = false;
         for (joined, aliases[0..joined.len], 0..) |*one, alias, i| {
             const chosen = &tables[self.below(tables.len)];
             one.* = try self.qualified(chosen, alias);
@@ -781,15 +791,13 @@ const Builder = struct {
 
             const is_left = i > 0 and self.chance(1, 3);
             has_left_join = has_left_join or is_left;
-            const kind_of_join = if (i == 0) "" else if (is_left) " LEFT JOIN " else self.pick(&.{ " JOIN ", " CROSS JOIN " });
-            try with.writer.print("{s}{s} {s}", .{ kind_of_join, one.name, alias });
-            try without.writer.print("{s}{s} {s} NOT INDEXED", .{ kind_of_join, one.name, alias });
+            kinds[i] = if (i == 0) "" else if (is_left) " LEFT JOIN " else self.pick(&.{ " JOIN ", " CROSS JOIN " });
+            keeps_table_order = keeps_table_order or is_left or std.mem.eql(u8, kinds[i], " CROSS JOIN ");
             if (conditions.items.len > 0) {
                 const all = try std.mem.join(self.arena, " AND ", conditions.items);
                 const hidden = if (one.primary_key == null) all else try self.format("(({s}) OR 0)", .{all});
                 if (i > 0 and (is_left or self.chance(1, 2))) {
-                    try with.writer.print(" ON {s}", .{all});
-                    try without.writer.print(" ON {s}", .{hidden});
+                    ons[i] = .{ all, hidden };
                 } else for (&where, [_][]const u8{ all, hidden }) |*list, text| try list.append(self.arena, text);
             }
             // This says nothing about which rows match in a `LEFT JOIN`, but it can leave out the row of NULLs.
@@ -802,8 +810,35 @@ const Builder = struct {
                 for (primary_key) |column| try order.append(self.arena, try self.format("{s} COLLATE binary", .{column}));
             } else try order.append(self.arena, try self.format("{s}.rowid", .{alias}));
         }
-        for ([_]*Io.Writer.Allocating{ &with, &without }, &where) |out, *list| {
+        // Then each table is mostly found by a value of one that is written after it, and the last one is not found by a value of the others.
+        const is_reversed = !keeps_table_order and self.chance(1, 2);
+        for ([_]*Io.Writer.Allocating{ &with, &without }, &where, [_][]const u8{ "", " NOT INDEXED" }, 0..) |out, *list, hint, which| {
+            for (0..joined.len) |at| {
+                const i = if (is_reversed) joined.len - 1 - at else at;
+                try out.writer.print("{s}{s} {s}{s}", .{ if (at == 0) "" else if (is_reversed) " JOIN " else kinds[i], joined[i].name, aliases[i], if (is_reversed and i == 0) " NOT INDEXED" else hint });
+                const on = ons[i][which] orelse continue;
+                if (at == 0) try list.append(self.arena, on) else try out.writer.print(" ON {s}", .{on});
+            }
             if (list.items.len > 0) try out.writer.print(" WHERE {s}", .{try std.mem.join(self.arena, " AND ", list.items)});
+        }
+
+        var every_order: std.ArrayList([]const u8) = .empty;
+        if (!keeps_table_order) {
+            var all: std.ArrayList([]const u8) = .empty;
+            try all.appendSlice(self.arena, where[0].items);
+            // What is not in `where` yet.
+            for (ons, 0..) |on, i| if (i != @as(usize, if (is_reversed) joined.len - 1 else 0)) {
+                if (on[0]) |text| try all.append(self.arena, text);
+            };
+            for ([_][3]usize{ .{ 0, 1, 2 }, .{ 1, 0, 2 }, .{ 0, 2, 1 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order_of_tables| {
+                if (joined.len == 2 and order_of_tables[2] != 2) continue;
+                var from: Io.Writer.Allocating = .init(self.arena);
+                for (order_of_tables[0..joined.len], 0..) |i, at| {
+                    try from.writer.print("{s}{s} {s}{s}", .{ if (at == 0) "" else " CROSS JOIN ", joined[i].name, aliases[i], if (is_reversed and i == 0) " NOT INDEXED" else "" });
+                }
+                try from.writer.print(" WHERE {s}", .{try std.mem.join(self.arena, " AND ", all.items)});
+                try every_order.append(self.arena, from.written());
+            }
         }
 
         const last = &joined[joined.len - 1];
@@ -837,6 +872,7 @@ const Builder = struct {
             },
             .groups => try rest.writer.print(" GROUP BY typeof({s}) ORDER BY 1", .{column}),
         }
+        for (every_order.items) |*one| one.* = try self.format("SELECT {s} FROM {s}{s}", .{ columns, one.*, rest.written() });
         return .{
             .sql = try self.format("SELECT {s} FROM {s}{s}", .{ columns, with.written(), rest.written() }),
             .without_index = try self.format("SELECT {s} FROM {s}{s}", .{ columns, without.written(), rest.written() }),
@@ -846,6 +882,8 @@ const Builder = struct {
             .has_aggregate = kind == .all_rows,
             .is_grouped = kind == .groups,
             .table_count = joined.len,
+            .keeps_table_order = keeps_table_order,
+            .in_every_order = every_order.items,
             .has_left_join = has_left_join,
         };
     }
