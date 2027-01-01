@@ -15,6 +15,11 @@
 //! With several tables, each row is made of one row of each table. All rows of the second table are read for each row of the first one, and so
 //! on. The conditions of an `ON` count as part of the `WHERE`, after those that are written there, and each one is computed as soon as all the
 //! tables that it needs are at a row. So nothing of a later table is read if the conditions leave out every row of the earlier ones.
+//! A `USING` or a `NATURAL JOIN` counts as an `ON` that compares each column with the first one of the same name.
+//!
+//! The `ON` of a `LEFT JOIN` leaves out no row of the tables before it. It tells which rows of its own table match, and if there is none, all
+//! values of that table are NULL, also the rowid. The `WHERE` is computed after that. `conditions.zig` tells when such a join is the same as one
+//! without the `LEFT`. Only then can the `WHERE` limit which rows of its table are read. Otherwise, only its `ON` can.
 //!
 //! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
 //! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
@@ -59,7 +64,7 @@
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: `LEFT`, `RIGHT`, `FULL`, and `NATURAL JOIN`, `USING`, `INDEXED BY`, tables that `Database.table` refuses so, files
+//! These are refused with `error.Unsupported`: `RIGHT` and `FULL JOIN`, `INDEXED BY`, tables that `Database.table` refuses so, files
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
@@ -71,7 +76,7 @@
 //! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
 //! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in seven ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in eight ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -98,6 +103,8 @@
 //!   them.
 //! * Without a `CROSS JOIN`, sqlite3 can read the tables in another order than the written one. So the order of the rows can be another one, with
 //!   all that depends on it, and a condition can be computed for rows for which it is not computed here, or the other way round.
+//! * sqlite3 leaves out a `LEFT JOIN` if nothing but its `ON` uses its table, and there is a `DISTINCT` or the `ON` uses a unique index or the
+//!   rowid to find at most one row. Then its `ON` is not computed, and here it can be refused.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
@@ -113,6 +120,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate.zig");
 const Collation = @import("compare.zig").Collation;
+const Conditions = @import("conditions.zig").Conditions;
 const convert = @import("convert.zig");
 const Database = @import("database.zig").Database;
 const Definition = @import("create_table.zig").Definition;
@@ -215,11 +223,9 @@ pub const Plan = struct {
             // sqlite3 refuses the statement if it cannot use the index, and that is not known here.
             if (table.index == .only) return error.Unsupported;
             switch (table.join) {
-                .inner, .cross => {},
-                .left, .right, .full => return error.Unsupported,
+                .inner, .cross, .left => {},
+                .right, .full => return error.Unsupported,
             }
-            // From a `USING` or a `NATURAL JOIN`.
-            if (table.condition == .equal) return error.Unsupported;
         }
 
         const is_grouped = query.group_by.len > 0;
@@ -235,17 +241,15 @@ pub const Plan = struct {
         // For what is not computed. It can still have a mistake or an aggregate function, but no value is read for it.
         var unused = computed.*;
 
-        var conditions: std.ArrayList(*const resolve.Expression) = .empty;
-        if (query.where) |*where| try splitCondition(arena, &conditions, where);
-        for (query.ons) |on| try splitCondition(arena, &conditions, on);
+        var conditions: Conditions = try .init(arena, query);
         const having: ?*const resolve.Expression = if (query.having) |*all| having: {
             // Without a `GROUP BY`, sqlite3 leaves even a constant where it is.
             if (!is_grouped) break :having all;
             const divided = try having_conditions.divide(arena, all, try binaryTerms(arena, query.group_by, &unused), definitions);
-            for (divided.moved) |condition| try splitCondition(arena, &conditions, condition);
+            for (divided.moved) |condition| try conditions.add(arena, condition);
             break :having divided.rest;
         } else null;
-        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, conditions.items);
+        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, conditions.list.items, conditions.are_left_joined);
         const condition_value_count = preparer.columns.items.len;
         const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
         const group_value_count = preparer.columns.items.len;
@@ -340,15 +344,6 @@ pub const Plan = struct {
         const count = @min(query.order_by.len, query.tables.len);
         for (query.order_by[0..count], 0..) |*term, table| if (!rowid_range.isRowid(&term.expression, table)) return false;
         return count > 0;
-    }
-
-    /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
-    /// and an alias for them too.
-    fn splitCondition(arena: Allocator, conditions: *std.ArrayList(*const resolve.Expression), condition: *const resolve.Expression) Allocator.Error!void {
-        const inner = resolve.withoutCollate(condition);
-        if (inner.* != .binary or inner.binary.operator != .@"and") return conditions.append(arena, condition);
-        try splitCondition(arena, conditions, inner.binary.left);
-        try splitCondition(arena, conditions, inner.binary.right);
     }
 
     /// The terms of a `GROUP BY` with the collation `BINARY`.
@@ -1075,7 +1070,7 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t LEFT JOIN t AS u",                  "SELECT 1 FROM t JOIN u",
+            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t FULL JOIN t AS u",                  "SELECT 1 FROM t JOIN u",
             "SELECT (SELECT 1)",                            "SELECT 1 UNION SELECT 2",                  "SELECT a FROM u",                                   "SELECT 1 FROM sqlite_schema",
             "INSERT INTO t VALUES (1)",                     "SELECT a -> 1 FROM t",                     "SELECT a FROM t WHERE @a",                          "SELECT json_group_array(a) FROM t",
             "SELECT json_group_array(a) FROM t GROUP BY a", "SELECT group_concat(a ORDER BY a) FROM t", "SELECT group_concat(a, 1) FILTER (WHERE a) FROM t", "SELECT count(*) OVER () FROM t",
@@ -2026,6 +2021,109 @@ test "query: failed reads and running out of memory in a join are reported witho
         const file = try fault.wrap(try fixture.mem.open());
         defer file.close();
         try testing.expectError(error.InputOutput, readJoined(testing.allocator, WatchedLock.wrap(file)));
+    }
+}
+
+test "query: a LEFT JOIN gives a row of NULLs if no row of the table matches" {
+    var fixture: Fixture = undefined;
+    // 1, 2, and NULL. Then 2, 1, and 2.
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x01\x02", "\x02\x00" } } },
+        .{ .sql = "CREATE TABLE u(a, r REAL DEFAULT 5)", .node = .{ .rows = &.{ "\x02\x01\x02", "\x02\x09", "\x02\x01\x02" } } },
+        .{ .sql = "CREATE TABLE v(a)" },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const two: Value = .{ .integer = 2 };
+    const three: Value = .{ .integer = 3 };
+    const five: Value = .{ .real = 5 };
+    const matched = [_][]const Value{ &.{ one, two, five }, &.{ two, one, five }, &.{ two, three, five } };
+    const all = matched ++ [_][]const Value{&.{ three, .null, .null }};
+    for ([_][]const u8{ "ON t.a = u.a", "USING (a)", "ON t.a = u.a WHERE t.rowid", "USING (a) ORDER BY t.rowid, u.rowid" }) |join| {
+        const sql = try std.mem.concat(testing.allocator, u8, &.{ "SELECT t.rowid, u.rowid, r FROM t LEFT JOIN u ", join });
+        defer testing.allocator.free(sql);
+        try expectRows(&all, db, sql);
+    }
+    try expectRows(all[3..], db, "SELECT t.rowid, u.rowid, r FROM t NATURAL LEFT JOIN u WHERE u.rowid IS NULL");
+    try expectRows(&matched, db, "SELECT t.rowid, u.rowid, r FROM t LEFT JOIN u USING (a) WHERE u.rowid > 0");
+    try expectRows(&matched, db, "SELECT t.rowid, u.rowid, r FROM t JOIN u USING (a)");
+    // The condition on the first table leaves out none of its rows.
+    try expectRows(&.{ &.{ one, .null }, &.{ two, one }, &.{ two, two }, &.{ two, three }, &.{ three, .null } }, db, "SELECT t.rowid, u.rowid FROM t LEFT JOIN u ON t.rowid = 2");
+    // The table is started again for each row of the ones before it, from its end if that is the order.
+    try expectRows(&.{ &.{ three, .null }, &.{ two, three }, &.{ two, one }, &.{ one, two } }, db, "SELECT t.rowid, u.rowid FROM t LEFT JOIN u USING (a) ORDER BY t.rowid DESC, u.rowid DESC");
+    try expectRows(&.{ &.{ one, two }, &.{ two, two }, &.{ three, two } }, db, "SELECT t.rowid, u.rowid FROM t LEFT JOIN u ON u.rowid = 2");
+    // An empty table, and one after it.
+    try expectRows(&.{ &.{ one, .null, two }, &.{ two, .null, two }, &.{ three, .null, two } }, db, "SELECT t.rowid, v.rowid, u.rowid FROM t LEFT JOIN v LEFT JOIN u ON v.a IS NULL AND u.a = 1");
+    try expectRows(&.{}, db, "SELECT * FROM v LEFT JOIN t");
+    try expectRows(&.{&.{ .{ .integer = 0 }, three, .null }}, db, "SELECT count(v.rowid), count(*), max(v.a) FROM t LEFT JOIN v ON v.a = t.a");
+    // A `*` has a shared column only once.
+    try expectRows(&.{&.{ one, five, .null }}, db, "SELECT *, v.a FROM t JOIN u USING (a) LEFT JOIN v USING (a) WHERE a = 1");
+}
+
+test "query: of the table of a LEFT JOIN, only what its conditions need is read" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a, d DEFAULT CURRENT_TIME)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } },
+        .{ .sql = "CREATE TABLE u(a)" },
+        .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const nulls: []const []const Value = &.{ &.{.null}, &.{.null} };
+    // `u` has no rows, and `v` cannot be read.
+    for ([_][]const u8{ "SELECT v.a FROM u LEFT JOIN v", "SELECT v.a FROM t LEFT JOIN v WHERE t.a > 1" }) |sql| try expectRows(&.{}, db, sql);
+    try expectFailure(error.Corrupt, db, "SELECT 1 FROM t LEFT JOIN v ON 0");
+    // The value of `d` is not known. It is not needed for a row that does not match, or for the row of NULLs.
+    try expectRows(nulls, db, "SELECT y.d FROM t LEFT JOIN t y ON y.a > 1");
+    try expectRows(nulls, db, "SELECT y.a FROM t LEFT JOIN t y ON y.a > 1 WHERE y.d IS NULL ORDER BY y.d");
+    try expectFailure(error.Unsupported, db, "SELECT y.a FROM t LEFT JOIN t y ON y.a = 1 WHERE y.d IS NULL");
+    try expectFailure(error.Unsupported, db, "SELECT y.a FROM t LEFT JOIN t y ON y.d");
+    // Only the rows with these rowids are read, also if the `WHERE` limits them.
+    for ([_][]const u8{ "ON y.rowid = 9 AND y.d", "ON y.rowid IN (7, 8) AND y.d", "ON y.rowid > 2 AND y.d" }) |join| {
+        const sql = try std.mem.concat(testing.allocator, u8, &.{ "SELECT y.a FROM t LEFT JOIN t y ", join });
+        defer testing.allocator.free(sql);
+        try expectRows(nulls, db, sql);
+    }
+    try expectRows(&.{}, db, "SELECT y.a FROM t LEFT JOIN t y ON y.d WHERE y.rowid = 9");
+    // Here another row could match, so all of them are read.
+    try expectFailure(error.Unsupported, db, "SELECT y.a FROM t LEFT JOIN t y ON y.d WHERE y.rowid IS 9");
+}
+
+fn readLeftJoined(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    for ([_]struct { []const u8, []const ?[]const u8 }{
+        .{ "SELECT t.s || u.s FROM t LEFT JOIN u ON t.s || '' < u.s COLLATE nocase AND u.rowid IN (1, 2) WHERE u.s IS NOT 'b'", &.{ "AC", null } },
+        .{ "SELECT u.s FROM t LEFT JOIN u USING (s) LEFT JOIN u y ON y.s = 'b' ORDER BY y.s || t.s", &.{ null, null } },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |expected| {
+            const value = (try rows.next()).?[0];
+            if (expected) |text| try testing.expectEqualStrings(text, value.text.bytes) else try testing.expectEqual(.null, value);
+        }
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: failed reads and running out of memory in a LEFT JOIN are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0fA", "\x02\x0fc" } } },
+        .{ .sql = "CREATE TABLE u(s)", .node = .{ .rows = &.{ "\x02\x0fb", "\x02\x0fC", "\x02\x0fd" } } },
+    });
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readLeftJoined, .{WatchedLock.wrap(fixture.file)});
+    // The header, page 1, and for the first statement the header again, page 2, and page 3.
+    for (1..6) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        try testing.expectError(error.InputOutput, readLeftJoined(testing.allocator, WatchedLock.wrap(file)));
     }
 }
 

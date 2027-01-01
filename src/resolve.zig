@@ -426,8 +426,9 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     };
 }
 
-/// Divides an `ON` into the conditions between its outer `AND`s.
-fn splitOn(arena: Allocator, condition: *const Expression, kept: *std.ArrayList(*const Expression), moved: *std.ArrayList(*const Expression)) Allocator.Error!void {
+/// Divides an `ON` into the conditions between its outer `AND`s. Those that count as part of the `WHERE` go into `moved`, and the
+/// others into `kept`.
+pub fn splitOn(arena: Allocator, condition: *const Expression, kept: *std.ArrayList(*const Expression), moved: *std.ArrayList(*const Expression)) Allocator.Error!void {
     var inner = condition;
     while (inner.* == .collate) inner = inner.collate.operand;
     if (inner.* == .binary and inner.binary.operator == .@"and") {

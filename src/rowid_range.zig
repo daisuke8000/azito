@@ -72,9 +72,10 @@ pub const Search = struct {
 };
 
 /// Adds what `condition` says about the rowid of the table with the index `table` to `searches`, if it says something. It has to
-/// be one that can be prepared, with the same `definitions` and `variables`. `index` is its place among the conditions.
-pub fn addSearches(arena: Allocator, definitions: []const *const Definition, variables: []const Value, table: usize, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
-    const finder: Finder = .{ .arena = arena, .definitions = definitions, .variables = variables, .table = table };
+/// be one that can be prepared, with the same `definitions` and `variables`. `is_left_join` tells
+/// whether it belongs to a `LEFT JOIN`. `index` is its place among the conditions.
+pub fn addSearches(arena: Allocator, definitions: []const *const Definition, variables: []const Value, table: usize, searches: *std.ArrayList(Search), condition: *const Resolved, is_left_join: bool, index: usize) Allocator.Error!void {
+    const finder: Finder = .{ .arena = arena, .definitions = definitions, .variables = variables, .table = table, .is_left_join = is_left_join };
     const inner = resolve.withoutCollate(condition);
     if (inner.* != .between) {
         const found = try finder.find(inner) orelse return;
@@ -102,7 +103,22 @@ pub fn setTimings(searches: []Search, is_backward: bool) void {
         }
         return;
     }
-    if (firstOf(searches, .is) orelse firstOf(searches, .list)) |search| {
+    setFirstTimings(searches, firstOf(searches, .is), is_backward);
+}
+
+/// Like `setTimings`, but for the conditions that belong to a `LEFT JOIN`. In these, sqlite3 puts no value in the place of the rowid, so
+/// `=` is like `IS`.
+pub fn setLeftJoinTimings(searches: []Search, is_backward: bool) void {
+    const first = for (searches) |*search| switch (search.kind()) {
+        .equal, .is => break search,
+        .list, .from, .to, .other => {},
+    } else null;
+    setFirstTimings(searches, first, is_backward);
+}
+
+/// `one` is the search for a single rowid, if there is one.
+fn setFirstTimings(searches: []Search, one: ?*Search, is_backward: bool) void {
+    if (one orelse firstOf(searches, .list)) |search| {
         search.timing = .before_rows;
         return;
     }
@@ -334,6 +350,8 @@ const Finder = struct {
     variables: []const Value,
     /// The index of the table whose rowid is looked for.
     table: usize,
+    /// Whether the condition belongs to a `LEFT JOIN`.
+    is_left_join: bool,
 
     const Found = struct {
         /// Has every rowid for which the condition can be true.
@@ -436,7 +454,7 @@ const Finder = struct {
 
     /// Returns null if the expression needs a value of the row.
     fn constant(self: Finder, resolved: *const Resolved) Allocator.Error!?Expression {
-        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables };
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables, .is_left_join = self.is_left_join };
         const expression = preparer.prepare(resolved) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // The whole condition was not refused, so this is in a part of it whose value does not matter.
@@ -559,5 +577,28 @@ test "rowid_range: an OR with an AND that needs more than the rowid is no list" 
         var searches = [_]Search{.{ .condition = 0, .is_exact = is_exact, .set = .{ .either = &.{ equal, equal } } }};
         setTimings(&searches, false);
         try testing.expectEqual(timing, searches[0].timing);
+    }
+}
+
+test "rowid_range: in the conditions of a LEFT JOIN, an equal rowid is not put into the others" {
+    const value: Expression = .{ .constant = .{ .integer = 1 } };
+    const equal: Set = .{ .comparison = .{ .operator = .equal, .value = value } };
+    const is: Set = .{ .comparison = .{ .operator = .is, .value = value } };
+    const list: Set = .{ .in = &.{ value, value } };
+    const from: Set = .{ .comparison = .{ .operator = .greater, .value = value } };
+    const to: Set = .{ .comparison = .{ .operator = .less, .value = value } };
+    for ([_]struct { []const Set, bool, []const Search.Timing }{
+        .{ &.{ from, list, equal, equal }, false, &.{ .with_rows, .with_rows, .before_rows, .with_rows } },
+        .{ &.{ list, is, equal }, false, &.{ .with_rows, .before_rows, .with_rows } },
+        .{ &.{ from, list, list }, false, &.{ .with_rows, .before_rows, .with_rows } },
+        .{ &.{ to, from, to }, false, &.{ .at_first_row, .before_rows, .with_rows } },
+        .{ &.{ to, from }, true, &.{ .before_rows, .at_first_row } },
+        .{ &.{}, false, &.{} },
+    }) |case| {
+        var searches: [4]Search = undefined;
+        const used = searches[0..case[0].len];
+        for (used, case[0]) |*search, set| search.* = .{ .condition = 0, .is_exact = true, .set = set };
+        setLeftJoinTimings(used, case[1]);
+        for (used, case[2]) |search, timing| try testing.expectEqual(timing, search.timing);
     }
 }

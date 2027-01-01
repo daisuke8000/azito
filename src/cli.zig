@@ -58,10 +58,10 @@ const help =
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
     \\  count, sum, total, avg, min, max and group_concat make one row from all the
     \\  rows, or one from each group of a GROUP BY. Several tables can be
-    \\  joined with a comma, JOIN and CROSS JOIN, with or without ON. LEFT, RIGHT,
-    \\  FULL and NATURAL JOIN, USING, and subqueries are not supported yet.
-    \\  Neither are some other functions, the tables that dump cannot read, and
-    \\  files whose text is UTF-16.
+    \\  joined with a comma, JOIN, CROSS JOIN, LEFT JOIN and NATURAL JOIN, with ON or
+    \\  USING. RIGHT JOIN, FULL JOIN, and subqueries are not supported yet. Neither
+    \\  are some other functions, the tables that dump cannot read, and files whose
+    \\  text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY sorts the rows in memory before the first one is printed,

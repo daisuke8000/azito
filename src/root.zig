@@ -92,6 +92,7 @@ test {
     _ = @import("arithmetic.zig");
     _ = @import("check.zig");
     _ = @import("compare.zig");
+    _ = @import("conditions.zig");
     _ = @import("convert.zig");
     _ = @import("create_table.zig");
     _ = @import("cursor.zig");
