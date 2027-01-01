@@ -210,6 +210,8 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             const column = columns[index.key[0].source.column].name;
             try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" IN (?1, 7, 'bob') AND \"{s}\" IS ?1", gpa, db, entry.name, column, steps);
             try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" >= coalesce(?1, 7) AND \"{s}\" < x'00'", gpa, db, entry.name, column, steps);
+            // The index has all that is needed.
+            try runIndexed("SELECT \"{1s}\" FROM \"{0s}\" WHERE \"{2s}\" >= coalesce(?1, 7)", gpa, db, entry.name, column, steps);
         };
     }
 }
