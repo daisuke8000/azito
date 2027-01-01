@@ -432,7 +432,7 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
         .{ "SELECT json_group_array(name) FROM people GROUP BY age", unsupported },
         .{ "SELECT json_group_array(name) FROM people", unsupported },
         .{ "SELECT iif(age, 1, 0) FROM people", unsupported },
-        .{ "SELECT 1 FROM people LEFT JOIN empty ON 1", unsupported },
+        .{ "SELECT 1 FROM people FULL JOIN empty ON 1", unsupported },
         .{ "SELECT 1 FROM sqlite_schema", unsupported },
         .{ "DELETE FROM people", unsupported },
     }) |case| {

@@ -15,6 +15,8 @@
 //! * `AND` with a side that is written as 0 or `false`, and `OR` with one that is written as another
 //!   number or `true`, compute nothing. A variable is not written as a number, whatever its value is.
 //! * `IN` stops at the first match, but a list of more than two constants is always computed.
+//! * In the `ON` of a `LEFT JOIN`, `AND` and `OR` with such a side are like any other, and `x IN ()` is `0 AND x`. An alias there stands
+//!   for an expression from outside of the `ON`, so this does not hold for what is in it.
 //! * `coalesce` and `ifnull` stop at the first argument that is not NULL. Other functions compute all.
 //!
 //! Two rare cases still differ from sqlite3:
@@ -775,6 +777,8 @@ pub const Preparer = struct {
     uses: ?*std.ArrayList(usize) = null,
     /// Where to add the calls of aggregate functions. null if there can be none.
     aggregates: ?*Aggregates = null,
+    /// Whether the expression belongs to a `LEFT JOIN`. Then sqlite3 uses no truth that is known without computing anything.
+    is_left_join: bool = false,
     /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
     function_error: ?functions.FindError = null,
 
@@ -811,6 +815,14 @@ pub const Preparer = struct {
         /// For comparing the values of two rows.
         collation: Collation,
     };
+
+    /// Prepares one of the conditions that belong to a `LEFT JOIN`. It is computed for each row of the table on the right side, even if no
+    /// column matters to it.
+    pub fn prepareLeftJoinCondition(self: *Preparer, resolved: *const Resolved) PrepareError!Expression {
+        self.is_left_join = true;
+        defer self.is_left_join = false;
+        return self.prepare(resolved);
+    }
 
     /// Prepares one term of an `ORDER BY`, or one column of a `DISTINCT`. sqlite3 does not make the code for a
     /// term that changes nothing, and then it does not notice a number that is too big. For such a term,
@@ -978,6 +990,9 @@ pub const Preparer = struct {
             .rowid => |table| .{ .rowid = table },
             .merged => return error.Unsupported,
             .alias => |expression| {
+                const was_left_join = self.is_left_join;
+                self.is_left_join = false;
+                defer self.is_left_join = was_left_join;
                 const result = try self.part(expression);
                 result.collations.is_alias = true;
                 return result;
@@ -1094,7 +1109,7 @@ pub const Preparer = struct {
             .@"and" => both(left.known_truth, right.known_truth),
             .@"or" => either(left.known_truth, right.known_truth),
         };
-        if (known_truth) |answer| return self.known(answer, &.{ left, right });
+        if (!self.is_left_join) if (known_truth) |answer| return self.known(answer, &.{ left, right });
         return self.combine(.{ .logic = .{ .operator = operator, .left = &left.expression, .right = &right.expression } }, &.{ left, right });
     }
 
@@ -1154,7 +1169,10 @@ pub const Preparer = struct {
     }
 
     fn applyIn(self: *Preparer, value: *const Part, items: []const *const Part) PrepareError!*Part {
-        if (items.len == 0) return self.known(false, &.{value});
+        if (items.len == 0) return if (self.is_left_join)
+            self.combine(.{ .logic = .{ .operator = .@"and", .left = &.{ .constant = .{ .integer = 0 } }, .right = &value.expression } }, &.{value})
+        else
+            self.known(false, &.{value});
         const all = try self.combine(.{ .constant = .null }, items);
         const result = try self.combine(.{
             .in = .{

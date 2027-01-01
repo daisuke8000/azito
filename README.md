@@ -33,8 +33,8 @@ carol	1	25
 - [ ] SQL queries
   - [x] `SELECT` on one table, with `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and expressions
   - [x] `count`, `sum`, `total`, `avg`, `min`, `max`, and `group_concat`
-  - [x] Several tables with `,`, `JOIN ... ON`, and `CROSS JOIN`
-  - [ ] `LEFT`, `RIGHT`, `FULL`, and `NATURAL JOIN`, and `USING`
+  - [x] Several tables with `,`, `JOIN`, `CROSS JOIN`, `LEFT JOIN`, and `NATURAL JOIN`, with `ON` and `USING`
+  - [ ] `RIGHT JOIN` and `FULL JOIN`
   - [ ] Subqueries, `UNION`, and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Files whose text is UTF-16

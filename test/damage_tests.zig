@@ -1468,7 +1468,9 @@ fn runJoins() !void {
         .{ 20_000, error.TooManyTables, from ++ "a", " JOIN a ON 1", "", "", "" },
         .{ 63, error.Unsupported, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
         .{ 64, error.TooManyTables, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
-        .{ 40_000, error.Unsupported, from ++ "people a JOIN people b USING (", "name,", "name", "", ")" },
+        .{ 40_000, null, from ++ "people a JOIN people b USING (", "name,", "name", "", ")" },
+        .{ 40_000, null, from ++ "people a LEFT JOIN people b USING (", "name,", "name", "", ")" },
+        .{ 40_000, error.Unsupported, from ++ "people a RIGHT JOIN people b USING (", "name,", "name", "", ")" },
         .{ 100_000, error.Syntax, from ++ "a ", "LEFT ", "JOIN b", "", "" },
         // Parentheses that change nothing, and those that never end.
         .{ 100_000, null, from, "(", "people", ")", "" },
@@ -1513,11 +1515,16 @@ fn runLongJoins() !void {
         // As many tables as there can be.
         .{ 63, "SELECT 1 FROM people", " JOIN people ON 0", "", "", "" },
         .{ 63, "SELECT count(*) FROM people a", " JOIN people ON a.age > 1000", "", "", "" },
+        .{ 63, "SELECT 1 FROM people", " LEFT JOIN people ON 0", "", "", "" },
+        .{ 63, "SELECT * FROM people", " NATURAL LEFT JOIN people", "", "", "" },
         // Each condition needs both tables, and is computed for each pair of rows.
         .{ 900, two ++ "1", " AND a.name || 'x' <> b.name", "", "", "" },
         .{ 20_000, two ++ "a.name IN (", "b.name || 'x', ", "1", "", ")" },
         .{ 900, two ++ "(a.age = 1", " OR b.age = a.age + 1", "", "", ")" },
         .{ 20_000, two ++ "b.rowid IN (", "1, ", "2", "", ")" },
+        .{ 20_000, "SELECT a.name FROM people a LEFT JOIN people b ON b.rowid IN (", "1, ", "2", "", ")" },
+        // Whether the `WHERE` leaves out the row of NULLs depends on every part of it.
+        .{ 900, "SELECT a.name FROM people a LEFT JOIN people b ON 1 WHERE (b.age = 1", " OR b.age = a.age + 1", "", "", ")" },
     }) |case| {
         const count, const head, const before, const middle, const after, const tail = case;
         _ = arena_state.reset(.free_all);

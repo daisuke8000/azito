@@ -7,10 +7,14 @@
 //! With several tables, a row is made of one row of each. The tables are read in the order in which they are written: for each row of the first
 //! one, all rows of the second one are read, and so on. A condition is computed as soon as all tables that it needs are at a row. If it is
 //! not true, the tables after these are not read for that row. So if no row of the first table is left, nothing of the others is read.
+//!
+//! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
+//! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Column = @import("create_table.zig").Column;
+const Condition = @import("conditions.zig").Condition;
 const Cursor = @import("database.zig").Cursor;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
@@ -41,53 +45,86 @@ pub const Conditions = struct {
 
     /// The conditions that can be computed once a table and all tables before it are at a row.
     pub const OfTable = struct {
+        /// If there is a row of NULLs when no row of this table matches, the conditions that tell which ones do. null for other tables.
+        matching: ?Matching,
         by_row: []const Expression,
-        /// What `by_row` say about the rowid of this table. Empty if they do not limit it.
+        /// What the conditions in `matching`, or else `by_row`, say about the rowid of this table. Empty if they do not limit it. What `by_row`
+        /// say does not count beside `matching`, because a row that they leave out can still be one that matches.
         searches: []rowid_range.Search,
-        /// What `by_row` need from this table. What they need from the tables before it is in `needs` or `later_needs` of those.
+        /// What `by_row` need from this table besides what is in `matching`. What they need from the tables before it is in the needs of
+        /// those.
         needs: Needs,
         /// What else is needed from this table once `by_row` are true: the values for the conditions of later tables, and those for
         /// other parts of the statement that `constant` named first.
         later_needs: Needs,
+
+        /// The conditions that belong to a `LEFT JOIN`.
+        pub const Matching = struct {
+            by_row: []const Expression,
+            /// What `by_row` need from this table.
+            needs: Needs,
+        };
+
+        /// Those that `searches` are made from.
+        fn searched(self: *const OfTable) []const Expression {
+            return if (self.matching) |*matching| matching.by_row else self.by_row;
+        }
     };
 
-    /// `conditions` are those between the outer `AND`s of the `WHERE`. `rows` has prepared nothing before. Adds the values that
-    /// they need to it.
-    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: []const *const resolve.Expression) evaluate.PrepareError!Conditions {
-        const Found = struct { by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty };
+    /// `are_left_joined` tells for each table whether there is a row of NULLs when no row of it matches. `rows` has prepared nothing before.
+    /// Adds the values that the conditions need to it.
+    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: []const Condition, are_left_joined: []const bool) evaluate.PrepareError!Conditions {
+        const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty };
         const found = try arena.alloc(Found, rows.definitions.len);
         @memset(found, .{});
         var constant: std.ArrayList(Expression) = .empty;
-        // For each place, the first table whose conditions need the value. It is never one before the table that the value is from.
-        var first_tables: std.ArrayList(usize) = .empty;
+        // For each place, the first step that needs the value. It is never one before the table that the value is from.
+        var first_steps: std.ArrayList(Step) = .empty;
         var uses: std.ArrayList(usize) = .empty;
         rows.uses = &uses;
         defer rows.uses = null;
         for (conditions) |condition| {
             uses.clearRetainingCapacity();
-            const prepared = try rows.prepareCondition(condition);
+            const prepared: evaluate.Preparer.Condition = if (condition.left_join == null)
+                try rows.prepareCondition(condition.expression)
+            else
+                .{ .expression = try rows.prepareLeftJoinCondition(condition.expression), .is_constant = false };
             const sources = rows.columns.items;
-            try first_tables.appendNTimes(arena, std.math.maxInt(usize), sources.len - first_tables.items.len);
+            try first_steps.appendNTimes(arena, .never, sources.len - first_steps.items.len);
             if (prepared.is_constant) {
                 try constant.append(arena, prepared.expression);
                 continue;
             }
-            var table: usize = 0;
+            // A condition of a `LEFT JOIN` needs no later table. That was refused before.
+            var table: usize = condition.left_join orelse 0;
             for (uses.items) |place| table = @max(table, sources[place].table().?);
-            for (uses.items) |place| first_tables.items[place] = @min(first_tables.items[place], table);
+            const step: Step = .{ .table = table, .is_matching = condition.left_join != null };
+            for (uses.items) |place| if (step.isBefore(first_steps.items[place])) {
+                first_steps.items[place] = step;
+            };
             const of_table = &found[table];
-            try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition, of_table.by_row.items.len);
-            try of_table.by_row.append(arena, prepared.expression);
+            const list = if (step.is_matching) &of_table.matching else &of_table.by_row;
+            if (step.is_matching == are_left_joined[table]) {
+                try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition.expression, step.is_matching, list.items.len);
+            }
+            try list.append(arena, prepared.expression);
         }
 
         const by_table = try arena.alloc(OfTable, found.len);
-        for (by_table, found, 0..) |*of_table, one, table| {
+        for (by_table, found, are_left_joined, 0..) |*of_table, one, is_left_joined, table| {
+            var matching_places: std.ArrayList(usize) = .empty;
             var places: std.ArrayList(usize) = .empty;
             var later_places: std.ArrayList(usize) = .empty;
-            for (rows.columns.items, first_tables.items, 0..) |source, first_table, place| {
-                if (source.table() == table) try (if (first_table == table) &places else &later_places).append(arena, place);
+            for (rows.columns.items, first_steps.items, 0..) |source, first_step, place| {
+                if (source.table() != table) continue;
+                const list = if (first_step.table != table) &later_places else if (first_step.is_matching) &matching_places else &places;
+                try list.append(arena, place);
             }
             of_table.* = .{
+                .matching = if (is_left_joined) .{
+                    .by_row = one.matching.items,
+                    .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, matching_places.items, .matching),
+                } else null,
                 .by_row = one.by_row.items,
                 .searches = one.searches.items,
                 .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
@@ -96,6 +133,18 @@ pub const Conditions = struct {
         }
         return .{ .constant = constant.items, .by_table = by_table };
     }
+
+    /// When a condition is computed: once all tables up to this one are at a row, and first those that tell whether the row matches.
+    const Step = struct {
+        table: usize,
+        is_matching: bool,
+
+        const never: Step = .{ .table = std.math.maxInt(usize), .is_matching = false };
+
+        fn isBefore(self: Step, other: Step) bool {
+            return if (self.table == other.table) self.is_matching and !other.is_matching else self.table < other.table;
+        }
+    };
 };
 
 /// Which rows to give, and how to find them. It does not change while a `Scan` uses it.
@@ -115,7 +164,10 @@ pub const Plan = struct {
 
     /// Sets when the values in the searches of `conditions` are computed, which depends on the direction.
     pub fn init(tables: []const Table, conditions: Conditions, value_count: usize) Plan {
-        for (tables, conditions.by_table) |*table, *of_table| rowid_range.setTimings(of_table.searches, table.is_backward);
+        for (tables, conditions.by_table) |*table, *of_table| {
+            const setTimings = if (of_table.matching == null) &rowid_range.setTimings else &rowid_range.setLeftJoinTimings;
+            setTimings(of_table.searches, table.is_backward);
+        }
         return .{ .tables = tables, .conditions = conditions, .value_count = value_count };
     }
 };
@@ -146,14 +198,18 @@ pub const Scan = struct {
         is_prepared: bool = false,
         /// Where the rows are, if the conditions limit the rowid.
         ranges: ?[]const rowid_range.Range = null,
-        /// Those of `Conditions.OfTable.by_row` that are not known to be true for all rows of `ranges`.
+        /// Those of the conditions that the searches are made from that are not known to be true for all rows of `ranges`.
         conditions: []const Expression = &.{},
         /// The reason to refuse the statement if there is a row in `ranges`.
         first_row_error: ?evaluate.Error = null,
         /// The way through `ranges`. It starts again each time the table is read.
         walk: ?Walk = null,
-        /// Whether the cursor is at a row.
+        /// Whether the cursor is at a row, or `is_null_row`.
         is_at_row: bool = false,
+        /// Whether the current row is the one of NULLs, because no row of the table matches. Then the cursor is at no row.
+        is_null_row: bool = false,
+        /// Whether a row matched since the table was started. Only for a table with `Conditions.OfTable.matching`.
+        has_match: bool = false,
         /// Which row of `ranges` the current one is, counting from 0. The file does not change while it is read, so each row has the same
         /// number every time.
         row_number: usize = 0,
@@ -167,7 +223,7 @@ pub const Scan = struct {
         values: []const record.Value = &.{},
     };
 
-    /// What a row was needed for. This takes one byte for each row of a table.
+    /// What a row was needed for. This takes two bytes for each row of a table.
     const Counted = std.EnumSet(Needs.Purpose);
 
     /// Reads and computes nothing.
@@ -218,7 +274,10 @@ pub const Scan = struct {
             return null;
         if (self.keeps_rows) {
             if (self.levels.len == 0) memory.budget.allow(allowance_per_row);
-            for (0..self.levels.len) |table| if (try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
+            for (self.levels, 0..) |*level, table| {
+                // Nothing was read for a row of NULLs.
+                if (!level.is_null_row and try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
+            }
         }
         return values;
     }
@@ -230,6 +289,10 @@ pub const Scan = struct {
     /// copies it.
     pub fn read(self: *Scan, memory: *evaluate.Memory, needs: *const Needs, values: []record.Value) Cursor.Error!void {
         for (needs.by_table) |*of_table| {
+            if (self.levels[of_table.table].is_null_row) {
+                of_table.setNulls(values);
+                continue;
+            }
             try of_table.read(memory.uncounted(), &self.cursors.items[of_table.table], values);
             if (!self.keeps_rows or !try self.countOnce(of_table.table, needs.purpose)) continue;
             for (of_table.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
@@ -257,9 +320,10 @@ pub const Scan = struct {
         const memory = &level.memory;
         const arena = memory.uncounted();
         level.is_prepared = true;
-        level.conditions = conditions.by_row;
+        const searched = conditions.searched();
+        level.conditions = searched;
         if (conditions.searches.len == 0) return;
-        const is_decided = try arena.alloc(bool, conditions.by_row.len);
+        const is_decided = try arena.alloc(bool, searched.len);
         @memset(is_decided, false);
         for (conditions.searches) |*search| is_decided[search.condition] = search.is_exact;
         const gpa = memory.budget.gpa;
@@ -268,17 +332,17 @@ pub const Scan = struct {
         for (conditions.searches) |*search| {
             if (search.timing == .before_rows) try limitTo(gpa, &ranges, try search.set.ranges(gpa, memory));
         }
-        if (try rowid_range.knownValue(memory, conditions.searches)) |known| {
+        if (conditions.matching == null) if (try rowid_range.knownValue(memory, conditions.searches)) |known| {
             // These need no other value of the row.
             const values = try arena.alloc(record.Value, self.plan.value_count);
             values[conditions.needs.by_table[0].rowid_place.?] = known.value;
-            for (conditions.by_row, is_decided, 0..) |*condition, is_exact, i| {
+            for (searched, is_decided, 0..) |*condition, is_exact, i| {
                 if (i == known.condition or !is_exact or try evaluate.isTrue(memory, condition, values)) continue;
                 gpa.free(ranges);
                 ranges = &.{};
                 break;
             }
-        }
+        };
         for (conditions.searches) |*search| {
             if (search.timing != .at_first_row and search.timing != .with_rows) continue;
             const found = search.set.ranges(gpa, memory) catch |err| {
@@ -292,7 +356,7 @@ pub const Scan = struct {
         }
         const kept = self.arena.allocator();
         var undecided: std.ArrayList(Expression) = .empty;
-        for (conditions.by_row, is_decided) |condition, is_known| if (!is_known) try undecided.append(kept, condition);
+        for (searched, is_decided) |condition, is_known| if (!is_known) try undecided.append(kept, condition);
         level.conditions = undecided.items;
         level.ranges = try kept.dupe(rowid_range.Range, ranges);
         // A list can be long, so do not hold what it took to compute it.
@@ -325,14 +389,20 @@ pub const Scan = struct {
         }
     }
 
-    /// Moves the table with this index to its next row, or to its first one if it is at none. Returns false when there are no more rows, and
-    /// then it is at none.
+    /// Moves the table with this index to its next row, or to its first one if it is at none. If a `LEFT JOIN` found no row that matches, the
+    /// row of NULLs comes after the last one. Returns false when there are no more rows, and then it is at none.
     fn advance(self: *Scan, table: usize) Error!bool {
         const level = &self.levels[table];
         if (!level.is_prepared) try self.prepare(table);
         const cursor = &self.cursors.items[table];
         const is_backward = self.plan.tables[table].is_backward;
+        if (level.is_null_row) {
+            level.is_null_row = false;
+            level.is_at_row = false;
+            return false;
+        }
         const is_first = !level.is_at_row;
+        if (is_first) level.has_match = false;
         if (is_first) if (level.ranges) |ranges| {
             level.walk = .{ .ranges = ranges, .is_backward = is_backward };
         };
@@ -342,7 +412,11 @@ pub const Scan = struct {
             try if (is_first) cursor.last() else cursor.previous()
         else
             try if (is_first) cursor.first() else cursor.next();
-        if (!level.is_at_row) return false;
+        if (!level.is_at_row) {
+            level.is_null_row = self.plan.conditions.by_table[table].matching != null and !level.has_match;
+            level.is_at_row = level.is_null_row;
+            return level.is_null_row;
+        }
         level.row_number = if (is_first) 0 else level.row_number + 1;
         if (table == 0) level.counted.clearRetainingCapacity();
         return level.first_row_error orelse true;
@@ -355,8 +429,15 @@ pub const Scan = struct {
         if (table > 0) @memcpy(values, self.levels[table - 1].values);
         const level = &self.levels[table];
         const conditions = &self.plan.conditions.by_table[table];
+        if (conditions.matching) |*matching| {
+            try self.read(memory, &matching.needs, values);
+            if (!level.is_null_row) {
+                if (!try areTrue(memory, level.conditions, values)) return null;
+                level.has_match = true;
+            }
+        }
         try self.read(memory, &conditions.needs, values);
-        if (!try areTrue(memory, level.conditions, values)) return null;
+        if (!try areTrue(memory, if (conditions.matching == null) level.conditions else conditions.by_row, values)) return null;
         try self.read(memory, &conditions.later_needs, values);
         level.values = values;
         return values;
@@ -390,6 +471,7 @@ pub const Needs = struct {
     pub const Purpose = enum {
         /// Not for its values, but because the conditions keep it.
         row,
+        matching,
         conditions,
         later_conditions,
         keys,
@@ -459,6 +541,12 @@ const TableNeeds = struct {
             }
         }.isBefore);
         return .{ .table = table, .stored = stored.items, .rowid_place = rowid_place };
+    }
+
+    /// Makes the values those of a row of NULLs.
+    fn setNulls(self: *const TableNeeds, values: []record.Value) void {
+        if (self.rowid_place) |place| values[place] = .null;
+        for (self.stored) |stored| values[stored.place] = .null;
     }
 
     /// Reads the values from the current row of `cursor` to their places in `values`. They are valid
