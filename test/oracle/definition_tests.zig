@@ -1,4 +1,4 @@
-//! Tests that compare the primary keys, defaults, record layouts and marks that `azito.schema` reads with the answers of the real sqlite3.
+//! Tests that compare the primary keys, defaults, record layouts, marks and indexes that `azito.schema` reads with the answers of the real sqlite3.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,11 +10,13 @@ const oracle = @import("sqlite3.zig");
 const schema_gen = @import("schema_gen.zig");
 const schema_tests = @import("schema_tests.zig");
 const Definition = azito.create_table.Definition;
+const Index = azito.table_index.Index;
 const Workspace = @import("workspace.zig").Workspace;
 
 const Table = struct {
     name: []const u8,
     definition: Definition,
+    indexes: []const Index,
 };
 
 /// One database and the tables read from it.
@@ -29,6 +31,11 @@ const Subject = struct {
     /// Makes a UTF-8 `database` with `script`, and reads its tables except `sqlite_sequence`, in the order they were created.
     fn create(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, script: []const u8, log: *Io.Writer) !Subject {
         try schema_tests.create(arena, space, sqlite3, database, script, log);
+        return read(arena, space, sqlite3, database, log);
+    }
+
+    /// Reads the tables of a `database` that is there already.
+    fn read(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, log: *Io.Writer) !Subject {
         // `arena` owns this during the comparison.
         const schema = try schema_tests.readSchema(.{ .gpa = arena, .io = space.io, .dir = space.dir }, database);
         var tables: std.ArrayList(Table) = .empty;
@@ -36,7 +43,7 @@ const Subject = struct {
             if (entry.object != .table or std.mem.eql(u8, entry.name, "sqlite_sequence")) continue;
             errdefer log.print("table: {s}\n", .{entry.sql orelse "null"}) catch {}; // Do not hide the original error.
             switch (entry.object.table) {
-                .definition => |definition| try tables.append(arena, .{ .name = entry.name, .definition = definition }),
+                .definition => |definition| try tables.append(arena, .{ .name = entry.name, .definition = definition, .indexes = entry.indexes }),
                 .virtual, .unreadable => return error.Unreadable,
             }
         }
@@ -163,6 +170,43 @@ const Subject = struct {
             \\SELECT hex(m.name), x.seqno, x.cid
             \\ FROM sqlite_schema AS m, pragma_table_list(m.name) AS l, pragma_index_list(m.name) AS i, pragma_index_xinfo(i.name) AS x
             \\ WHERE m.type = 'table' AND l.schema = 'main' AND l.wr AND i.origin = 'pk' ORDER BY m.rowid, x.seqno;
+        );
+        try dump.compare(expected, actual.written(), self.log);
+    }
+
+    /// Compares the columns, collations, sort orders and root page of every index with `PRAGMA index_xinfo` and `sqlite_schema`.
+    /// An index can be used if it has no `WHERE` and no expression, so use this only with built-in collations.
+    fn expectSameIndexes(self: Subject) !void {
+        var actual: Io.Writer.Allocating = .init(self.arena);
+        for (self.tables) |table| {
+            for (table.indexes) |index| {
+                for (try index.columns(self.arena), 0..) |column, i| {
+                    const source: i64 = switch (column.source) {
+                        .column => |at| @intCast(at),
+                        .rowid => -1,
+                        .expression => -2,
+                    };
+                    try actual.writer.print("{X}|{X}|{d}|{d}|{d}|{s}|{d}|{d}|{d}\n", .{
+                        table.name,
+                        index.name,
+                        i,
+                        source,
+                        @intFromBool(column.is_descending),
+                        try std.ascii.allocUpperString(self.arena, column.collation),
+                        @intFromBool(i < index.key.len),
+                        index.root_page,
+                        @intFromBool(index.is_usable),
+                    });
+                }
+            }
+        }
+        // Only the primary key of a `WITHOUT ROWID` table has no row of its own. Its root is that of the table.
+        const expected = try self.query(
+            \\SELECT hex(m.name), hex(i.name), x.seqno, x.cid, x."desc", upper(x.coll), x."key", coalesce(s.rootpage, m.rootpage),
+            \\  NOT i.partial AND NOT EXISTS (SELECT 1 FROM pragma_index_xinfo(i.name) WHERE cid = -2)
+            \\ FROM sqlite_schema AS m JOIN pragma_index_list(m.name) AS i JOIN pragma_index_xinfo(i.name) AS x
+            \\ LEFT JOIN sqlite_schema AS s ON s.type = 'index' AND s.name = i.name
+            \\ WHERE m.type = 'table' ORDER BY m.rowid, s.rowid, x.seqno;
         );
         try dump.compare(expected, actual.written(), self.log);
     }
@@ -392,6 +436,129 @@ test "definition: every column has the collation of sqlite3" {
             try indexes.writer.writeAll("ROLLBACK;\n");
             try dump.compare(try subject.query(indexes.written()), actual.written(), &log.writer);
             try testing.expect(others > 100);
+        }
+    }.run);
+}
+
+test "definition: every generated index has the columns, collations, sort orders and root of sqlite3" {
+    try oracle.forEach(struct {
+        /// How many indexes or columns of each kind the seeds made.
+        const Counts = struct {
+            usable: usize = 0,
+            unusable: usize = 0,
+            descending_keys: usize = 0,
+            descending_tails: usize = 0,
+            other_collations: usize = 0,
+            /// The indexes that leave out a part of the primary key.
+            shortened_tails: usize = 0,
+        };
+
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var counts: Counts = .{};
+            for (schema_tests.seeds) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("seed {d}: {s}\n", .{ seed, log.written() });
+                var script: Io.Writer.Allocating = .init(arena);
+                try script.writer.writeAll("BEGIN;\n");
+                for (try schema_gen.generate(arena, seed, schema_tests.statement_count)) |statement| try script.writer.print("{s};\n", .{statement.sql});
+                try script.writer.writeAll("COMMIT;\n");
+                const database = try std.fmt.allocPrint(arena, "{d}.db", .{seed});
+                const subject: Subject = try .create(arena, space, sqlite3, database, script.written(), &log.writer);
+                try subject.expectSameIndexes();
+                try count(arena, subject.tables, &counts);
+            }
+            // Check that the seeds really make what this test means to compare.
+            errdefer std.debug.print("{any}\n", .{counts});
+            inline for (comptime std.meta.fieldNames(Counts)) |name| try testing.expect(@field(counts, name) >= 20);
+        }
+
+        fn count(arena: Allocator, tables: []const Table, counts: *Counts) !void {
+            for (tables) |table| for (table.indexes) |index| {
+                if (index.is_usable) counts.usable += 1 else counts.unusable += 1;
+                const columns = try index.columns(arena);
+                counts.shortened_tails += @intFromBool(columns.len < index.key.len + index.tail.len);
+                for (columns, 0..) |column, i| {
+                    counts.other_collations += @intFromBool(!std.ascii.eqlIgnoreCase(column.collation, "BINARY"));
+                    if (!column.is_descending) continue;
+                    if (i < index.key.len) counts.descending_keys += 1 else counts.descending_tails += 1;
+                }
+            };
+        }
+    }.run);
+}
+
+/// Statements that make indexes whose number, columns or sort orders are easy to get wrong.
+const odd_indexes =
+    \\CREATE TABLE u(id INTEGER PRIMARY KEY, b UNIQUE, c TEXT UNIQUE COLLATE NOCASE, UNIQUE(c), UNIQUE(c COLLATE BINARY, b DESC));
+    \\CREATE TABLE d(id INTEGER PRIMARY KEY DESC, b UNIQUE);
+    \\CREATE TABLE y(a, b, c UNIQUE, PRIMARY KEY(b DESC, a)) WITHOUT ROWID;
+    \\CREATE INDEX y_c ON y(c);
+    \\CREATE TABLE z(a COLLATE nocase, b, c, PRIMARY KEY(c, a)) WITHOUT ROWID;
+    \\CREATE INDEX z_same ON z(b, a);
+    \\CREATE INDEX z_other ON z(b, a COLLATE binary);
+    \\CREATE INDEX z_repeated ON z(a DESC, a, a COLLATE rtrim);
+    \\CREATE TABLE integer_last(a INTEGER PRIMARY KEY, b UNIQUE) WITHOUT ROWID;
+    \\CREATE TABLE integer_first(a INTEGER PRIMARY KEY DESC, b UNIQUE) WITHOUT ROWID;
+    \\CREATE TABLE lost_collation(a INTEGER COLLATE nocase, b UNIQUE, PRIMARY KEY(a COLLATE rtrim DESC), UNIQUE(b, a)) WITHOUT ROWID;
+    \\CREATE TABLE kept_collation(a INT COLLATE nocase, b UNIQUE, PRIMARY KEY(a COLLATE rtrim DESC), UNIQUE(b, a)) WITHOUT ROWID;
+    \\CREATE TABLE merged(a INT, b, UNIQUE(a), PRIMARY KEY(a DESC), UNIQUE(b)) WITHOUT ROWID;
+    \\CREATE TABLE merged_integer(a INTEGER, b, UNIQUE(a DESC), PRIMARY KEY(a), UNIQUE(b)) WITHOUT ROWID;
+    \\CREATE TABLE merged_rowid(a UNIQUE PRIMARY KEY DESC, b, UNIQUE(b, a), UNIQUE(b DESC, a), UNIQUE('b'), UNIQUE(("a") COLLATE nocase COLLATE rtrim));
+    \\CREATE TABLE repeated(a, b, v AS (b), PRIMARY KEY(a, a, b DESC, a COLLATE nocase), UNIQUE(a, b), UNIQUE(b, b), UNIQUE(v)) WITHOUT ROWID;
+    \\CREATE TABLE repeated_rowid(a, b, PRIMARY KEY(b, b, a), UNIQUE(b, a));
+    \\CREATE TABLE alias(a INTEGER PRIMARY KEY UNIQUE, b, "current_time", UNIQUE(a DESC));
+    \\CREATE TABLE last_collation(a UNIQUE COLLATE nocase UNIQUE COLLATE rtrim, UNIQUE(a), UNIQUE(a COLLATE nocase));
+    \\CREATE INDEX text_name ON alias('b' COLLATE nocase);
+    \\CREATE INDEX text_value ON alias('b' COLLATE nocase COLLATE rtrim);
+    \\CREATE INDEX quoted_word ON alias(("current_time") DESC);
+    \\CREATE INDEX outer_collation ON alias((b || 'x') COLLATE nocase);
+    \\CREATE INDEX inner_collation ON alias(b || 'x' COLLATE nocase, -b COLLATE nocase, +b, (((b) COLLATE nocase)) DESC, a);
+    \\CREATE INDEX IF NOT EXISTS main . /* ON x */ "ON d(id)" /* y */ ON /* z */ alias(b, b) /* WHERE */ ;
+    \\CREATE UNIQUE INDEX partial ON alias(b) WHERE b > 0;
+    \\CREATE TABLE before(a PRIMARY KEY, b UNIQUE);
+    \\CREATE INDEX before_a ON before(a DESC);
+    \\ALTER TABLE before RENAME TO "after_1";
+    \\ALTER TABLE "after_1" RENAME COLUMN a TO "new, name";
+    \\ALTER TABLE "after_1" ADD COLUMN c DEFAULT 5;
+    \\CREATE INDEX after_c ON "after_1"(c, "new, name");
+    \\
+;
+
+test "definition: odd ways to write indexes give the numbers, columns and sort orders of sqlite3" {
+    try oracle.forEach(struct {
+        fn run(space: Workspace, sqlite3: oracle.Sqlite3) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}\n", .{log.written()});
+            const subject: Subject = try .create(arena, space, sqlite3, "indexes.db", odd_indexes, &log.writer);
+            try subject.expectSameIndexes();
+            try testing.expect(countDescending(subject.tables) > 10);
+
+            // The tables are empty, so the indexes are in order in a file of any schema format.
+            const format_offset = 44;
+            const bytes = try space.dir.readFileAlloc(space.io, "indexes.db", arena, .limited(1024 * 1024));
+            try testing.expectEqual(4, std.mem.readInt(u32, bytes[format_offset..][0..4], .big));
+            for (1..4) |format| {
+                std.mem.writeInt(u32, bytes[format_offset..][0..4], @intCast(format), .big);
+                const database = try std.fmt.allocPrint(arena, "format-{d}.db", .{format});
+                try space.dir.writeFile(space.io, .{ .sub_path = database, .data = bytes });
+                const old: Subject = try .read(arena, space, sqlite3, database, &log.writer);
+                try old.expectSameIndexes();
+                try testing.expectEqual(0, countDescending(old.tables));
+            }
+        }
+
+        fn countDescending(tables: []const Table) usize {
+            var count: usize = 0;
+            for (tables) |table| for (table.indexes) |index| for (index.key) |column| {
+                count += @intFromBool(column.is_descending);
+            };
+            return count;
         }
     }.run);
 }

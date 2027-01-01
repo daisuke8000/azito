@@ -1,4 +1,5 @@
-//! Takes from a `CREATE TABLE` statement what is needed to read its rows correctly.
+//! Takes from a `CREATE TABLE` statement what is needed to read its rows correctly, and which indexes
+//! sqlite3 makes for it.
 //!
 //! Constraints are split following the grammar of sqlite3. The content of expressions is skipped by
 //! matching parentheses. Not every statement that follows the grammar but is refused by sqlite3
@@ -110,17 +111,80 @@ pub const Definition = struct {
     }
 };
 
+/// One of the values that an item of an index holds.
+pub const IndexColumn = struct {
+    source: Source,
+    /// The name of the collation, as it is written. Upper and lower case mean the same. Whether there
+    /// is such a collation is not checked.
+    collation: []const u8 = "BINARY",
+    is_descending: bool = false,
+
+    /// Where the value comes from.
+    pub const Source = union(enum) {
+        /// An index in `Definition.columns`.
+        column: usize,
+        rowid,
+        /// Something that has to be computed from the row.
+        expression,
+    };
+};
+
+/// An index that sqlite3 makes by itself for a `PRIMARY KEY` or `UNIQUE`.
+pub const AutomaticIndex = struct {
+    /// The columns that are written in the constraint. In the primary key of a `WITHOUT ROWID` table,
+    /// repeats with the same collation are removed.
+    key: []const IndexColumn,
+    is_primary_key: bool,
+};
+
+/// What `parseWithIndexes` returns.
+pub const Parsed = struct {
+    definition: Definition,
+    /// The index at position `i` is called `sqlite_autoindex_NAME_N`, where `N` is `i + 1`. The order
+    /// is that of sqlite3, and the primary key of a `WITHOUT ROWID` table is one of them. null if
+    /// they are not known, because sqlite3 would refuse one of the constraints.
+    automatic_indexes: ?[]const AutomaticIndex,
+};
+
 /// Returns the definition of the table. Returns null for a statement that cannot be split into
 /// tokens or does not follow the grammar of `CREATE TABLE name(...)`. A statement for a virtual
 /// table gives null too, because it has no columns. `sql` is UTF-8. The result is owned by `arena`
 /// and also points into `sql`.
 pub fn parse(arena: Allocator, sql: []const u8) Allocator.Error!?Definition {
+    const parsed = try parseWithIndexes(arena, sql) orelse return null;
+    return parsed.definition;
+}
+
+/// The same as `parse`, and also returns the indexes that sqlite3 makes for the constraints.
+pub fn parseWithIndexes(arena: Allocator, sql: []const u8) Allocator.Error!?Parsed {
     var parser: Parser = .init(arena, sql);
-    return parser.definition() catch |err| switch (err) {
+    return parser.table() catch |err| switch (err) {
         error.Unreadable => null,
         error.OutOfMemory => |e| return e,
     };
 }
+
+/// Finds the columns of a table by name.
+pub const ColumnNames = struct {
+    /// The keys are in lower case.
+    indexes: std.StringHashMapUnmanaged(usize),
+
+    /// The result is owned by `arena`.
+    pub fn init(arena: Allocator, columns: []const Column) Allocator.Error!ColumnNames {
+        var indexes: std.StringHashMapUnmanaged(usize) = .empty;
+        for (columns, 0..) |column, i| {
+            const found = try indexes.getOrPut(arena, try std.ascii.allocLowerString(arena, column.name));
+            if (!found.found_existing) found.value_ptr.* = i;
+        }
+        return .{ .indexes = indexes };
+    }
+
+    /// The index of the first column with this name, ignoring the case of ASCII letters. Uses `arena`
+    /// only for the search.
+    pub fn find(self: ColumnNames, arena: Allocator, name: []const u8) Allocator.Error!?usize {
+        return self.indexes.get(try std.ascii.allocLowerString(arena, name));
+    }
+};
 
 /// Whether the statement starts with `CREATE VIRTUAL TABLE`. The rest is not looked at.
 pub fn isVirtual(sql: []const u8) bool {
@@ -169,11 +233,62 @@ const standard_types = [_][]const u8{ "ANY", "BLOB", "INT", "INTEGER", "REAL", "
 /// The characters that start a quote.
 const quotes = "\"'`[";
 
-/// One term of the primary key.
+/// One term of a `PRIMARY KEY` or `UNIQUE`.
 const KeyTerm = struct {
     column_name: []const u8,
     /// The collation written in the term. If there is none, the collation of the column applies.
     collation: ?[]const u8 = null,
+    is_descending: bool = false,
+};
+
+/// A `PRIMARY KEY` or `UNIQUE`.
+const KeyConstraint = struct {
+    terms: []const KeyTerm,
+    is_primary_key: bool,
+};
+
+/// Finds what the terms of keys stand for. Columns and collations are looked up in hash maps, and
+/// names are not copied for each term, so that time and memory stay proportional to the length of the
+/// statement even for a long one in a broken file.
+const KeyResolver = struct {
+    arena: Allocator,
+    names: ColumnNames,
+    /// The number of each collation, by its name in lower case. The name is converted to a number only
+    /// once for each place it is written.
+    collations: std.StringHashMapUnmanaged(usize),
+    /// The collation of each column.
+    column_collations: []usize,
+
+    /// Two terms with the same part are repeats.
+    const Part = struct { column: usize, collation: usize };
+
+    fn init(arena: Allocator, columns: []const Column) Allocator.Error!KeyResolver {
+        var self: KeyResolver = .{
+            .arena = arena,
+            .names = try .init(arena, columns),
+            .collations = .empty,
+            .column_collations = try arena.alloc(usize, columns.len),
+        };
+        for (self.column_collations, columns) |*number, column| number.* = try self.collationNumber(column.collation);
+        return self;
+    }
+
+    /// Returns null if there is no such column.
+    fn find(self: *KeyResolver, term: KeyTerm) Allocator.Error!?Part {
+        const column = try self.names.find(self.arena, term.column_name) orelse return null;
+        return .{
+            .column = column,
+            .collation = if (term.collation) |text| try self.collationNumber(text) else self.column_collations[column],
+        };
+    }
+
+    /// Names that differ only in case get the same number.
+    fn collationNumber(self: *KeyResolver, text: []const u8) Allocator.Error!usize {
+        const next = self.collations.count();
+        const found = try self.collations.getOrPut(self.arena, try std.ascii.allocLowerString(self.arena, text));
+        if (!found.found_existing) found.value_ptr.* = next;
+        return found.value_ptr.*;
+    }
 };
 
 const Parser = struct {
@@ -189,6 +304,10 @@ const Parser = struct {
     key: ?[]const KeyTerm = null,
     /// Whether this is a `PRIMARY KEY DESC` written directly on a column.
     key_is_descending_column: bool = false,
+    /// The primary key and every `UNIQUE`, in the order they are written.
+    key_constraints: std.ArrayList(KeyConstraint) = .empty,
+    /// Whether there is a `UNIQUE` on something other than columns, which sqlite3 refuses.
+    has_unreadable_unique: bool = false,
     without_rowid: bool = false,
     autoincrement: bool = false,
     strict: bool = false,
@@ -213,7 +332,7 @@ const Parser = struct {
         for (expected) |word| try self.expectWord(word);
     }
 
-    fn definition(self: *Parser) Error!Definition {
+    fn table(self: *Parser) Error!Parsed {
         try self.expectWords(&.{ "CREATE", "TABLE" });
         _ = try self.name();
         try self.expect(.left_paren);
@@ -233,11 +352,16 @@ const Parser = struct {
     }
 
     /// Fills in what is known only after the whole statement has been read.
-    fn finish(self: *Parser) Error!Definition {
+    fn finish(self: *Parser) Error!Parsed {
         const columns = self.columns.items;
-        const primary_key = try self.resolveKey();
-        const rowid_alias: ?usize = if (primary_key.len == 1 and self.details.items[primary_key[0]].is_integer and
-            !self.key_is_descending_column and !self.without_rowid) primary_key[0] else null;
+        var resolver: KeyResolver = try .init(self.arena, columns);
+        const primary_key = try self.resolveKey(&resolver);
+        // Only such a key can be the rowid.
+        const is_integer_key = if (self.key) |terms|
+            terms.len == 1 and self.details.items[primary_key[0]].is_integer and !self.key_is_descending_column
+        else
+            false;
+        const rowid_alias: ?usize = if (is_integer_key and !self.without_rowid) primary_key[0] else null;
         if (self.without_rowid or self.strict) {
             for (primary_key) |index| if (index != rowid_alias) {
                 columns[index].not_null = true;
@@ -250,54 +374,94 @@ const Parser = struct {
             }
         }
         return .{
-            .columns = columns,
-            .primary_key = primary_key,
-            .rowid_alias = rowid_alias,
-            .record_columns = try self.recordColumns(primary_key),
-            .without_rowid = self.without_rowid,
-            .autoincrement = self.autoincrement,
-            .strict = self.strict,
-            .has_check = self.has_check,
-            .has_foreign_key = self.has_foreign_key,
+            .definition = .{
+                .columns = columns,
+                .primary_key = primary_key,
+                .rowid_alias = rowid_alias,
+                .record_columns = try self.recordColumns(primary_key),
+                .without_rowid = self.without_rowid,
+                .autoincrement = self.autoincrement,
+                .strict = self.strict,
+                .has_check = self.has_check,
+                .has_foreign_key = self.has_foreign_key,
+            },
+            .automatic_indexes = try self.automaticIndexes(&resolver, is_integer_key),
         };
     }
 
-    /// Converts the terms of the primary key to column indexes. Columns and repeats are looked up
-    /// in hash maps, and names are not copied for each term, so that time and memory stay
-    /// proportional to the length of the statement even for a long one in a broken file.
-    fn resolveKey(self: *Parser) Error![]const usize {
+    /// Converts the terms of the primary key to column indexes.
+    fn resolveKey(self: *Parser, resolver: *KeyResolver) Error![]const usize {
         const terms = self.key orelse return &.{};
-        var indexes: std.StringHashMapUnmanaged(usize) = .empty;
-        for (self.columns.items, 0..) |column, i| {
-            const found = try indexes.getOrPut(self.arena, try std.ascii.allocLowerString(self.arena, column.name));
-            if (!found.found_existing) found.value_ptr.* = i;
-        }
-        // The name of a collation is converted to a number only once for each place it is written.
-        var collations: std.StringHashMapUnmanaged(usize) = .empty;
-        const column_collations = try self.arena.alloc(usize, self.columns.items.len);
-        for (column_collations, self.columns.items) |*number, column| number.* = try self.collationNumber(&collations, column.collation);
-        var seen: std.AutoHashMapUnmanaged(struct { column: usize, collation: usize }, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(KeyResolver.Part, void) = .empty;
         var primary_key: std.ArrayList(usize) = .empty;
         for (terms) |term| {
-            const index = indexes.get(try std.ascii.allocLowerString(self.arena, term.column_name)) orelse return error.Unreadable;
-            if (self.without_rowid) {
-                // With a different collation, it is a separate term, and the column is stored twice
-                // in the content of the row.
-                const collation = if (term.collation) |text| try self.collationNumber(&collations, text) else column_collations[index];
-                const found = try seen.getOrPut(self.arena, .{ .column = index, .collation = collation });
-                if (found.found_existing) continue;
-            }
-            try primary_key.append(self.arena, index);
+            const part = try resolver.find(term) orelse return error.Unreadable;
+            // With a different collation, it is a separate term, and the column is stored twice in the
+            // content of the row.
+            if (self.without_rowid and (try seen.getOrPut(self.arena, part)).found_existing) continue;
+            try primary_key.append(self.arena, part.column);
         }
         return primary_key.items;
     }
 
-    /// Names that differ only in case get the same number.
-    fn collationNumber(self: *Parser, collations: *std.StringHashMapUnmanaged(usize), text: []const u8) Allocator.Error!usize {
-        const next = collations.count();
-        const found = try collations.getOrPut(self.arena, try std.ascii.allocLowerString(self.arena, text));
-        if (!found.found_existing) found.value_ptr.* = next;
-        return found.value_ptr.*;
+    /// `Parsed.automatic_indexes`. `is_integer_key` is whether the primary key would be the rowid in a
+    /// table that has one.
+    fn automaticIndexes(self: *Parser, resolver: *KeyResolver, is_integer_key: bool) Allocator.Error!?[]const AutomaticIndex {
+        // Without a rowid, there must be a primary key.
+        if (self.has_unreadable_unique or (self.without_rowid and self.key == null)) return null;
+        var constraints: std.ArrayList(KeyConstraint) = .empty;
+        for (self.key_constraints.items) |constraint| {
+            if (!(constraint.is_primary_key and is_integer_key)) try constraints.append(self.arena, constraint);
+        }
+        if (is_integer_key and self.without_rowid) {
+            // sqlite3 makes this index only when it finds that there is no rowid, after all the others.
+            // By then it has forgotten the collation that is written in the key.
+            var term = self.key.?[0];
+            term.collation = null;
+            try constraints.append(self.arena, .{ .terms = try self.arena.dupe(KeyTerm, &.{term}), .is_primary_key = true });
+        }
+
+        var indexes: std.ArrayList(AutomaticIndex) = .empty;
+        // What the keys of `indexes` stand for.
+        var all_parts: std.ArrayList([]const KeyResolver.Part) = .empty;
+        // The keys are the bytes of the parts.
+        var positions: std.StringHashMapUnmanaged(usize) = .empty;
+        for (constraints.items) |constraint| {
+            const parts = try self.arena.alloc(KeyResolver.Part, constraint.terms.len);
+            for (parts, constraint.terms) |*part, term| part.* = try resolver.find(term) orelse return null;
+            const position = try positions.getOrPut(self.arena, std.mem.sliceAsBytes(parts));
+            if (position.found_existing) {
+                // The same columns and collations need only one index. The sort order does not count, and
+                // stays as in the first constraint.
+                if (constraint.is_primary_key) indexes.items[position.value_ptr.*].is_primary_key = true;
+                continue;
+            }
+            position.value_ptr.* = indexes.items.len;
+            const key = try self.arena.alloc(IndexColumn, parts.len);
+            for (key, parts, constraint.terms) |*column, part, term| column.* = .{
+                .source = .{ .column = part.column },
+                .collation = term.collation orelse self.columns.items[part.column].collation,
+                .is_descending = term.is_descending,
+            };
+            try indexes.append(self.arena, .{ .key = key, .is_primary_key = constraint.is_primary_key });
+            try all_parts.append(self.arena, parts);
+        }
+        if (self.without_rowid) {
+            for (indexes.items, all_parts.items) |*index, parts| {
+                if (index.is_primary_key) index.key = try self.withoutRepeats(index.key, parts);
+            }
+        }
+        return indexes.items;
+    }
+
+    /// Removes the columns that come again with the same collation. `parts` is what each one stands for.
+    fn withoutRepeats(self: *Parser, key: []const IndexColumn, parts: []const KeyResolver.Part) Allocator.Error![]const IndexColumn {
+        var seen: std.AutoHashMapUnmanaged(KeyResolver.Part, void) = .empty;
+        var kept: std.ArrayList(IndexColumn) = .empty;
+        for (key, parts) |column, part| {
+            if (!(try seen.getOrPut(self.arena, part)).found_existing) try kept.append(self.arena, column);
+        }
+        return kept.items;
     }
 
     fn recordColumns(self: *Parser, primary_key: []const usize) Allocator.Error![]const usize {
@@ -335,7 +499,7 @@ const Parser = struct {
             const descending = try self.sortOrder();
             try self.skipOnConflict();
             if (try self.takeWord("AUTOINCREMENT")) self.autoincrement = true;
-            try self.setKey(try self.arena.dupe(KeyTerm, &.{.{ .column_name = column.name }}));
+            try self.setKey(try self.arena.dupe(KeyTerm, &.{.{ .column_name = column.name, .is_descending = descending }}));
             self.key_is_descending_column = descending;
         } else if (try self.takeWord("NOT")) {
             if (try self.takeWord("NULL")) {
@@ -349,6 +513,8 @@ const Parser = struct {
             try self.skipOnConflict();
         } else if (try self.takeWord("UNIQUE")) {
             try self.skipOnConflict();
+            const terms = try self.arena.dupe(KeyTerm, &.{.{ .column_name = column.name }});
+            try self.key_constraints.append(self.arena, .{ .terms = terms, .is_primary_key = false });
         } else if (try self.takeWord("CHECK")) {
             try self.skipParenthesized();
             self.has_check = true;
@@ -391,10 +557,13 @@ const Parser = struct {
             _ = try self.name();
         } else if (try self.takeWord("PRIMARY")) {
             try self.expectWord("KEY");
-            try self.keyTerms();
+            const terms = try self.keyTerms();
+            if (try self.takeWord("AUTOINCREMENT")) self.autoincrement = true;
+            try self.expect(.right_paren);
+            try self.setKey(terms);
             try self.skipOnConflict();
         } else if (try self.takeWord("UNIQUE")) {
-            try self.skipParenthesized();
+            try self.uniqueConstraint();
             try self.skipOnConflict();
         } else if (try self.takeWord("CHECK")) {
             try self.skipParenthesized();
@@ -411,18 +580,38 @@ const Parser = struct {
         }
     }
 
-    /// The inside of the parentheses of a `PRIMARY KEY` table constraint.
-    fn keyTerms(self: *Parser) Error!void {
+    /// What follows the `UNIQUE` of a table constraint. If it is not a list of columns, the table can
+    /// still be read, but not which indexes it has.
+    fn uniqueConstraint(self: *Parser) Error!void {
+        const tokenizer = self.tokenizer;
+        const current = self.current;
+        const terms = self.uniqueTerms() catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.Unreadable => {
+                self.tokenizer = tokenizer;
+                self.current = current;
+                self.has_unreadable_unique = true;
+                return self.skipParenthesized();
+            },
+        };
+        try self.key_constraints.append(self.arena, .{ .terms = terms, .is_primary_key = false });
+    }
+
+    fn uniqueTerms(self: *Parser) Error![]const KeyTerm {
+        const terms = try self.keyTerms();
+        try self.expect(.right_paren);
+        return terms;
+    }
+
+    /// The `(` of a `PRIMARY KEY` or `UNIQUE` table constraint and the terms after it.
+    fn keyTerms(self: *Parser) Error![]const KeyTerm {
         var terms: std.ArrayList(KeyTerm) = .empty;
         try self.expect(.left_paren);
         while (true) {
             try terms.append(self.arena, try self.keyTerm());
-            if (!self.isTag(.comma)) break;
+            if (!self.isTag(.comma)) return terms.items;
             try self.advance();
         }
-        if (try self.takeWord("AUTOINCREMENT")) self.autoincrement = true;
-        try self.expect(.right_paren);
-        try self.setKey(terms.items);
     }
 
     /// A column name, a collation, and a sort order. sqlite3 also accepts extra parentheses, as in
@@ -440,13 +629,14 @@ const Parser = struct {
             } else break;
         }
         if (depth > 0) return error.Unreadable;
-        _ = try self.sortOrder();
+        term.is_descending = try self.sortOrder();
         return term;
     }
 
-    fn setKey(self: *Parser, terms: []const KeyTerm) error{Unreadable}!void {
+    fn setKey(self: *Parser, terms: []const KeyTerm) Error!void {
         if (self.key != null) return error.Unreadable; // There can be only one primary key.
         self.key = terms;
+        try self.key_constraints.append(self.arena, .{ .terms = terms, .is_primary_key = true });
     }
 
     /// Returns true for `DESC`.
@@ -1220,4 +1410,74 @@ test "create_table: a long collation and many key terms need memory only in line
     const definition = (try parse(limited.allocator(), sql.items)).?;
     try testing.expectEqualSlices(usize, &.{ 1, 0, 0 }, definition.primary_key);
     try testing.expectEqualSlices(usize, &.{ 1, 0, 0 }, definition.record_columns);
+}
+
+/// Writes the indexes as `b DESC, a NOCASE; c`, with a `*` after the primary key.
+fn formatIndexes(arena: Allocator, parsed: Parsed) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (parsed.automatic_indexes orelse return "unknown", 0..) |index, i| {
+        if (i > 0) try out.appendSlice(arena, "; ");
+        for (index.key, 0..) |column, j| {
+            if (j > 0) try out.appendSlice(arena, ", ");
+            try out.appendSlice(arena, parsed.definition.columns[column.source.column].name);
+            if (!std.mem.eql(u8, column.collation, "BINARY")) try out.print(arena, " {s}", .{column.collation});
+            if (column.is_descending) try out.appendSlice(arena, " DESC");
+        }
+        if (index.is_primary_key) try out.append(arena, '*');
+    }
+    return out.items;
+}
+
+test "create_table: the automatic indexes are numbered and ordered as in sqlite3" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "", "a, b)" },
+        .{ "", "a INTEGER PRIMARY KEY, b)" },
+        .{ "a", "a INTEGER PRIMARY KEY UNIQUE, b)" },
+        .{ "a DESC*; b", "a INTEGER PRIMARY KEY DESC, b UNIQUE)" },
+        .{ "b; c NOCASE; c BINARY_, b DESC", "a INTEGER PRIMARY KEY, b UNIQUE, c UNIQUE COLLATE NOCASE, UNIQUE(c), UNIQUE(c COLLATE BINARY_, b DESC))" },
+        // The collation of the column is the last one, even if it is written after the constraint.
+        .{ "a y; a x", "a UNIQUE COLLATE x UNIQUE COLLATE y, UNIQUE(a), UNIQUE(a COLLATE x))" },
+        // Repeats are left out whatever their sort order is. The first one decides.
+        .{ "a*; b, a", "a UNIQUE PRIMARY KEY DESC, b, UNIQUE(b, a), UNIQUE(b DESC, a), UNIQUE('A'))" },
+        .{ "a DESC*", "a INT, UNIQUE(a DESC), PRIMARY KEY(a))" },
+        .{ "b, b, a*; b, a", "a, b, PRIMARY KEY(b, b, a), UNIQUE(b, a))" },
+        // Without a rowid.
+        .{ "c; b DESC, a*", "a, b, c UNIQUE, PRIMARY KEY(b DESC, a)) WITHOUT ROWID" },
+        .{ "a, b DESC, a x*; a, b; b, b", "a, b, PRIMARY KEY(a, a, b DESC, a COLLATE x), UNIQUE(a, b), UNIQUE(b, b)) WITHOUT ROWID" },
+        .{ "b; a*", "a INTEGER PRIMARY KEY, b UNIQUE) WITHOUT ROWID" },
+        .{ "a DESC*; b", "a INTEGER PRIMARY KEY DESC, b UNIQUE) WITHOUT ROWID" },
+        .{ "b; b, a x; a x DESC*", "a INTEGER COLLATE x, b UNIQUE, PRIMARY KEY(a COLLATE y DESC), UNIQUE(b, a)) WITHOUT ROWID" },
+        .{ "a*", "a INTEGER, UNIQUE(a), PRIMARY KEY(a DESC)) WITHOUT ROWID" },
+        // sqlite3 refuses these, so there is no telling.
+        .{ "unknown", "a UNIQUE, UNIQUE(a + 1))" },
+        .{ "unknown", "a UNIQUE, UNIQUE(b))" },
+        .{ "unknown", "a UNIQUE, UNIQUE())" },
+        .{ "unknown", "a UNIQUE) WITHOUT ROWID" },
+    }) |case| {
+        errdefer std.debug.print("definition: {s}\n", .{case[1]});
+        const sql = try std.fmt.allocPrint(arena.allocator(), "CREATE TABLE t({s}", .{case[1]});
+        const parsed = (try parseWithIndexes(arena.allocator(), sql)).?;
+        try testing.expectEqualStrings(case[0], try formatIndexes(arena.allocator(), parsed));
+    }
+}
+
+test "create_table: many constraints need memory only in line with the statement" {
+    const gpa = testing.allocator;
+    const collation: [20_000]u8 = @splat('X');
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(gpa);
+    try sql.print(gpa, "CREATE TABLE t(a COLLATE {s}, b, PRIMARY KEY(b", .{&collation});
+    for (0..10_000) |_| try sql.appendSlice(gpa, ",a");
+    try sql.append(gpa, ')');
+    for (0..10_000) |_| try sql.appendSlice(gpa, ",UNIQUE(a,b)");
+    try sql.appendSlice(gpa, ") WITHOUT ROWID");
+
+    const buffer = try gpa.alloc(u8, 32 * 1024 * 1024);
+    defer gpa.free(buffer);
+    var limited: std.heap.FixedBufferAllocator = .init(buffer);
+    const indexes = (try parseWithIndexes(limited.allocator(), sql.items)).?.automatic_indexes.?;
+    try testing.expectEqual(2, indexes.len);
+    for (indexes) |index| try testing.expectEqual(2, index.key.len);
 }
