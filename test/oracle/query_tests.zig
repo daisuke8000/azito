@@ -2672,50 +2672,68 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
 /// A statement with the values of its variables.
 pub const Asked = struct { sql: []const u8, parameters: []const statements.Parameter = &.{} };
 
-/// Compares the answers to one statement once more after they had a `difference`, now without what depends on a row that sqlite3 leaves open.
-/// Returns `difference` if there is no such row, or if it is about a refusal. `by_sqlite3` and `by_azito` are the same statement, but the
+/// Compares the answers to one statement once more after they had a `difference`, now without the values that sqlite3 leaves open.
+/// Returns `difference` if there is no such value, or if it is about a refusal. `by_sqlite3` and `by_azito` are the same statement, but the
 /// constants of one can be variables in the other.
 pub fn compareWithoutOpenRow(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, db: *azito.Database, by_sqlite3: Asked, by_azito: Asked, is_ordered: bool, difference: anyerror, log: *Io.Writer) !void {
     switch (difference) {
         error.AnotherRow, error.AnotherRowCount, error.AnotherOrder => {},
         else => return difference,
     }
-    const expected_parts = try open_row.divide(arena, by_sqlite3.sql) orelse return difference;
-    const parts = try open_row.divide(arena, by_azito.sql) orelse return difference;
+    const expected_question = try open_row.read(arena, by_sqlite3.sql) orelse return difference;
+    const question = try open_row.read(arena, by_azito.sql) orelse return difference;
+    const expected_parameters = try numbered(arena, expected_question.select.variables, by_sqlite3.parameters);
+    const parameters = try numbered(arena, question.select.variables, by_azito.parameters);
+    const checks = try statements.run(arena, space, sqlite3, database, &.{
+        .{ .sql = try expected_question.check(arena), .columns = expected_question.values.len, .parameters = expected_parameters },
+        .{ .sql = try question.check(arena), .columns = question.values.len, .parameters = parameters },
+    }, log);
+    const expected_rest = try expected_question.rest(arena, try flagsOf(arena, checks[0])) orelse return difference;
+    const rest = try question.rest(arena, try flagsOf(arena, checks[1])) orelse return difference;
 
-    var prepared = try db.prepare(parts.rest);
+    var prepared = try db.prepare(rest.sql);
     defer prepared.deinit();
-    for (by_azito.parameters) |parameter| {
-        const number = try numberOf(parts.variables, parameter.name);
+    for (by_azito.parameters, parameters) |given, parameter| {
+        const number = try std.fmt.parseInt(usize, parameter.name[1..], 10);
         // What was taken out can have had the last variables.
-        if (number <= prepared.select.variables.count) try prepared.bind(number, .fromRecord(parameter.value, .utf8));
+        if (number <= prepared.select.variables.count) try prepared.bind(number, .fromRecord(given.value, .utf8));
     }
     const outcome = try collect(arena, if (prepared.query()) |rows| rows else |err| switch (err) {
         error.StatementRunning => |e| return e,
         else => |e| e,
     });
 
-    const numbered = try arena.dupe(statements.Parameter, by_sqlite3.parameters);
-    for (numbered) |*parameter| parameter.name = try std.fmt.allocPrint(arena, "?{d}", .{try numberOf(expected_parts.variables, parameter.name)});
     var columns: Io.Writer.Allocating = .init(arena);
     const column_count = outcome.column_count orelse return difference;
     for (0..column_count) |i| try columns.writer.print("{s}c{d}", .{ if (i == 0) "" else ", ", i });
     const answers = try statements.run(arena, space, sqlite3, database, &.{
-        .{ .sql = expected_parts.check, .columns = 1, .parameters = numbered },
         .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE answer({s})", .{columns.written()}), .columns = 0 },
-        .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer {s}", .{expected_parts.rest}), .columns = 0, .parameters = numbered },
+        .{ .sql = try std.fmt.allocPrint(arena, "INSERT INTO answer {s}", .{expected_rest.sql}), .columns = 0, .parameters = expected_parameters },
         .{ .sql = "SELECT * FROM answer ORDER BY rowid", .columns = column_count },
     }, log);
-    const check, const made, const inserted, const stored = answers[0..4].*;
-    for ([_]?[]const u8{ check.refusal, made.refusal, stored.refusal }) |refusal| try testing.expectEqual(null, refusal);
-    if (check.rows[0][0].integer == 0) return difference;
-    const expectSame = if (is_ordered and parts.keeps_order) &expectSameOrder else &expectSameAnswer;
+    const made, const inserted, const stored = answers[0..3].*;
+    for ([_]?[]const u8{ made.refusal, stored.refusal }) |refusal| try testing.expectEqual(null, refusal);
+    const expectSame = if (is_ordered and expected_rest.keeps_order and rest.keeps_order) &expectSameOrder else &expectSameAnswer;
     try expectSame(arena, stored.rows, inserted.refusal, outcome);
 }
 
-/// The number of a variable, from its name or its number after a `?`.
-fn numberOf(variables: azito.sql_expression.Variables, name: []const u8) !usize {
-    return if (name[0] == '?') std.fmt.parseInt(usize, name[1..], 10) else variables.find(name) orelse error.UnknownVariable;
+/// Reads the answer to `open_row.Question.check`.
+fn flagsOf(arena: Allocator, found: statements.Answer) ![]const bool {
+    try testing.expectEqual(null, found.refusal);
+    try testing.expectEqual(1, found.rows.len);
+    const flags = try arena.alloc(bool, found.rows[0].len);
+    for (flags, found.rows[0]) |*flag, value| flag.* = value.integer == 1;
+    return flags;
+}
+
+/// Returns `parameters` with the number of each variable after a `?` in the place of its name.
+fn numbered(arena: Allocator, variables: azito.sql_expression.Variables, parameters: []const statements.Parameter) ![]const statements.Parameter {
+    const result = try arena.dupe(statements.Parameter, parameters);
+    for (result) |*parameter| {
+        if (parameter.name[0] == '?') continue;
+        parameter.name = try std.fmt.allocPrint(arena, "?{d}", .{variables.find(parameter.name) orelse return error.UnknownVariable});
+    }
+    return result;
 }
 
 /// Unlike `compare`, this does not accept that azito does not support a statement. The order of the rows can be another one.
@@ -2794,7 +2812,14 @@ test "query: the comparison of a seed does not accept another order of the rows 
 test "query: the comparison of a seed leaves out what depends on an open row, but nothing else" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
-            try create(arena, space, sqlite3, "open.db", "CREATE TABLE t(a, n);\nINSERT INTO t VALUES (1, 5), (2, 5), (3, 4), (4, 7);\n");
+            try create(arena, space, sqlite3, "open.db",
+                \\CREATE TABLE t(a, n);
+                \\INSERT INTO t VALUES (1, 5), (2, 5), (3, 4), (4, 7);
+                \\CREATE TABLE looks(id INTEGER PRIMARY KEY, g TEXT COLLATE nocase, n);
+                \\INSERT INTO looks VALUES (1, 'x', 1), (2, 'X', 2), (3, 'y', 3);
+                \\CREATE TABLE ties(id INTEGER PRIMARY KEY, a, b);
+                \\INSERT INTO ties VALUES (1, 1, 5), (2, 1, 5), (3, 2, 4);
+            );
             var opened: Opened = undefined;
             try opened.init(space, "open.db");
             defer opened.deinit();
@@ -2813,6 +2838,18 @@ test "query: the comparison of a seed leaves out what depends on an open row, bu
                 .{ .{ .sql = "SELECT a, max(n) FROM t" }, .{ .sql = "SELECT a, max(n) FROM t" }, error.AnotherRow },
                 .{ .{ .sql = "SELECT max(n) FROM t WHERE a <= 3" }, .{ .sql = "SELECT max(n) FROM t WHERE a <= 3" }, error.AnotherRow },
                 .{ .{ .sql = "SELECT a, count(*) FROM t" }, .{ .sql = "SELECT a, count(*) FROM t" }, error.AnotherRow },
+                // One row has the largest `id`, so only the look of `g` is open.
+                .{ .{ .sql = "SELECT id, g, max(id) FROM looks GROUP BY g" }, .{ .sql = "SELECT id, g || '', max(id) FROM looks GROUP BY g" }, null },
+                .{ .{ .sql = "SELECT id, max(id) FROM looks GROUP BY g" }, .{ .sql = "SELECT id + 1, max(id) FROM looks GROUP BY g" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT id, g, max(id) FROM looks GROUP BY g" }, .{ .sql = "SELECT id + 1, g, max(id) FROM looks GROUP BY g" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT g, max(id) FROM looks GROUP BY g HAVING id > 2" }, .{ .sql = "SELECT g, max(id) FROM looks GROUP BY g HAVING id > 1" }, error.AnotherRowCount },
+                .{ .{ .sql = "SELECT g, max(id) FROM looks GROUP BY g ORDER BY n" }, .{ .sql = "SELECT g, max(id) FROM looks GROUP BY g ORDER BY n DESC" }, error.AnotherOrder },
+                // Two rows have the largest `b`, but both have the same `a`.
+                .{ .{ .sql = "SELECT id, a, max(b) FROM ties GROUP BY a" }, .{ .sql = "SELECT id + 1, a, max(b) FROM ties GROUP BY a" }, null },
+                .{ .{ .sql = "SELECT a, max(b) FROM ties GROUP BY a" }, .{ .sql = "SELECT a + 1, max(b) FROM ties GROUP BY a" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT id, a, max(b) FROM ties GROUP BY a" }, .{ .sql = "SELECT id, a + 1, max(b) FROM ties GROUP BY a" }, error.AnotherRow },
+                .{ .{ .sql = "SELECT id, max(b) FROM ties GROUP BY a HAVING a > 1" }, .{ .sql = "SELECT id, max(b) FROM ties GROUP BY a HAVING a > 0" }, error.AnotherRowCount },
+                .{ .{ .sql = "SELECT id, a, max(b) FROM ties" }, .{ .sql = "SELECT id, a + 1, max(b) FROM ties" }, error.AnotherRow },
                 // The last variable is only in the part that is left out.
                 .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= 3 HAVING a > 1" }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, null },
                 .{ .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, .{ .sql = "SELECT a, max(n) FROM t WHERE a <= ?1 HAVING a > :v", .parameters = three }, null },
