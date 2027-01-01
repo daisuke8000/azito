@@ -1466,11 +1466,11 @@ fn runJoins() !void {
         .{ 100_000, error.TooManyTables, from, "a,", "a", "", "" },
         .{ 20_000, error.TooManyTables, from ++ "a", " NATURAL LEFT JOIN a", "", "", "" },
         .{ 20_000, error.TooManyTables, from ++ "a", " JOIN a ON 1", "", "", "" },
-        .{ 63, error.Unsupported, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
+        .{ 63, null, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
         .{ 64, error.TooManyTables, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
         .{ 40_000, null, from ++ "people a JOIN people b USING (", "name,", "name", "", ")" },
         .{ 40_000, null, from ++ "people a LEFT JOIN people b USING (", "name,", "name", "", ")" },
-        .{ 40_000, error.Unsupported, from ++ "people a RIGHT JOIN people b USING (", "name,", "name", "", ")" },
+        .{ 40_000, null, from ++ "people a RIGHT JOIN people b USING (", "name,", "name", "", ")" },
         .{ 100_000, error.Syntax, from ++ "a ", "LEFT ", "JOIN b", "", "" },
         // Parentheses that change nothing, and those that never end.
         .{ 100_000, null, from, "(", "people", ")", "" },
@@ -1517,6 +1517,9 @@ fn runLongJoins() !void {
         .{ 63, "SELECT count(*) FROM people a", " JOIN people ON a.age > 1000", "", "", "" },
         .{ 63, "SELECT 1 FROM people", " LEFT JOIN people ON 0", "", "", "" },
         .{ 63, "SELECT * FROM people", " NATURAL LEFT JOIN people", "", "", "" },
+        .{ 63, "SELECT 1 FROM people", " RIGHT JOIN people ON 0", "", "", "" },
+        .{ 63, "SELECT 1 FROM people", " FULL JOIN people ON 0", "", "", "" },
+        .{ 63, "SELECT * FROM people", " NATURAL FULL JOIN people", "", "", "" },
         // Each condition needs both tables, and is computed for each pair of rows.
         .{ 900, two ++ "1", " AND a.name || 'x' <> b.name", "", "", "" },
         .{ 20_000, two ++ "a.name IN (", "b.name || 'x', ", "1", "", ")" },

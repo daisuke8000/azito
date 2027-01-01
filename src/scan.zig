@@ -10,17 +10,25 @@
 //!
 //! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
 //! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
+//!
+//! For a `RIGHT JOIN`, it is kept in memory which rows of its table matched, with one bit for each. Once all rows of the tables before it were
+//! read, its table is read again, and each row that never matched is given with NULLs in the place of the tables before it. The tables after it
+//! are joined with that one as with any other. If there are several such joins, this is done for one after the other, in the order in which they
+//! are written, because those rows can match in a later one. A `FULL JOIN` is both a `LEFT` and a `RIGHT JOIN`.
+//!
+//! The `WHERE` leaves out rows of all joins together, so no part of it is computed before the last `RIGHT JOIN` has its row.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Column = @import("create_table.zig").Column;
-const Condition = @import("conditions.zig").Condition;
+const Collected = @import("conditions.zig").Conditions;
 const Cursor = @import("database.zig").Cursor;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
 const evaluate = @import("evaluate.zig");
 const Expression = @import("evaluate.zig").Expression;
 const missingValue = @import("default_value.zig").missingValue;
+const Outer = @import("conditions.zig").Outer;
 const record = @import("record.zig");
 const resolve = @import("resolve.zig");
 const rowid_range = @import("rowid_range.zig");
@@ -42,14 +50,28 @@ pub const Conditions = struct {
     constant: []const Expression,
     /// The others, by the last table that each of them needs. One for each of `Plan.tables`.
     by_table: []const OfTable,
+    /// null if there is no `RIGHT` or `FULL JOIN`.
+    last_right: ?LastRight,
+
+    /// What sqlite3 computes of the `WHERE` when it looks for the rows that never matched in the last `RIGHT` or `FULL JOIN`. It does so before it
+    /// knows whether a row did, so these can be refused for one that did. They are in `OfTable.by_row` of its table too.
+    pub const LastRight = struct {
+        /// The index of its table.
+        table: usize,
+        /// Those that need only the tables before it, whose values are all NULL. They are computed once, before the first row.
+        of_nulls: []const Expression,
+        /// Those that need its table.
+        by_row: []const Expression,
+    };
 
     /// The conditions that can be computed once a table and all tables before it are at a row.
     pub const OfTable = struct {
-        /// If there is a row of NULLs when no row of this table matches, the conditions that tell which ones do. null for other tables.
+        /// For the table of a `LEFT`, `RIGHT`, or `FULL JOIN`, the conditions that tell which rows match. null for other tables.
         matching: ?Matching,
         by_row: []const Expression,
         /// What the conditions in `matching`, or else `by_row`, say about the rowid of this table. Empty if they do not limit it. What `by_row`
-        /// say does not count beside `matching`, because a row that they leave out can still be one that matches.
+        /// say does not count beside `matching`, because a row that they leave out can still be one that matches. With a `RIGHT` or `FULL JOIN`
+        /// anywhere, all rows of every table are read, so this is empty.
         searches: []rowid_range.Search,
         /// What `by_row` need from this table besides what is in `matching`. What they need from the tables before it is in the needs of
         /// those.
@@ -58,9 +80,11 @@ pub const Conditions = struct {
         /// other parts of the statement that `constant` named first.
         later_needs: Needs,
 
-        /// The conditions that belong to a `LEFT JOIN`.
+        /// The conditions that belong to a `LEFT`, `RIGHT`, or `FULL JOIN`.
         pub const Matching = struct {
             by_row: []const Expression,
+            /// Which rows there are besides those that match.
+            join: Outer,
             /// What `by_row` need from this table.
             needs: Needs,
         };
@@ -71,47 +95,60 @@ pub const Conditions = struct {
         }
     };
 
-    /// `are_left_joined` tells for each table whether there is a row of NULLs when no row of it matches. `rows` has prepared nothing before.
-    /// Adds the values that the conditions need to it.
-    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: []const Condition, are_left_joined: []const bool) evaluate.PrepareError!Conditions {
+    /// `rows` has prepared nothing before. Adds the values that the conditions need to it.
+    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected) evaluate.PrepareError!Conditions {
         const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty };
         const found = try arena.alloc(Found, rows.definitions.len);
         @memset(found, .{});
         var constant: std.ArrayList(Expression) = .empty;
+        var of_nulls: std.ArrayList(Expression) = .empty;
+        var of_last_right: std.ArrayList(Expression) = .empty;
         // For each place, the first step that needs the value. It is never one before the table that the value is from.
         var first_steps: std.ArrayList(Step) = .empty;
         var uses: std.ArrayList(usize) = .empty;
         rows.uses = &uses;
         defer rows.uses = null;
-        for (conditions) |condition| {
+        for (conditions.list.items) |condition| {
             uses.clearRetainingCapacity();
-            const prepared: evaluate.Preparer.Condition = if (condition.left_join == null)
-                try rows.prepareCondition(condition.expression)
+            const is_outer = if (condition.on) |on| on.is_outer else false;
+            const prepared: evaluate.Preparer.Condition = if (is_outer)
+                .{ .expression = try rows.prepareOuterJoinCondition(condition.expression), .is_constant = false }
             else
-                .{ .expression = try rows.prepareLeftJoinCondition(condition.expression), .is_constant = false };
+                try rows.prepareCondition(condition.expression);
             const sources = rows.columns.items;
             try first_steps.appendNTimes(arena, .never, sources.len - first_steps.items.len);
-            if (prepared.is_constant) {
+            // What belongs to a join is computed only if there is a row before it. Without a `RIGHT JOIN`, an ordinary one has nothing of its own.
+            if (prepared.is_constant and condition.on == null) {
                 try constant.append(arena, prepared.expression);
                 continue;
             }
-            // A condition of a `LEFT JOIN` needs no later table. That was refused before.
-            var table: usize = condition.left_join orelse 0;
-            for (uses.items) |place| table = @max(table, sources[place].table().?);
-            const step: Step = .{ .table = table, .is_matching = condition.left_join != null };
+            var last_used: usize = 0;
+            for (uses.items) |place| last_used = @max(last_used, sources[place].table().?);
+            // A condition of an outer join needs no later table, and neither does one of any join if there is a `RIGHT JOIN` after it. That was
+            // refused before. What is not before the last `RIGHT JOIN` decides only about the rows that this one gives.
+            const first_table = first_table: {
+                const last_right = conditions.last_right orelse 0;
+                const on = condition.on orelse break :first_table last_right;
+                break :first_table if (on.is_outer or on.table < last_right) on.table else last_right;
+            };
+            const table = @max(first_table, last_used);
+            const step: Step = .{ .table = table, .is_matching = is_outer };
             for (uses.items) |place| if (step.isBefore(first_steps.items[place])) {
                 first_steps.items[place] = step;
             };
             const of_table = &found[table];
-            const list = if (step.is_matching) &of_table.matching else &of_table.by_row;
-            if (step.is_matching == are_left_joined[table]) {
-                try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition.expression, step.is_matching, list.items.len);
+            const list = if (is_outer) &of_table.matching else &of_table.by_row;
+            if (conditions.last_right == null and is_outer == conditions.joins[table].is_left) {
+                try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition.expression, is_outer, list.items.len);
             }
             try list.append(arena, prepared.expression);
+            if (condition.on == null and table == conditions.last_right) {
+                try (if (last_used < table) &of_nulls else &of_last_right).append(arena, prepared.expression);
+            }
         }
 
         const by_table = try arena.alloc(OfTable, found.len);
-        for (by_table, found, are_left_joined, 0..) |*of_table, one, is_left_joined, table| {
+        for (by_table, found, conditions.joins, 0..) |*of_table, one, join, table| {
             var matching_places: std.ArrayList(usize) = .empty;
             var places: std.ArrayList(usize) = .empty;
             var later_places: std.ArrayList(usize) = .empty;
@@ -121,8 +158,9 @@ pub const Conditions = struct {
                 try list.append(arena, place);
             }
             of_table.* = .{
-                .matching = if (is_left_joined) .{
+                .matching = if (join.is_left or join.is_right) .{
                     .by_row = one.matching.items,
+                    .join = join,
                     .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, matching_places.items, .matching),
                 } else null,
                 .by_row = one.by_row.items,
@@ -131,7 +169,8 @@ pub const Conditions = struct {
                 .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
             };
         }
-        return .{ .constant = constant.items, .by_table = by_table };
+        const last_right: ?LastRight = if (conditions.last_right) |table| .{ .table = table, .of_nulls = of_nulls.items, .by_row = of_last_right.items } else null;
+        return .{ .constant = constant.items, .by_table = by_table, .last_right = last_right };
     }
 
     /// When a condition is computed: once all tables up to this one are at a row, and first those that tell whether the row matches.
@@ -191,6 +230,9 @@ pub const Scan = struct {
     is_started: bool = false,
     /// Whether the conditions without a column leave out every row.
     has_no_rows: bool = false,
+    /// The first table whose rows are read now. This is 0 until all rows of the first table were read. Then it is the one of each `RIGHT JOIN` in
+    /// turn, whose rows that never matched are given, and the tables before it are at a row of NULLs.
+    first_table: usize = 0,
 
     /// What is known of one table. It is read once for each row of the tables before it.
     const Level = struct {
@@ -206,10 +248,13 @@ pub const Scan = struct {
         walk: ?Walk = null,
         /// Whether the cursor is at a row, or `is_null_row`.
         is_at_row: bool = false,
-        /// Whether the current row is the one of NULLs, because no row of the table matches. Then the cursor is at no row.
+        /// Whether the current row is the one of NULLs, because no row of the table matches, or because a row of a later table never matched. Then
+        /// the cursor is at no row.
         is_null_row: bool = false,
         /// Whether a row matched since the table was started. Only for a table with `Conditions.OfTable.matching`.
         has_match: bool = false,
+        /// The rows that matched at any time, by their numbers. Only for the table of a `RIGHT JOIN`. Those at the end that did not can be missing.
+        matched: std.DynamicBitSetUnmanaged = .{},
         /// Which row of `ranges` the current one is, counting from 0. The file does not change while it is read, so each row has the same
         /// number every time.
         row_number: usize = 0,
@@ -221,6 +266,16 @@ pub const Scan = struct {
         memory: evaluate.Memory,
         /// Those of this table and of the ones before it that the conditions need.
         values: []const record.Value = &.{},
+
+        fn keepMatch(self: *Level) Allocator.Error!void {
+            const len = self.matched.bit_length;
+            if (self.row_number >= len) try self.matched.resize(self.memory.budget.gpa, @max(2 * len, self.row_number + 1), false);
+            self.matched.set(self.row_number);
+        }
+
+        fn hasMatched(self: *const Level) bool {
+            return self.row_number < self.matched.bit_length and self.matched.isSet(self.row_number);
+        }
     };
 
     /// What a row was needed for. This takes two bytes for each row of a table.
@@ -244,6 +299,7 @@ pub const Scan = struct {
         for (self.cursors.items) |*cursor| cursor.deinit();
         for (self.levels) |*level| {
             level.counted.deinit(level.memory.budget.gpa);
+            level.matched.deinit(level.memory.budget.gpa);
             level.memory.deinit();
         }
         self.arena.deinit();
@@ -373,20 +429,37 @@ pub const Scan = struct {
     }
 
     /// Moves the last table to its next row for which the conditions are true. When it has no more, moves the one before it and starts again with
-    /// the last one, and so on.
+    /// the last one, and so on. When the first one has no more, goes on with the rows that never matched in a `RIGHT JOIN`.
     fn nextJoined(self: *Scan, memory: *evaluate.Memory, is_first: bool) Error!?[]record.Value {
         const last = self.levels.len - 1;
         var table = if (is_first) 0 else last;
         while (true) {
             if (!try self.advance(table)) {
-                if (table == 0) return null;
-                table -= 1;
+                table = if (table > self.first_table) table - 1 else try self.startUnmatched() orelse return null;
                 continue;
             }
             const values = try self.readConditions(table, if (table == last) memory else &self.levels[table].memory) orelse continue;
             if (table == last) return values;
             table += 1;
         }
+    }
+
+    /// Puts NULLs in the place of the tables before the next `RIGHT JOIN`, and returns the index of its table. Returns null if there is none.
+    fn startUnmatched(self: *Scan) Error!?usize {
+        const conditions = &self.plan.conditions;
+        const table = for (conditions.by_table[self.first_table + 1 ..], self.first_table + 1..) |*of_table, table| {
+            if (of_table.matching) |*matching| if (matching.join.is_right) break table;
+        } else return null;
+        for (self.levels[self.first_table..table]) |*level| level.is_null_row = true;
+        self.first_table = table;
+        const last_right = &conditions.last_right.?;
+        if (table == last_right.table and last_right.of_nulls.len > 0) {
+            const memory = &self.levels[table].memory;
+            const values = try self.startRow(memory);
+            @memset(values, .null);
+            if (!try areTrue(memory, last_right.of_nulls, values)) return null;
+        }
+        return table;
     }
 
     /// Moves the table with this index to its next row, or to its first one if it is at none. If a `LEFT JOIN` found no row that matches, the
@@ -413,7 +486,9 @@ pub const Scan = struct {
         else
             try if (is_first) cursor.first() else cursor.next();
         if (!level.is_at_row) {
-            level.is_null_row = self.plan.conditions.by_table[table].matching != null and !level.has_match;
+            // While the rows that never matched are given, the table is not read for a row before it.
+            const is_left = if (self.plan.conditions.by_table[table].matching) |*matching| matching.join.is_left else false;
+            level.is_null_row = is_left and !level.has_match and table != self.first_table;
             level.is_at_row = level.is_null_row;
             return level.is_null_row;
         }
@@ -423,17 +498,24 @@ pub const Scan = struct {
     }
 
     /// Forgets what `memory` has of the previous row. Returns room for the values of the current one, with those of this table and of
-    /// the ones before it that the conditions need. Returns null if a condition of this table is not true.
+    /// the ones before it that the conditions need. Returns null if a condition of this table is not true, or if only rows that never matched are
+    /// wanted and this one did.
     fn readConditions(self: *Scan, table: usize, memory: *evaluate.Memory) Error!?[]record.Value {
         const values = try self.startRow(memory);
-        if (table > 0) @memcpy(values, self.levels[table - 1].values);
+        const needs_unmatched = table > 0 and table == self.first_table;
+        if (needs_unmatched) @memset(values, .null) else if (table > 0) @memcpy(values, self.levels[table - 1].values);
         const level = &self.levels[table];
         const conditions = &self.plan.conditions.by_table[table];
+        if (needs_unmatched and level.hasMatched()) {
+            try self.computeMatched(table, memory, values);
+            return null;
+        }
         if (conditions.matching) |*matching| {
             try self.read(memory, &matching.needs, values);
-            if (!level.is_null_row) {
+            if (!level.is_null_row and !needs_unmatched) {
                 if (!try areTrue(memory, level.conditions, values)) return null;
                 level.has_match = true;
+                if (matching.join.is_right) try level.keepMatch();
             }
         }
         try self.read(memory, &conditions.needs, values);
@@ -441,6 +523,16 @@ pub const Scan = struct {
         try self.read(memory, &conditions.later_needs, values);
         level.values = values;
         return values;
+    }
+
+    /// Computes what sqlite3 does for a row that matched in a `RIGHT JOIN` when it looks for those that did not. This matters only if it is refused.
+    fn computeMatched(self: *Scan, table: usize, memory: *evaluate.Memory, values: []record.Value) Error!void {
+        const last_right = &self.plan.conditions.last_right.?;
+        if (table != last_right.table or last_right.by_row.len == 0) return;
+        const conditions = &self.plan.conditions.by_table[table];
+        try self.read(memory, &conditions.matching.?.needs, values);
+        try self.read(memory, &conditions.needs, values);
+        _ = try areTrue(memory, last_right.by_row, values);
     }
 
     /// Forgets the previous row, and returns room for the values of the next one.
