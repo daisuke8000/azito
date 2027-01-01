@@ -1,14 +1,18 @@
-//! Reads the table `sqlite_schema`, whose root is page 1, and lists what is in the database.
+//! Reads the table `sqlite_schema`, whose root is page 1, and lists what is in the database. The indexes of
+//! each table are worked out from the statements.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const AutomaticIndex = @import("create_table.zig").AutomaticIndex;
 const create_table = @import("create_table.zig");
 const Cursor = @import("cursor.zig").Cursor;
 const CursorError = @import("cursor.zig").Error;
 const Definition = @import("create_table.zig").Definition;
 const Header = @import("header.zig").Header;
+const Index = @import("table_index.zig").Index;
 const Pager = @import("pager.zig").Pager;
 const record = @import("record.zig");
+const table_index = @import("table_index.zig");
 const text = @import("text.zig");
 const TextEncoding = @import("header.zig").TextEncoding;
 const tree_fixture = @import("tree_fixture.zig");
@@ -50,6 +54,10 @@ pub const Entry = struct {
     root_page: u32,
     /// The statement that created it. null for an index that was made automatically.
     sql: ?[]const u8,
+    /// For a table, its indexes in the order they are stored. The primary key of a `WITHOUT ROWID`
+    /// table is one of them, and comes first. An index whose columns cannot be worked out is left out.
+    /// Empty for anything else.
+    indexes: []const Index = &.{},
 };
 
 /// Call `deinit` when done with it.
@@ -75,18 +83,75 @@ pub fn read(gpa: Allocator, pager: *Pager, header: Header) Error!Schema {
     var cursor: Cursor = .init(pager, header.usableSize(), root_page);
     defer cursor.deinit();
 
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
     var entries: std.ArrayList(Entry) = .empty;
+    var automatic: std.ArrayList(?[]const AutomaticIndex) = .empty;
     var found = try cursor.first();
     while (found) : (found = try cursor.next()) {
         const content = try cursor.readContent(gpa);
         defer content.deinit(gpa);
-        try entries.append(arena.allocator(), try readEntry(arena.allocator(), content.bytes, header.text_encoding orelse .utf8));
+        const row = try readRow(arena.allocator(), content.bytes, header.text_encoding orelse .utf8);
+        try entries.append(arena.allocator(), row.entry);
+        try automatic.append(scratch.allocator(), row.automatic_indexes);
     }
     const all = try entries.toOwnedSlice(arena.allocator());
+    const file: table_index.File = .{ .schema_format = header.schema_format, .page_count = pager.page_count };
+    try attachIndexes(arena.allocator(), scratch.allocator(), file, all, automatic.items);
     return .{ .arena = arena, .entries = all };
 }
 
-fn readEntry(arena: Allocator, payload: []const u8, encoding: TextEncoding) (Allocator.Error || record.Error)!Entry {
+/// Fills in `Entry.indexes`. `automatic` has `Parsed.automatic_indexes` for each table, and null for
+/// anything else. Time and memory stay proportional to the size of the rows, even if the file is broken.
+fn attachIndexes(
+    arena: Allocator,
+    scratch: Allocator,
+    file: table_index.File,
+    entries: []Entry,
+    automatic: []const ?[]const AutomaticIndex,
+) Allocator.Error!void {
+    // null for anything but a table whose indexes can be worked out.
+    const collectors = try scratch.alloc(?table_index.Collector, entries.len);
+    // The keys are in lower case.
+    var tables: std.StringHashMapUnmanaged(usize) = .empty;
+    for (collectors, entries, automatic, 0..) |*collector, entry, automatic_indexes, i| {
+        collector.* = null;
+        if (entry.object != .table) continue;
+        const position = try tables.getOrPut(scratch, try std.ascii.allocLowerString(scratch, entry.name));
+        // `Database.table` chooses the first one too.
+        if (position.found_existing) continue;
+        position.value_ptr.* = i;
+        collector.* = try .init(arena, scratch, file, .{
+            .name = entry.name,
+            .root_page = entry.root_page,
+            .definition = switch (entry.object.table) {
+                .definition => |definition| definition,
+                .virtual, .unreadable => continue,
+            },
+            .automatic_indexes = automatic_indexes orelse continue,
+        });
+    }
+    for (entries) |entry| {
+        if (entry.object != .index) continue;
+        const position = tables.get(try std.ascii.allocLowerString(scratch, entry.table_name)) orelse continue;
+        const collector = if (collectors[position]) |*collector| collector else continue;
+        const sql = entry.sql orelse "";
+        // As in sqlite3, an empty statement is the same as none.
+        if (sql.len == 0) try collector.addAutomatic(entry.name, entry.root_page) else try collector.addCreated(entry.name, sql, entry.root_page);
+    }
+    for (entries, collectors) |*entry, *collector| {
+        if (collector.*) |*filled| entry.indexes = try filled.indexes.toOwnedSlice(arena);
+    }
+}
+
+/// One row, before the indexes are known.
+const Row = struct {
+    entry: Entry,
+    /// `Parsed.automatic_indexes` of a table. null for anything else.
+    automatic_indexes: ?[]const AutomaticIndex,
+};
+
+fn readRow(arena: Allocator, payload: []const u8, encoding: TextEncoding) (Allocator.Error || record.Error)!Row {
     var reader: record.Reader = try .init(payload);
     const kind = std.meta.stringToEnum(std.meta.Tag(Object), try readText(arena, &reader, encoding) orelse return error.Corrupt) orelse
         return error.Corrupt;
@@ -98,29 +163,29 @@ fn readEntry(arena: Allocator, payload: []const u8, encoding: TextEncoding) (All
         .real, .text, .blob => return error.Corrupt,
     };
     const sql = try readText(arena, &reader, encoding);
+    const is_virtual = kind == .table and create_table.isVirtual(sql orelse "");
     // For things without a root, NULL is valid as well as 0.
     const may_lack_root = switch (kind) {
-        .table => create_table.isVirtual(sql orelse ""),
+        .table => is_virtual,
         .index => false,
         .view, .trigger => true,
     };
+    const parsed = if (kind == .table and !is_virtual) try create_table.parseWithIndexes(arena, sql orelse "") else null;
     return .{
-        .object = switch (kind) {
-            .table => .{ .table = try readTable(arena, sql orelse "") },
-            .index => .index,
-            .view => .view,
-            .trigger => .trigger,
+        .entry = .{
+            .object = switch (kind) {
+                .table => .{ .table = if (is_virtual) .virtual else if (parsed) |table| .{ .definition = table.definition } else .unreadable },
+                .index => .index,
+                .view => .view,
+                .trigger => .trigger,
+            },
+            .name = name,
+            .table_name = table_name,
+            .root_page = page orelse if (may_lack_root) 0 else return error.Corrupt,
+            .sql = sql,
         },
-        .name = name,
-        .table_name = table_name,
-        .root_page = page orelse if (may_lack_root) 0 else return error.Corrupt,
-        .sql = sql,
+        .automatic_indexes = if (parsed) |table| table.automatic_indexes else null,
     };
-}
-
-fn readTable(arena: Allocator, sql: []const u8) Allocator.Error!Table {
-    if (create_table.isVirtual(sql)) return .virtual;
-    return if (try create_table.parse(arena, sql)) |definition| .{ .definition = definition } else .unreadable;
 }
 
 /// Returns the next value as UTF-8. Returns null if it is NULL or there are no more values.
@@ -199,6 +264,35 @@ test "schema: every kind of row is read in order and a broken statement is only 
         }, schema.entries);
         try testing.expectEqual(0, fixture.borrowed());
     }
+}
+
+test "schema: a table has the indexes that name it, and only those" {
+    const row = struct {
+        fn row(comptime kind: []const u8, comptime name: []const u8, comptime table: []const u8, comptime root: i64, comptime sql: record.Value) []const u8 {
+            return testRow(&.{ .{ .text = kind }, .{ .text = name }, .{ .text = table }, .{ .integer = root }, sql });
+        }
+    }.row;
+    var fixture: tree_fixture.Fixture = undefined;
+    // Each row is shorter than 100 bytes, and together they fit in one page.
+    try fixture.init(&.{ .{ .leaf = &.{} }, .{ .leaf = &.{} } }, .{ .first_page = .{ .rows = &.{
+        row("table", "T", "T", 2, .{ .text = "CREATE TABLE T(a UNIQUE,b)" }),
+        row("index", "sqlite_autoindex_T_1", "T", 3, .null),
+        row("index", "sqlite_autoindex_T_2", "T", 3, .null),
+        row("index", "i", "t", 4, .{ .text = "CREATE INDEX i ON t(b DESC)" }),
+        row("index", "j", "u", 3, .{ .text = "CREATE INDEX j ON u(b)" }),
+    } } });
+    defer fixture.deinit();
+    var header = testHeader(.utf8);
+    header.schema_format = 4;
+    const schema = try read(testing.allocator, &fixture.pager, header);
+    defer schema.deinit();
+    const tail: []const create_table.IndexColumn = &.{.{ .source = .rowid }};
+    try testing.expectEqualDeep(&[_]Index{
+        .{ .name = "sqlite_autoindex_T_1", .key = &.{.{ .source = .{ .column = 0 } }}, .tail = tail, .root_page = 3, .is_usable = true },
+        // The file has only 3 pages.
+        .{ .name = "i", .key = &.{.{ .source = .{ .column = 1 }, .is_descending = true }}, .tail = tail, .root_page = 4, .is_usable = false },
+    }, schema.entries[0].indexes);
+    for (schema.entries[1..]) |entry| try testing.expectEqual(0, entry.indexes.len);
 }
 
 test "schema: a file without tables has no rows" {

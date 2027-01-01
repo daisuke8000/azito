@@ -32,6 +32,8 @@ pub const check = @import("check.zig");
 pub const compare = @import("compare.zig");
 /// Converts values between types as sqlite3 does for columns and `CAST`.
 pub const convert = @import("convert.zig");
+/// Reads `CREATE INDEX` statements.
+pub const create_index = @import("create_index.zig");
 /// Reads `CREATE TABLE` statements.
 pub const create_table = @import("create_table.zig");
 /// A cursor that walks the tree of a table and reads the content bytes of its rows.
@@ -76,6 +78,8 @@ pub const sql_expression = @import("sql_expression.zig");
 pub const sql_select = @import("sql_select.zig");
 /// Splits SQL statements into tokens.
 pub const sql_token = @import("sql_token.zig");
+/// Works out what the indexes of a table hold, and in which order.
+pub const table_index = @import("table_index.zig");
 /// Converts text encodings.
 pub const text = @import("text.zig");
 /// Reads a single tree page.
@@ -94,6 +98,7 @@ test {
     _ = @import("compare.zig");
     _ = @import("conditions.zig");
     _ = @import("convert.zig");
+    _ = @import("create_index.zig");
     _ = @import("create_table.zig");
     _ = @import("cursor.zig");
     _ = @import("database.zig");
@@ -121,6 +126,7 @@ test {
     _ = @import("sql_expression.zig");
     _ = @import("sql_select.zig");
     _ = @import("sql_token.zig");
+    _ = @import("table_index.zig");
     _ = @import("text.zig");
     _ = @import("tree_page.zig");
 }
