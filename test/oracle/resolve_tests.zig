@@ -165,6 +165,8 @@ const Seen = struct {
     answered: usize = 0,
     /// Both refused it for the same reason.
     refused: usize = 0,
+    /// Both refused it, but it has two mistakes, and each named another one.
+    refused_for_another: usize = 0,
     /// Nothing has a name in double quotes, so what sqlite3 does depends on how it was built.
     excluded: usize = 0,
 };
@@ -234,14 +236,62 @@ fn compareWith(used_tables: []const Table, order: query_tests.Order, arena: Allo
                     seen.excluded += 1;
                     continue;
                 };
-                const has_reason = for (reasonsOf(err)) |reason| {
-                    if (std.mem.find(u8, message, reason) != null) break true;
-                } else false;
-                try testing.expect(has_reason);
-                seen.refused += 1;
+                if (hasReason(message, err)) {
+                    seen.refused += 1;
+                } else {
+                    try testing.expect(try hasBothMistakes(arena, space, sqlite3, list.items[0..setup_len], entries.items, source, err, message, &log.writer));
+                    seen.refused_for_another += 1;
+                }
             },
         }
     }
+}
+
+/// Whether two terms of the `ORDER BY` have the two mistakes: the one that azito named with `err`, and the one that sqlite3 named with `message`.
+/// sqlite3 looks up the names in all terms before it checks the numbers of columns, so which one it names first is not compared.
+///
+/// This looks at the statement with each of the terms alone. `setup` creates the tables of `entries`.
+fn hasBothMistakes(
+    arena: Allocator,
+    space: Workspace,
+    sqlite3: oracle.Sqlite3,
+    setup: []const statements.Statement,
+    entries: []const Entry,
+    source: []const u8,
+    err: resolve.Error,
+    message: []const u8,
+    log: *Io.Writer,
+) !bool {
+    var reader: sql_select.Reader = .init(arena, source);
+    const select = (try reader.next()).?;
+    var list: std.ArrayList(statements.Statement) = .empty;
+    try list.appendSlice(arena, setup);
+    const found = try arena.alloc(?resolve.Error, select.order_by.len);
+    for (select.order_by, found, 0..) |term, *mistake, i| {
+        var alone = select;
+        alone.order_by = &.{term};
+        mistake.* = if (resolve.resolve(arena, &alone, entries)) |_| null else |other| switch (other) {
+            error.OutOfMemory => return other,
+            else => other,
+        };
+        try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "CREATE TEMP TABLE alone{d} AS {f}", .{ i, &alone }), .columns = 0 });
+    }
+    const answers = try statements.run(arena, space, sqlite3, ":memory:", list.items, log);
+    var has_ours = false;
+    var has_theirs = false;
+    for (found, answers[setup.len..]) |mistake, answer| {
+        const ours = mistake orelse continue;
+        // Both have to name the same mistake in the term.
+        if (!hasReason(answer.refusal orelse continue, ours)) continue;
+        if (ours == err) has_ours = true else if (hasReason(message, ours)) has_theirs = true;
+    }
+    return has_ours and has_theirs;
+}
+
+/// Whether `message` is something that sqlite3 can say where azito gives `err`.
+fn hasReason(message: []const u8, err: resolve.Error) bool {
+    for (reasonsOf(err)) |reason| if (std.mem.find(u8, message, reason) != null) return true;
+    return false;
 }
 
 /// What sqlite3 can say where azito gives `err`.
@@ -337,6 +387,45 @@ test "resolve: well-known differences have the answers of sqlite3" {
             try testing.expectEqualDeep(Seen{ .answered = answered.len }, seen);
             try compare(arena, space, sqlite3, &refused, &seen);
             try testing.expectEqualDeep(Seen{ .answered = answered.len, .refused = refused.len }, seen);
+        }
+    }.run);
+}
+
+test "resolve: another reason is accepted only if two terms of the ORDER BY have mistakes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const two_mistakes = [_][]const u8{
+                "SELECT i FROM t ORDER BY 99 COLLATE nocase, nope",
+                "SELECT i FROM t ORDER BY 99 DESC, (nope) AND true",
+                "SELECT i FROM t ORDER BY i, 99, a, nope LIMIT 2",
+            };
+            var seen: Seen = .{};
+            try compare(arena, space, sqlite3, &two_mistakes, &seen);
+            // Which one sqlite3 names first does not matter.
+            try testing.expectEqual(two_mistakes.len, seen.refused + seen.refused_for_another);
+
+            var setup: std.ArrayList(statements.Statement) = .empty;
+            var entries: std.ArrayList(Entry) = .empty;
+            try writeTables(arena, &tables, &setup, &entries);
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const unknown = "no such column: nope";
+            for ([_]struct { []const u8, resolve.Error, []const u8, bool }{
+                .{ "SELECT i FROM t ORDER BY 99, nope", error.OutOfRange, unknown, true },
+                .{ "SELECT i FROM t ORDER BY nope, 99", error.UnknownColumn, "1st ORDER BY term out of range - should be between 1 and 1", true },
+                // One of the two mistakes is not there.
+                .{ "SELECT i FROM t ORDER BY 1, nope", error.OutOfRange, unknown, false },
+                .{ "SELECT i FROM t ORDER BY 99, i", error.OutOfRange, unknown, false },
+                .{ "SELECT i FROM t ORDER BY 99, nope", error.AmbiguousColumn, unknown, false },
+                .{ "SELECT i FROM t ORDER BY 99, nope", error.OutOfRange, "no such table: t", false },
+                // Nothing tells them apart.
+                .{ "SELECT i FROM t ORDER BY 99", error.OutOfRange, unknown, false },
+                .{ "SELECT nope FROM t", error.OutOfRange, unknown, false },
+            }) |case| {
+                const source, const err, const message, const expected = case;
+                errdefer std.debug.print("source: {s}\nazito: {t}\nsqlite3: {s}\n", .{ source, err, message });
+                try testing.expectEqual(expected, try hasBothMistakes(arena, space, sqlite3, setup.items, entries.items, source, err, message, &log.writer));
+            }
         }
     }.run);
 }
