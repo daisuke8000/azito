@@ -104,6 +104,11 @@ pub const Accumulator = union(Function) {
         }
     }
 
+    /// Whether another order of the same values could decide between a result and a refusal. Only a `sum` of integers can be too large on the way and fit again at the end.
+    pub fn dependsOnOrder(self: *const Accumulator) bool {
+        return self.* == .sum and self.sum.total_size > std.math.maxInt(i64);
+    }
+
     /// The result for all values so far. It is valid until the next `add` or `deinit`.
     pub fn result(self: *const Accumulator) ResultError!Value {
         return switch (self.*) {
@@ -138,6 +143,8 @@ const Sum = struct {
     real: ?RealSum = null,
     /// Whether `integer` could not hold the sum, and no real number came after that.
     is_overflow: bool = false,
+    /// The sum of all integers without their signs, or the largest number if that is more. As long as an `i64` can hold this, it can hold every sum of some of them.
+    total_size: u64 = 0,
 
     fn add(self: *Sum, value: Value) void {
         const number: Value = switch (value) {
@@ -149,6 +156,7 @@ const Sum = struct {
             .blob => .{ .real = convert.toReal(value) },
         };
         self.count += 1;
+        if (number == .integer) self.total_size +|= @abs(number.integer);
         if (self.real == null) {
             if (number == .integer) {
                 if (std.math.add(i64, self.integer, number.integer)) |sum| {

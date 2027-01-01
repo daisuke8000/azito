@@ -4,7 +4,7 @@
 //! looked for. What is done with the rows sees each one only as a list of values. Those that the conditions need are there when
 //! the row is given. The others are read when `Scan.read` asks for them, so nothing is read for a row that is left out before.
 //!
-//! With several tables, a row is made of one row of each. The tables are read in the order in which they are written: for each row of the first
+//! With several tables, a row is made of one row of each. The tables are read in the order of `Plan.tables`, which `join_order.zig` chose: for each row of the first
 //! one, all rows of the second one are read, and so on. A condition is computed as soon as all tables that it needs are at a row. If it is
 //! not true, the tables after these are not read for that row. So if no row of the first table is left, nothing of the others is read.
 //!
@@ -302,7 +302,7 @@ pub const Scan = struct {
     levels: []Level = &.{},
     /// Whether something of a row is still needed after the next one was read. Then what is read adds to what the statement can hold.
     keeps_rows: bool,
-    /// Owns `cursors`, `levels`, and what they point to.
+    /// Owns `levels` and what they point to. Its own allocator has `cursors`, which stay when that is freed.
     arena: std.heap.ArenaAllocator,
     /// Whether the first row was asked for.
     is_started: bool = false,
@@ -416,10 +416,8 @@ pub const Scan = struct {
 
     /// Reads and computes nothing.
     pub fn init(gpa: Allocator, plan: *const Plan, keeps_rows: bool) Allocator.Error!Scan {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer arena.deinit();
-        const cursors: std.ArrayList(Cursor) = try .initCapacity(arena.allocator(), plan.tables.len);
-        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = arena };
+        const cursors: std.ArrayList(Cursor) = try .initCapacity(gpa, plan.tables.len);
+        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = .init(gpa) };
     }
 
     /// Takes `cursor`, which has not been moved yet and is on the next one of `Plan.tables`.
@@ -432,6 +430,7 @@ pub const Scan = struct {
         // These can have pages too, and the last cursor releases the lock.
         self.freeLevels();
         for (self.cursors.items) |*cursor| cursor.deinit();
+        self.cursors.deinit(self.arena.child_allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -448,6 +447,20 @@ pub const Scan = struct {
         self.uses_index = false;
         self.uses_order = false;
         self.avoided = avoided;
+    }
+
+    /// Continues with another plan for the same tables. The one with the index `i` in the old plan has the index `places[i]` in the new one. Call it only between `restartWithout` and `start`. `keeps_rows` is as for `init`.
+    pub fn changePlan(self: *Scan, plan: *const Plan, places: []const usize, keeps_rows: bool) void {
+        var wanted: [resolve.max_tables]usize = undefined;
+        const left = wanted[0..places.len];
+        @memcpy(left, places);
+        for (left, 0..) |*place, i| while (place.* != i) {
+            const to = place.*;
+            std.mem.swap(Cursor, &self.cursors.items[i], &self.cursors.items[to]);
+            std.mem.swap(usize, place, &left[to]);
+        };
+        self.plan = plan;
+        self.keeps_rows = keeps_rows;
     }
 
     /// Whether the rows come in the order that `Plan.init` was asked for. Known from `start` on.
@@ -477,6 +490,8 @@ pub const Scan = struct {
             level.memory.deinit();
         }
         self.levels = &.{};
+        // With many tables, these take so much that the next ones may not fit beside them.
+        _ = self.arena.reset(.free_all);
     }
 
     /// Computes what does not depend on a row. No row is read. `wanted` is how many rows are needed if they come in the order that `Plan.init` was asked for, or null if that is all of

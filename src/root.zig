@@ -113,6 +113,7 @@ test {
     _ = @import("header.zig");
     _ = @import("index_cursor.zig");
     _ = @import("index_search.zig");
+    _ = @import("join_order.zig");
     _ = @import("like.zig");
     _ = @import("number.zig");
     _ = @import("overflow.zig");

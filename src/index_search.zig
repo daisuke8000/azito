@@ -659,7 +659,7 @@ pub const Finder = struct {
     }
 
     /// Takes one of the conditions between the outer `AND`s, which decides about the rows of the table. `prepared` was made from it. `uses` are the places that it needs, in the
-    /// order in which they are written and each as often. `sources` are those of all places.
+    /// order in which they are written and each as often. `sources` are those of all places. The other tables that it needs count as read before this one.
     pub fn add(self: *Finder, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) Allocator.Error!void {
         if (self.columns.len == 0) return;
         const inner = resolve.withoutCollate(condition);
@@ -691,7 +691,7 @@ pub const Finder = struct {
                 if (!is_left and columnOf(binary.right, self.table) == null) return;
                 // The column itself is the first or the last of `uses`.
                 const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
-                for (others) |place| if (sources[place].table().? >= self.table) return;
+                for (others) |place| if (sources[place].table() == self.table) return;
                 const value = if (is_left) comparison.right else comparison.left;
                 try self.addValues(if (is_left) binary.left else binary.right, .{
                     .values = try self.arena.dupe(Expression, value[0..1]),
@@ -703,6 +703,15 @@ pub const Finder = struct {
             // `n IS TRUE` is no comparison.
             else => {},
         }
+    }
+
+    /// Whether an index could be searched if this was the only condition. The arguments are those of `add`. Forgets all conditions that were added.
+    pub fn finds(self: *Finder, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) Allocator.Error!bool {
+        @memset(self.columns, null);
+        defer @memset(self.columns, null);
+        try self.add(condition, prepared, sources, uses);
+        for (self.indexes) |*index| if (index.is_usable and try self.searchOf(index) != null) return true;
+        return false;
     }
 
     /// What is known of the column with this index in `Definition.columns`.
