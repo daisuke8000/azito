@@ -64,7 +64,7 @@ const help =
     \\  read, and files whose text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
-    \\  fails. ORDER BY sorts the rows in memory before the first one is printed,
+    \\  fails. ORDER BY keeps the rows in memory before the first one is printed,
     \\  unless it has the order of the rowids. DISTINCT keeps every different row in
     \\  memory, and gives the first of those that are the same. GROUP BY keeps what
     \\  is known of each group in memory.

@@ -52,6 +52,8 @@ pub const Pager = struct {
     frames: std.array_hash_map.Auto(u32, *Frame) = .empty,
     /// Those of `frames` that are not borrowed. The first one has been unused the longest.
     idle: DoublyLinkedList = .{},
+    /// How many times a page was read from the file so far, also if that failed. One that was still in the cache does not count.
+    read_count: u64 = 0,
 
     const Frame = struct {
         number: u32,
@@ -113,6 +115,7 @@ pub const Pager = struct {
         const frame = try self.takeFrame();
         // If the read fails, do not keep a frame with undefined content.
         errdefer self.destroyFrame(frame);
+        self.read_count += 1;
         const read_len = try self.file.readAt(frame.bytes, offset);
         if (read_len < frame.bytes.len) return error.Corrupt;
         frame.number = number;
@@ -218,6 +221,7 @@ const Fixture = struct {
     fn visit(self: *Fixture, number: u32) !bool {
         const before = self.fault.count;
         self.pager.release(try self.borrow(number));
+        try testing.expectEqual(self.fault.count, self.pager.read_count);
         return self.fault.count != before;
     }
 };

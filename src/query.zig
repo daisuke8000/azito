@@ -20,7 +20,7 @@
 //!
 //! If that index has every column that the statement needs, in any part of it, no page of the table is read. The rowid is in every index. The values come from the
 //! items of the index, and the rows still come in the order of the table. Then nobody notices damage in the table, or a row that is missing there, as in sqlite3. An index that the
-//! conditions are not looked for in is never read in the place of the table.
+//! conditions are not looked for in is read in the place of the table only for its order, as told below.
 //!
 //! All of this is the same for a `WITHOUT ROWID` table, with the primary key in the place of the rowid. Its rows are in the order of the primary key, so conditions on
 //! the first columns of that are looked for in the table itself, also with `NOT INDEXED`.
@@ -42,7 +42,17 @@
 //! or a `NATURAL JOIN` shares a column, the name alone has the value of the side that has a row. If there is such a join, and `conditions.zig` does not
 //! find that it is the same as another one, all rows of each table are read, whatever the conditions say about the rowids.
 //!
-//! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
+//! If there is one table and no `GROUP BY` or aggregate function, an index can have the order of the `ORDER BY`, or exactly the reverse of it. Then nothing is sorted: its items are
+//! read from that end, and only until there are as many rows as the `LIMIT` lets through. The columns are not computed for the rows that an `OFFSET` skips. If the conditions are looked
+//! for in an index, only the order of the items that are found counts. If the table is needed too, this is done only with a `LIMIT`, because finding each row on its own takes more pages than
+//! sorting all of them. For the same reason, it starts again and sorts after all if the `LIMIT` is large, or if too many pages were read before there are enough rows.
+//! `index_search.zig` tells which order an index has, and `scan.zig` how many pages are too many. With a `DISTINCT`, each term has to be a column of the result too. The primary key of
+//! a `WITHOUT ROWID` table is such an index, and needs no `LIMIT`. Equal rows come in the order of the index, which is another one than that of the table.
+//!
+//! These rows are also all found before the first one is given. So if the statement is refused, for whatever reason but damage, it can start again and sort, and then it is refused
+//! only for what it would be without the index.
+//!
+//! For any other `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
 //! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
 //! are not computed for a row that is already known not to be one of them. If the first term is the
 //! rowid, nothing is sorted: the table is read in that order, or from its last row to its first. The
@@ -62,9 +72,10 @@
 //! none. All of the functions are computed, also those of the `ORDER BY`, which changes nothing else, and those of a
 //! row that the `OFFSET` skips. The columns of the tables that are outside of these functions have the values of one
 //! row, or NULL if there is none. That is the first row, or if there is a `min` or `max`, the first one that has its
-//! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. If there is one table and the only function is the
+//! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. With an index, the first row is the first one in its order. If there is one table and the only function is the
 //! `min` or `max` of its rowid, only the first or the last row is read, unless there is a `HAVING` or the conditions list
-//! the rowids, as in `rowid IN (1, 9)`.
+//! the rowids, as in `rowid IN (1, 9)`. If it is that of another column, and an index has the order of that one as for an `ORDER BY` with a `LIMIT`, only the first row that is not NULL
+//! is read from its end. That is not done beside a `HAVING` either.
 //!
 //! With a `GROUP BY`, there is such a row for each group of rows that are the same in all its terms, each compared as an
 //! `ORDER BY` of that term does. All rows are read before the first group is given, and what is known of each group is
@@ -105,15 +116,15 @@
 //!   `NOCASE`. sqlite3 gives the first one that it reads, and with an index, or if it reads the table from its
 //!   end to sort by the primary key of a `WITHOUT ROWID` table, that can be another one.
 //! * Beside an aggregate function, the first row can be another one for the same reason. The sum of real numbers can
-//!   depend on their order too. For a `min` or `max` alone, sqlite3 can read only one end of the index, or of a
-//!   `WITHOUT ROWID` table, and then it does not notice what would be refused in the other rows.
+//!   depend on their order too. For a `min` or `max` alone, sqlite3 can read only one end of an index where
+//!   that is not done here, and then it does not notice what would be refused in the other rows.
 //! * If an index or the primary key of a `WITHOUT ROWID` table already brings the rows of each group together, sqlite3
 //!   gives the groups in that order, and each one before it reads the rest of the table. Then a `LIMIT` can choose other
 //!   groups, and the groups before a row that is refused are given. Here the statement is refused before its first row.
 //! * If an index, the primary key of a `WITHOUT ROWID` table, or a condition such as `a = 1` already
 //!   gives the order of the `ORDER BY`, sqlite3 sorts nothing. Then it gives the rows before one that is
 //!   refused, and with a `LIMIT` it does not get to the later ones. Here the statement is refused before
-//!   its first row.
+//!   its first row, also if the order of an index is used. Only what is refused in the rows after the last one that is needed is not noticed then.
 //! * With an index, sqlite3 can skip rows without computing anything from them. If that index is not used here, a condition before the
 //!   one that uses the index is computed for those rows too, and can be refused. sqlite3 also computes the value that it looks for in the
 //!   index before the first row, and refuses it even if there are no rows. Here the index is not used then, and the value is computed only for a row that needs
@@ -160,6 +171,7 @@ const FaultStorage = @import("fault_storage.zig").FaultStorage;
 const Fixture = @import("database_fixture.zig").Fixture;
 const having_conditions = @import("having.zig");
 const header_reader = @import("header.zig");
+const index_search = @import("index_search.zig");
 const Index = @import("table_index.zig").Index;
 const Needs = @import("scan.zig").Needs;
 const record = @import("record.zig");
@@ -209,7 +221,7 @@ pub const Plan = struct {
     arena: std.heap.ArenaAllocator,
     /// Which rows there are, and what is read from each before it is known that it is one of them.
     source: scan.Plan,
-    /// What the rows are sorted by. Empty if they are given in the order in which they are read.
+    /// What the rows are sorted by, unless `source` gives them in this order. Empty if they are given in the order in which they are read.
     keys: []const Expression,
     /// How to compare each of `keys`.
     key_terms: []const sort.Term,
@@ -336,7 +348,15 @@ pub const Plan = struct {
         };
 
         const sources = preparer.columns.items;
-        const source: scan.Plan = try .init(arena, source_tables, prepared_conditions, &.{ sources, results.columns.items }, sources.len);
+        const wanted_order: ?index_search.Order = if (query.tables.len != 1)
+            null
+        else if (aggregation) |*one|
+            try one.wantedOrder(arena)
+        else if (is_sorted)
+            try wantedOrder(arena, query, key_terms)
+        else
+            null;
+        const source: scan.Plan = try .init(arena, source_tables, prepared_conditions, &.{ sources, results.columns.items }, sources.len, wanted_order);
         const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
         const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end, .columns);
@@ -381,6 +401,21 @@ pub const Plan = struct {
         const count = @min(query.order_by.len, query.tables.len);
         for (query.order_by[0..count], 0..) |*term, table| if (!rowid_range.isRowid(&term.expression, table)) return false;
         return count > 0;
+    }
+
+    /// What an index has to be sorted by to give the rows in the order of the `ORDER BY`. Returns null if no index can do so. `terms` has one for each term of it.
+    fn wantedOrder(arena: Allocator, query: *const resolve.Query, terms: []const sort.Term) Allocator.Error!?index_search.Order {
+        const wanted = try arena.alloc(index_search.OrderTerm, terms.len);
+        for (wanted, terms, query.order_by) |*to, *term, *resolved| {
+            to.* = index_search.OrderTerm.of(&resolved.expression, term.collation, term.is_descending) orelse return null;
+            // An index has NULL before everything else, or after it if it is read from its end.
+            if (to.source != .rowid and (term.nulls == .last) != term.is_descending) return null;
+            // Of the rows that are the same for a `DISTINCT`, the first one that is read is given. If they differ in this term, that decides where it comes.
+            if (query.is_distinct) for (query.columns) |*column| {
+                if (resolve.isSame(&column.expression, &resolved.expression)) break;
+            } else return null;
+        }
+        return .{ .terms = wanted };
     }
 
     /// The terms of a `GROUP BY` with the collation `BINARY`.
@@ -505,6 +540,15 @@ const Aggregation = struct {
             .is_backward = if (grouping) |*one| one.is_backward else is_extreme_rowid and calls[0].function == .max,
             .needs_one_row = is_extreme_rowid and !rowid_range.areListed(searches),
         };
+    }
+
+    /// The order in which the first row decides everything. Returns null if there is none, as with several functions.
+    fn wantedOrder(self: *const Aggregation, arena: Allocator) Allocator.Error!?index_search.Order {
+        if (self.grouping != null or self.having != null or self.calls.len != 1 or !self.calls[0].function.isExtreme()) return null;
+        const call = &self.calls[0];
+        const term = index_search.OrderTerm.of(&call.resolved.arguments[0], call.collation, call.function == .max) orelse return null;
+        // For a `max`, NULL comes only after all other values.
+        return .{ .terms = try arena.dupe(index_search.OrderTerm, &.{term}), .skips_null = call.function == .min };
     }
 };
 
@@ -693,7 +737,7 @@ pub const Rows = struct {
     source: scan.Scan,
     /// Owns the values of the current row, and what was needed to compute them.
     memory: evaluate.Memory,
-    /// Holds the rows if they are sorted. It is there from the first `next` on.
+    /// Holds the rows if they are sorted, or if they come in the order of an index. It is there from the first `next` on.
     sorter: ?sort.Sorter = null,
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
     seen: ?distinct.Set = null,
@@ -710,7 +754,7 @@ pub const Rows = struct {
 
     const State = union(enum) {
         start,
-        /// At a row, or right after it. If the rows are sorted, all of them were read.
+        /// At a row, or right after it. If there is a `sorter`, all rows that are needed were read.
         row,
         /// There are no more rows.
         end,
@@ -723,6 +767,9 @@ pub const Rows = struct {
         /// one. sqlite3 refuses it even if there are no rows.
         DatatypeMismatch,
     };
+
+    /// What can go wrong before `next` gives up.
+    const FindError = Error || scan.NextError;
 
     /// Frees the memory and returns the borrowed pages. If no cursor and no other `Rows` is left, this
     /// also releases the lock. After this, a statement from `Database.prepare` can run again. Call it before
@@ -748,14 +795,14 @@ pub const Rows = struct {
     /// `DISTINCT`, rows that are the same as an earlier one are left out.
     /// Returns null when there are no more, or when the `LIMIT` lets no more through. The values can be
     /// used until `next` or `deinit` is called. If the rows are sorted, or if there is an aggregate function or a `GROUP BY`
-    /// without the rowid, the first call reads all of them.
+    /// without the rowid, the first call reads all of them, or as many as are needed if they come in the order of an index.
     ///
     /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
     /// again gives the same error.
     pub fn next(self: *Rows) Error!?[]const Value {
         const budget = self.memory.budget;
         budget.is_full = false;
-        const found = self.findRow() catch |err| self.findWithoutIndex(budget.explain(err)) catch |last_err| {
+        const found = self.findRow() catch |err| self.findAgain(budget.explain(err)) catch |last_err| {
             const reason = budget.explain(last_err);
             self.state = .{ .failed = reason };
             return reason;
@@ -766,6 +813,30 @@ pub const Rows = struct {
 
     /// Called if the next row was refused for `reason`. If that can be the fault of an index, starts again without it, and returns the row that comes after those that
     /// were returned already. Otherwise this returns `reason`.
+    fn findAgain(self: *Rows, reason: FindError) Error!?[]const Value {
+        if (!self.source.isOrdered()) return self.findWithoutIndex(withoutOrder(reason));
+        switch (reason) {
+            // There are fewer pages for other things, and the rows that are not read do not add to what the statement can hold.
+            error.TooBig, error.CacheFull, error.OrderNotWorthIt => {},
+            // In the order of the table, another row can come first that is refused for another reason.
+            error.IntegerOverflow, error.PatternTooLong, error.InvalidEscape => {},
+            else => return withoutOrder(reason),
+        }
+        // All rows are read before the first one is given, so none has to be left out now.
+        std.debug.assert(self.given_count == 0);
+        self.startAgain(.order);
+        return self.findRow() catch |err| self.findWithoutIndex(withoutOrder(self.memory.budget.explain(err)));
+    }
+
+    /// For when `Scan.isOrdered` is false.
+    fn withoutOrder(reason: FindError) Error {
+        return switch (reason) {
+            error.OrderNotWorthIt => unreachable,
+            else => |err| err,
+        };
+    }
+
+    /// The part of `findAgain` for an index that only tells which rows are read.
     ///
     /// An index needs pages in the cache too, and it can be deeper than the table. And the rows that it leaves out do not add to what the statement can hold.
     /// So without this, an index could be the only reason to refuse a statement. The rows are the same both times, and so is their order.
@@ -774,13 +845,21 @@ pub const Rows = struct {
             error.TooBig, error.CacheFull => if (!self.source.uses_index) return reason,
             else => return reason,
         }
+        self.startAgain(.indexes);
+        var to_repeat = self.given_count;
+        while (to_repeat > 0) : (to_repeat -= 1) _ = (self.findRow() catch |err| return withoutOrder(err)) orelse return null;
+        return self.findRow() catch |err| withoutOrder(err);
+    }
+
+    /// Goes back to the start. From then on, `avoided` is not used.
+    fn startAgain(self: *Rows, avoided: scan.Scan.Avoided) void {
         if (self.sorter) |*sorter| sorter.deinit();
         if (self.seen) |*seen| seen.deinit();
         if (self.groups) |*groups| groups.deinit();
         self.sorter = null;
         self.seen = null;
         self.groups = null;
-        self.source.restartWithoutIndex();
+        self.source.restartWithout(avoided);
         self.memory.reset(.free_all);
         const budget = self.memory.budget;
         std.debug.assert(budget.total == 0);
@@ -788,18 +867,16 @@ pub const Rows = struct {
         self.remaining = null;
         self.to_skip = 0;
         self.state = .start;
-        var to_repeat = self.given_count;
-        while (to_repeat > 0) : (to_repeat -= 1) _ = try self.findRow() orelse return null;
-        return self.findRow();
     }
 
-    fn findRow(self: *Rows) Error!?[]const Value {
+    fn findRow(self: *Rows) FindError!?[]const Value {
         switch (self.state) {
             .start => {
                 // sqlite3 computes the limit first. If that is 0, it computes nothing else.
                 if (self.plan.limit) |*limit| try self.startLimit(limit);
                 if (self.remaining == 0) return null;
-                try self.source.start(&self.memory);
+                // For a `min` or `max` alone, the first row in its order is enough.
+                try self.source.start(&self.memory, if (self.plan.aggregation != null) 1 else self.remaining);
                 self.state = .row;
                 if (self.plan.aggregation) |*aggregation| self.groups = .init(self.memory.budget, aggregation);
                 if (self.plan.distinct_collations) |collations| self.seen = .init(self.memory.budget.allocator(), collations);
@@ -814,7 +891,7 @@ pub const Rows = struct {
         return row;
     }
 
-    fn takeRow(self: *Rows) Error!?[]const Value {
+    fn takeRow(self: *Rows) FindError!?[]const Value {
         if (self.sorter) |*sorter| {
             const columns = sorter.next() orelse return null;
             self.forgetRow();
@@ -835,7 +912,7 @@ pub const Rows = struct {
 
     /// Moves to the next row of the tables for which the `WHERE` is true, or to the next group for which the `HAVING` is, and
     /// returns the values that everything else is computed from. They are valid until this is called again.
-    fn nextValues(self: *Rows) Error!?[]record.Value {
+    fn nextValues(self: *Rows) FindError!?[]record.Value {
         if (self.groups == null) return self.source.next(&self.memory);
         while (try self.nextGroup()) |group| {
             try group.finish();
@@ -847,7 +924,7 @@ pub const Rows = struct {
     }
 
     /// Returns the next group with all of its rows. The one before it is freed.
-    fn nextGroup(self: *Rows) Error!?*Group {
+    fn nextGroup(self: *Rows) FindError!?*Group {
         const groups = &self.groups.?;
         groups.release();
         const is_first = !groups.is_started;
@@ -857,8 +934,12 @@ pub const Rows = struct {
             const group = try groups.start(&.{});
             while (try self.source.next(&groups.memory)) |values| {
                 try self.addRow(group, values);
-                if (group.failure != null or groups.aggregation.needs_one_row) break;
+                if (group.failure != null or groups.aggregation.needs_one_row or self.source.isOrdered()) break;
             }
+            if (!self.source.isOrdered()) return group;
+            self.source.finish();
+            // For a `min`, the rows with NULL were left out. One of them still has the values beside the function if there is no other row.
+            if (!group.has_row and groups.aggregation.calls[0].function == .min and groups.aggregation.row_needs.by_table.len > 0) return error.OrderNotWorthIt;
             return group;
         };
         if (grouping.has_rowid) {
@@ -883,7 +964,7 @@ pub const Rows = struct {
     }
 
     /// Like `Scan.next`, and also computes which group the row is in.
-    fn nextGroupedRow(self: *Rows, grouping: *const Grouping) Error!?Groups.Row {
+    fn nextGroupedRow(self: *Rows, grouping: *const Grouping) FindError!?Groups.Row {
         const groups = &self.groups.?;
         const values = try self.source.next(&groups.memory) orelse return null;
         try self.source.read(&groups.memory, &grouping.needs, values);
@@ -904,17 +985,25 @@ pub const Rows = struct {
         try group.keepRow();
     }
 
-    /// Reads the whole table, and leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`.
-    fn sortRows(self: *Rows) Error!void {
+    /// Leaves the rows that the `LIMIT` and `OFFSET` let through in `sorter`. Reads the whole table, unless the rows come in the order of the `ORDER BY`. Then the rows after these are not
+    /// read, and the columns are not computed for those that the `OFFSET` skips.
+    fn sortRows(self: *Rows) FindError!void {
         const plan = self.plan;
         // Both come from an `i64`, so the sum fits. More rows than a `usize` can count are never held.
-        const limit = if (self.remaining) |count| std.math.cast(usize, count + self.to_skip) else null;
-        self.sorter = .init(self.memory.budget.allocator(), plan.key_terms, limit);
+        const is_ordered = self.source.isOrdered();
+        const limit = if (self.remaining) |count| std.math.cast(usize, if (is_ordered) count else count + self.to_skip) else null;
+        self.sorter = .init(self.memory.budget.allocator(), if (is_ordered) &.{} else plan.key_terms, limit);
         const sorter = &self.sorter.?;
-        while (try self.nextValues()) |values| {
+        while (!is_ordered or !sorter.isFull()) {
+            const values = try self.nextValues() orelse break;
             const distinct_columns = if (self.seen != null) try self.computeDistinct(values) orelse continue else null;
+            if (is_ordered and self.to_skip > 0) {
+                self.to_skip -= 1;
+                continue;
+            }
+            // The columns can need these too.
             try self.source.read(&self.memory, &plan.key_needs, values);
-            const keys = try compute(&self.memory, plan.keys, values);
+            const keys = if (is_ordered) &.{} else try compute(&self.memory, plan.keys, values);
             // As in sqlite3, the columns are not computed for a row that is left out, unless there is a `DISTINCT`.
             if (!sorter.accepts(keys)) continue;
             try sorter.add(keys, distinct_columns orelse try self.computeColumns(values));
@@ -928,6 +1017,7 @@ pub const Rows = struct {
             self.groups = null;
         }
         // Nothing of the rows that were read is needed any more.
+        self.source.finish();
         self.memory.reset(.free_all);
         sorter.finish();
         while (self.to_skip > 0) : (self.to_skip -= 1) if (sorter.next() == null) break;

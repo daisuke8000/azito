@@ -2931,6 +2931,344 @@ test "query: ORDER BY has the answers of sqlite3" {
     }.run);
 }
 
+test "query: an ORDER BY, min, or max in the order of an index has the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions can give other answers to some of these.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "index-order.db", indexed_tables ++ "\nDROP TABLE w;\n" ++ keyed_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "index-order.db");
+            defer opened.deinit();
+            var ordered: std.ArrayList([]const u8) = .empty;
+            // A table, the columns of the result, conditions, and the terms, which leave only one order.
+            for ([_]struct { []const u8, []const []const u8, []const []const u8, []const []const u8 }{
+                .{ "t", &.{ "id, n", "*" }, &.{ "1", "n > 4", "n IN (7, 5, 'abc')", "n = 5", "n IS NULL", "id > 2 AND n = 5" }, &.{ "n, id", "n DESC, id DESC", "n, id DESC", "n DESC NULLS FIRST, id DESC" } },
+                .{ "t", &.{ "s, id", "*" }, &.{ "1", "s >= '5'" }, &.{ "s, id", "s DESC, id DESC", "s COLLATE nocase, id" } },
+                .{ "t", &.{ "c, id", "*" }, &.{ "1", "c = 'ab'", "c > 'a'", "c < 'b' COLLATE BINARY" }, &.{ "c, id", "c DESC, id DESC", "c DESC, id", "c COLLATE BINARY, id", "c COLLATE BINARY DESC, id DESC" } },
+                .{ "t", &.{ "r, typeof(r), id", "*" }, &.{ "1", "r >= 1", "r IS NULL" }, &.{ "r, id", "r DESC, id DESC" } },
+                .{ "t", &.{ "v, id", "*" }, &.{ "1", "v > 5", "v IN ('5', x'35', 5)" }, &.{ "v, id", "v DESC, id DESC", "+v, id" } },
+                .{ "p", &.{ "a, b, d, id", "*" }, &.{ "1", "a = 1", "a > 1", "a IN (2, 1)", "a IS NULL", "a = 1 AND b > 'x'", "b = 'x'", "d IS NOT NULL" }, &.{ "a, b DESC, d, id", "a DESC, b, d DESC, id DESC", "a, b, id", "a NULLS LAST, b DESC, id", "b, d DESC, id DESC", "b DESC, a, d, id", "a, a, b DESC, d, id" } },
+                .{ "u", &.{ "b, a, rowid", "c, later" }, &.{ "1", "b = 'x'", "b > 'x'" }, &.{ "b, a DESC, rowid", "b DESC, a, rowid DESC", "b, a, rowid" } },
+                .{ "u", &.{ "later, rowid", "b" }, &.{ "1", "later = 7" }, &.{ "later, rowid", "later DESC, rowid DESC" } },
+                // Neither an index with a `WHERE` nor one with an expression can give all rows in order.
+                .{ "odd", &.{ "a, id", "*" }, &.{ "1", "b = 'x'" }, &.{ "a, id", "b COLLATE nocase, a, id", "length(b), id" } },
+                .{ "m", &.{ "n, id", "*" }, &.{ "1", "n = 5", "n > 4" }, &.{ "n, id", "n DESC, id DESC", "n, id DESC", "id DESC" } },
+                .{ "m", &.{ "s, n, id", "r" }, &.{ "1", "s = '5'" }, &.{ "s, n DESC, id", "s DESC, n, id DESC" } },
+                .{ "m", &.{ "c, id", "later" }, &.{ "1", "c = 'AB'" }, &.{ "c DESC, id", "c, id DESC", "c COLLATE BINARY, id" } },
+                .{ "q", &.{ "c, b", "*" }, &.{ "1", "c = 1", "c < 3", "a = 2" }, &.{ "c DESC, b COLLATE RTRIM, b", "c, b COLLATE RTRIM DESC, b DESC", "c DESC, b COLLATE RTRIM, b, d", "a, c, b COLLATE BINARY" } },
+            }) |case| for (case[1]) |columns| for (case[2]) |condition| for (case[3]) |terms| for ([_][]const u8{ "", " LIMIT 3", " LIMIT 2 OFFSET 2", " LIMIT -1 OFFSET 1", " LIMIT 100" }) |limit| {
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT {s} FROM {s} WHERE {s} ORDER BY {s}{s}", .{ columns, case[0], condition, terms, limit }));
+            };
+            // These terms leave some rows open, but not what is given of them.
+            for ([_][]const u8{ "a, b FROM p ORDER BY a, b DESC", "a, b FROM p ORDER BY a DESC, b", "a, b FROM p ORDER BY a, b", "a FROM p ORDER BY a NULLS LAST, b DESC", "n FROM t ORDER BY n DESC", "a FROM q ORDER BY a DESC" }) |rest| for ([_][]const u8{ "", "DISTINCT " }) |distinct| for ([_][]const u8{ "", " LIMIT 4", " LIMIT 2 OFFSET 1" }) |limit| {
+                // Which row of several with the same `a` is given would decide where it comes.
+                if (distinct.len > 0 and std.mem.startsWith(u8, rest, "a FROM p")) continue;
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT {s}{s}{s}", .{ distinct, rest, limit }));
+            };
+            for ([_]struct { []const u8, []const []const u8, []const []const u8 }{
+                .{ "t", &.{ "n", "s", "r", "v", "c COLLATE BINARY", "+n" }, &.{ "1", "n = 5", "n IS NULL", "n > 5", "id > 3", "id = 2", "id IN (2, 3)", "s > 'a'", "0", "r IS NULL" } },
+                .{ "t", &.{"c"}, &.{ "1", "c > 'ab'", "n IS NULL" } },
+                .{ "p", &.{ "a", "b", "d", "id" }, &.{ "1", "a = 1", "a > 1", "a = 1 AND b = 'y'", "a = 1 AND b IN ('x', 'y')", "a IS NULL", "a IS NULL AND b IS NULL", "a IN (3, 1)", "a = 2 AND b = 'y'", "a = 7", "d > 60" } },
+                .{ "m", &.{ "n", "s", "id", "r", "later" }, &.{ "1", "n = 5", "id > 5", "s = '5'", "n = 5 AND id > 4" } },
+                .{ "q", &.{ "c", "a", "b", "d" }, &.{ "1", "c = 1", "a = 1", "c > 2" } },
+            }) |case| for (case[1]) |column| for (case[2]) |condition| {
+                for ([_][]const u8{ "min({s})", "max({s})", "typeof(min({s})) || 'x'", "max(DISTINCT {s})" }) |form| {
+                    const function = try std.mem.replaceOwned(u8, arena, form, "{s}", column);
+                    try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT {s} FROM {s} WHERE {s}", .{ function, case[0], condition }));
+                }
+                try ordered.append(arena, try std.fmt.allocPrint(arena, "SELECT min({0s}), max({0s}) FROM {1s} WHERE {2s}", .{ column, case[0], condition }));
+            };
+            const count = try compare(arena, space, sqlite3, "index-order.db", opened.db, ordered.items, .same);
+            errdefer std.debug.print("rows: {d}\n", .{count});
+            try testing.expect(count > 3000);
+
+            // The NULL at the end of the index is left out, and after a range, the smallest value is not at an end.
+            for ([_][]const u8{ "a = 1", "a > 1" }) |condition| {
+                const outcome = try answer(arena, opened.db, try std.fmt.allocPrint(arena, "SELECT min(b) FROM p WHERE {s}", .{condition}));
+                try testing.expectEqualStrings("x", outcome.rows[0][0].text);
+            }
+            // Beside a `min` or `max` are the values of a row that has it, also if it is NULL.
+            try expectIds(arena, opened.db, &.{2}, "SELECT id, min(n) FROM t WHERE n IS NULL");
+            try expectIds(arena, opened.db, &.{2}, "SELECT id, min(n) FROM t WHERE id < 3 AND n IS NULL");
+            try expectIds(arena, opened.db, &.{6}, "SELECT id, max(n) FROM t");
+            try expectIds(arena, opened.db, &.{8}, "SELECT id, min(n) FROM t");
+        }
+    }.run);
+}
+
+/// Checks that `sql` reads at most this many pages, and has the answer of sqlite3.
+fn expectFewPages(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, database: []const u8, opened: *Opened, most: u64, sql: []const u8) !void {
+    errdefer std.debug.print("sql: {s}\n", .{sql});
+    const pages = try countPages(opened, sql);
+    errdefer std.debug.print("{d} pages, and {d} are allowed\n", .{ pages, most });
+    try testing.expect(pages <= most);
+    _ = try compare(arena, space, sqlite3, database, opened.db, &.{sql}, .same);
+}
+
+test "query: in the order of an index, only the pages for the rows that are given are read" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            const database = "large-order.db";
+            try create(arena, space, sqlite3, database, large_indexed_table ++
+                \\
+                \\CREATE TABLE nulls(id INTEGER PRIMARY KEY, a, pad);
+                \\INSERT INTO nulls SELECT id, CASE WHEN id > 10000 THEN id END, pad FROM g WHERE id <= 10010;
+                \\CREATE INDEX na ON nulls(a);
+                \\CREATE TABLE keyed(a INT, b TEXT, pad TEXT, PRIMARY KEY(a, b DESC)) WITHOUT ROWID;
+                \\INSERT INTO keyed SELECT k, s, pad FROM g WHERE id <= 20000;
+                \\CREATE INDEX kb ON keyed(b);
+                \\CREATE TABLE long(id INTEGER PRIMARY KEY, s);
+                \\INSERT INTO long SELECT id, s || printf('%01100d', id) FROM g WHERE id <= 3000;
+                \\CREATE INDEX ls ON long(s);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, database);
+            defer opened.deinit();
+            // All trees have 3 levels or fewer. Each row can be below another interior page, and the next leaf of the index can be needed.
+            const depth = 3;
+            const three = (depth + 1) + 1 + 3 * (depth - 1);
+            for ([_]struct { u64, []const u8 }{
+                .{ three, "SELECT id, pad FROM g ORDER BY s LIMIT 3" },
+                .{ three, "SELECT id, pad FROM g ORDER BY s DESC LIMIT 3" },
+                .{ three, "SELECT id, pad FROM g ORDER BY k DESC, id DESC LIMIT 2 OFFSET 1" },
+                .{ three, "SELECT pad FROM g WHERE k = 42 ORDER BY id LIMIT 3" },
+                .{ three, "SELECT pad FROM g WHERE k = 42 ORDER BY k, id DESC LIMIT 3" },
+                .{ three, "SELECT pad FROM g WHERE s > '00050000' ORDER BY s LIMIT 3" },
+                .{ three, "SELECT pad FROM g WHERE s < '00050000' ORDER BY s DESC LIMIT 3" },
+                .{ three, "SELECT pad FROM g WHERE k IN (99, 7) ORDER BY k DESC, rowid DESC LIMIT 3" },
+                // Of the rows that are left out, only the items are read.
+                .{ three + 20, "SELECT pad FROM g WHERE s LIKE '%777' ORDER BY s LIMIT 3" },
+                .{ three + 20, "SELECT pad FROM g ORDER BY s LIMIT 3 OFFSET 3000" },
+                .{ depth + 1, "SELECT s FROM g ORDER BY s LIMIT 3" },
+                .{ depth + 5, "SELECT DISTINCT k FROM g ORDER BY k LIMIT 2" },
+                // From one end.
+                .{ depth, "SELECT max(s) FROM g" },
+                .{ depth + 1, "SELECT min(s) FROM g" },
+                .{ 2 * depth, "SELECT max(s), pad FROM g" },
+                .{ depth + 1, "SELECT max(k) + 1 FROM g WHERE k < 50" },
+                .{ depth + 1, "SELECT min(s) FROM g WHERE s > '00050000' LIMIT 1" },
+                .{ 2 * depth + 1, "SELECT min(s) FROM g WHERE s > '00050000' AND k >= 0" },
+                .{ depth + 1, "SELECT min(id) FROM g WHERE k = 7" },
+                .{ depth + 1, "SELECT max(id) FROM g WHERE k = 7" },
+                .{ depth + 2, "SELECT min(a) FROM nulls" },
+                .{ 2 * depth + 2, "SELECT min(a), pad FROM nulls" },
+                .{ depth, "SELECT max(a) FROM nulls" },
+                .{ depth + 1, "SELECT min(a) FROM nulls WHERE a IS NULL" },
+                // A `WITHOUT ROWID` table is an index itself, also with `NOT INDEXED`.
+                .{ depth + 1, "SELECT * FROM keyed ORDER BY a DESC, b LIMIT 3" },
+                .{ depth + 1, "SELECT pad FROM keyed NOT INDEXED ORDER BY a, b DESC LIMIT 3" },
+                .{ three, "SELECT pad FROM keyed ORDER BY b LIMIT 3" },
+                .{ depth, "SELECT max(a) FROM keyed NOT INDEXED" },
+                .{ depth + 1, "SELECT min(b) FROM keyed WHERE a = 5" },
+            }) |case| {
+                try expectFewPages(arena, space, sqlite3, database, &opened, case[0], case[1]);
+            }
+
+            const all_pages = try countPages(&opened, "SELECT pad FROM g NOT INDEXED ORDER BY s");
+            try testing.expect(all_pages > 2000);
+            // Without a `LIMIT`, an index is read from one end to the other if it has all that is needed. Otherwise, sorting needs fewer pages.
+            try testing.expect(try countPages(&opened, "SELECT s, id FROM g ORDER BY s DESC") < all_pages / 2);
+            try expectFewPages(arena, space, sqlite3, database, &opened, all_pages / 20, "SELECT s, id FROM g WHERE s > '00097000' ORDER BY s DESC");
+            for ([_][]const u8{
+                "SELECT pad FROM g ORDER BY s",
+                "SELECT pad FROM g ORDER BY s LIMIT -1",
+                "SELECT id, pad FROM g ORDER BY k, id LIMIT 90000",
+            }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(all_pages, try countPages(&opened, sql));
+            }
+            const unchanged = [_][]const u8{
+                // Nothing of these is in the order of an index.
+                "SELECT pad FROM g NOT INDEXED ORDER BY s LIMIT 3",
+                "SELECT pad FROM g ORDER BY s COLLATE nocase LIMIT 3",
+                "SELECT pad FROM g ORDER BY k, id DESC LIMIT 3",
+                "SELECT pad FROM g ORDER BY k NULLS LAST, id LIMIT 3",
+                "SELECT pad FROM g ORDER BY +s LIMIT 3",
+                "SELECT max(s) FROM g NOT INDEXED",
+                "SELECT max(+s) FROM g",
+                "SELECT max(s), min(s) FROM g",
+                "SELECT max(s COLLATE nocase) FROM g",
+            };
+            for (unchanged) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(all_pages, try countPages(&opened, sql));
+            }
+            try testing.expect(try compare(arena, space, sqlite3, database, opened.db, &unchanged, .same) > unchanged.len);
+            // The rows with the value that is looked for are found as before.
+            const found = "SELECT pad FROM g WHERE k = 42 ORDER BY k, id";
+            try testing.expectEqual(try countPages(&opened, "SELECT pad FROM g WHERE k = 42"), try countPages(&opened, found));
+
+            // Each item of a long value has an overflow page, but the rows have none. Only for a few of them, that does not matter.
+            const long_pages = try countPages(&opened, "SELECT s FROM long NOT INDEXED ORDER BY s");
+            try expectFewPages(arena, space, sqlite3, database, &opened, long_pages + long_pages / 4, "SELECT s FROM long ORDER BY s");
+            try expectFewPages(arena, space, sqlite3, database, &opened, 2 * 20 + depth, "SELECT id, s FROM long ORDER BY s LIMIT 20");
+
+            // If no row is found for a long time, the table is read from its start after all.
+            for ([_][]const u8{
+                "SELECT id FROM g WHERE pad = 'nope' ORDER BY s LIMIT 3",
+                "SELECT id FROM g WHERE pad LIKE '%0099999' ORDER BY s DESC LIMIT 1",
+                "SELECT max(s) FROM g WHERE pad LIKE '%0001234'",
+            }) |sql| {
+                try testing.expect(try countPages(&opened, sql) > all_pages);
+                try expectFewPages(arena, space, sqlite3, database, &opened, all_pages + all_pages / 4, sql);
+            }
+        }
+    }.run);
+}
+
+test "query: the order of an index is never the reason to refuse a statement or to refuse it for another reason" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The index of `deep` has more levels than the table, because only a few of its items fit on an interior page.
+            try create(arena, space, sqlite3, "kept-order.db",
+                \\PRAGMA page_size = 512;
+                \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, s TEXT, pad);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO g SELECT i, i % 100, printf('%08d', i * 7 % 2000), zeroblob(50) FROM n;
+                \\CREATE INDEX gk ON g(k);
+                \\CREATE INDEX gs ON g(s);
+                \\CREATE TABLE deep(id INTEGER PRIMARY KEY, a TEXT, b);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO deep SELECT i, printf('%090d', i * 7 % 200), i FROM n;
+                \\CREATE INDEX da ON deep(a);
+                \\CREATE TABLE few(id INTEGER PRIMARY KEY, a, b);
+                \\INSERT INTO few VALUES (1, 5, 1), (2, 4, 2), (3, 3, -9223372036854775807 - 1), (4, 2, 'xx'), (5, 1, 5);
+                \\CREATE INDEX fa ON few(a);
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "kept-order.db");
+            defer opened.deinit();
+
+            // The rows that are not read add nothing to what a statement can hold. Each of these holds more than the others add.
+            var retried: usize = 0;
+            for ([_][]const u8{
+                "SELECT id, {long} || s FROM g ORDER BY s LIMIT 12 OFFSET 3",
+                "SELECT id, {long} || s FROM g WHERE k = 5 ORDER BY k, id LIMIT 12",
+                "SELECT DISTINCT s, {long} || s FROM g ORDER BY s DESC LIMIT 15 OFFSET 2",
+                "SELECT id, {long} || s FROM g WHERE k = 7 ORDER BY k, id DESC LIMIT 12 OFFSET 3",
+                "SELECT id, {long} || s FROM g WHERE k > 98 ORDER BY k DESC, id DESC LIMIT 15",
+                "SELECT DISTINCT k, id, {long} || id FROM g WHERE k IN (5, 50) ORDER BY k, id LIMIT 14",
+                "SELECT s, {long} || s || id FROM g WHERE {long} || s > 'x' ORDER BY s LIMIT 2",
+            }) |form| {
+                const sql = try std.mem.replaceOwned(u8, arena, form, "{long}", "'" ++ @as([4000]u8, @splat('y')) ++ "'");
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const without = try std.mem.replaceOwned(u8, arena, sql, " FROM g", " FROM g NOT INDEXED");
+                const few_pages = try countPages(&opened, sql);
+                try testing.expect(few_pages < try countPages(&opened, without));
+                for ([_]usize{ 1024, 4096, 16 * 1024, 32 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
+                    errdefer std.debug.print("max_held: {d}\n", .{max_held});
+                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    defer db.close();
+                    const expected = try answer(arena, db, without);
+                    const outcome = try answer(arena, db, sql);
+                    // With fewer rows to hold, more can be answered, but never less.
+                    if (expected.refusal == null) {
+                        try testing.expectEqual(null, outcome.refusal);
+                        try testing.expectEqualDeep(expected.rows, outcome.rows);
+                        retried += @intFromBool(try countPagesOf(&opened, sql, .{ .max_held = max_held }) > few_pages);
+                    } else if (outcome.refusal) |err| try testing.expectEqual(expected.refusal.?, err);
+                }
+            }
+            errdefer std.debug.print("retried: {d}\n", .{retried});
+            try testing.expect(retried > 5);
+
+            // The cache has room for the table, but at first not for the index, or not for both.
+            var seen_full = false;
+            var seen_few = false;
+            for (2..12) |cache_pages| for ([_][]const u8{ "SELECT id, b FROM deep{s} ORDER BY a LIMIT 3", "SELECT a FROM deep{s} ORDER BY a DESC", "SELECT max(a), b FROM deep{s}", "SELECT min(a) FROM deep{s}" }) |form| {
+                errdefer std.debug.print("cache: {d}, sql: {s}\n", .{ cache_pages, form });
+                const sql = try std.mem.replaceOwned(u8, arena, form, "{s}", "");
+                const without = try std.mem.replaceOwned(u8, arena, form, "{s}", " NOT INDEXED");
+                const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = cache_pages });
+                defer db.close();
+                const expected = try answer(arena, db, without);
+                const outcome = try answer(arena, db, sql);
+                try testing.expectEqual(expected.refusal, outcome.refusal);
+                try testing.expectEqualDeep(expected.rows, outcome.rows);
+                if (expected.refusal != null) continue;
+                const pages = try countPagesOf(&opened, sql, .{ .cache_pages = cache_pages });
+                if (pages < try countPagesOf(&opened, without, .{ .cache_pages = cache_pages })) seen_few = true else seen_full = true;
+            };
+            try testing.expect(seen_full and seen_few);
+
+            // The first row that is refused is another one in the order of the index, but the reason is that of the table.
+            for ([_]struct { []const u8, ?Error }{
+                .{ "SELECT id, abs(b) FROM few ORDER BY a LIMIT 4", error.IntegerOverflow },
+                .{ "SELECT id FROM few WHERE CASE WHEN id = 4 THEN 'a' LIKE 'a' ESCAPE b ELSE abs(b) END ORDER BY a LIMIT 4", error.IntegerOverflow },
+                .{ "SELECT max(a) FROM few WHERE CASE WHEN id = 4 THEN abs(-9223372036854775807 - id + 3) WHEN id = 1 THEN 'a' LIKE 'a' ESCAPE 'xx' END", error.InvalidEscape },
+                .{ "SELECT id FROM few WHERE a > abs(-9223372036854775807 - 1) ORDER BY a LIMIT 1", error.IntegerOverflow },
+                .{ "SELECT id FROM few ORDER BY a LIMIT 'x'", error.DatatypeMismatch },
+                // No row gets to the value.
+                .{ "SELECT id FROM few WHERE a > 9 AND a < abs(-9223372036854775807 - 1) ORDER BY a LIMIT 1", null },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[0]});
+                const outcome = try answer(arena, opened.db, case[0]);
+                const expected = try answer(arena, opened.db, try std.mem.replaceOwned(u8, arena, case[0], " FROM few", " FROM few NOT INDEXED"));
+                try testing.expectEqual(case[1], outcome.refusal);
+                try testing.expectEqual(case[1], expected.refusal);
+                try testing.expectEqual(0, outcome.rows.len);
+                try testing.expectEqual(0, expected.rows.len);
+            }
+            // Nobody notices what is wrong with a row that is not needed.
+            try expectIds(arena, opened.db, &.{ 5, 4 }, "SELECT id, abs(b) FROM few ORDER BY a LIMIT 2");
+            try expectIds(arena, opened.db, &.{ 2, 1 }, "SELECT id, abs(b) FROM few ORDER BY a LIMIT 2 OFFSET 3");
+
+            // Once all rows are found, the pages are free for other statements.
+            const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .cache_pages = 12 });
+            defer db.close();
+            var open: [4]azito.query.Rows = undefined;
+            for (&open, [_][]const u8{ "SELECT id, b FROM deep ORDER BY a LIMIT 3", "SELECT max(a), b FROM deep", "SELECT a FROM deep ORDER BY a LIMIT 9", "SELECT id, b FROM deep ORDER BY a DESC LIMIT 2" }) |*rows, sql| {
+                rows.* = try db.query(sql);
+                try testing.expect(try rows.next() != null);
+            }
+            defer for (&open) |*rows| rows.deinit();
+            try expectIds(arena, db, &.{200}, "SELECT id, b FROM deep ORDER BY a LIMIT 1");
+        }
+    }.run);
+}
+
+test "query: in the order of an index, an item without a row is corrupt if the row is needed" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // The indexes of `t` and `k` are changed into those of tables that have more rows.
+            try create(arena, space, sqlite3, "missing-order.db", schema_tests.allow_schema_changes ++
+                \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+                \\INSERT INTO t(id, a) VALUES (1, 'v'), (2, 'w'), (5, 'y');
+                \\CREATE INDEX ta ON t(a);
+                \\CREATE TABLE other(id INTEGER PRIMARY KEY, a);
+                \\INSERT INTO other VALUES (1, 'v'), (2, 'w'), (3, 'x'), (5, 'y');
+                \\CREATE INDEX oa ON other(a);
+                \\CREATE TABLE k(id TEXT PRIMARY KEY, a, b) WITHOUT ROWID;
+                \\INSERT INTO k(id, a) SELECT id, a FROM t;
+                \\CREATE INDEX ka ON k(a);
+                \\CREATE TABLE more(id TEXT PRIMARY KEY, a) WITHOUT ROWID;
+                \\INSERT INTO more SELECT id, a FROM other;
+                \\CREATE INDEX ma ON more(a);
+                \\UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'oa') WHERE name = 'ta';
+                \\UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'ma') WHERE name = 'ka';
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "missing-order.db");
+            defer opened.deinit();
+            for ([_]struct { []const u8, usize, ?Error }{
+                .{ "SELECT id, b FROM {t} ORDER BY a LIMIT 2", 2, null },
+                .{ "SELECT id, b FROM {t} ORDER BY a LIMIT 3", 0, error.Corrupt },
+                .{ "SELECT id, b FROM {t} ORDER BY a DESC LIMIT 2", 0, error.Corrupt },
+                .{ "SELECT max(a), b FROM {t} WHERE a < 'y'", 0, error.Corrupt },
+                // The row is not needed.
+                .{ "SELECT id, b FROM {t} ORDER BY a LIMIT 1 OFFSET 3", 1, null },
+                .{ "SELECT id, a FROM {t} ORDER BY a", 4, null },
+                .{ "SELECT max(a) FROM {t} WHERE a < 'y'", 1, null },
+            }) |case| for ([_][]const u8{ "t", "k" }) |table| {
+                const sql = try std.mem.replaceOwned(u8, arena, case[0], "{t}", table);
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                const outcome = try answer(arena, opened.db, sql);
+                try testing.expectEqual(case[2], outcome.refusal);
+                try testing.expectEqual(case[1], outcome.rows.len);
+            };
+        }
+    }.run);
+}
+
 const distinct_tables =
     \\CREATE TABLE t(id INTEGER PRIMARY KEY, n, c TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, f REAL);
     \\INSERT INTO t VALUES (1, 1, 'b', 'a', 1), (2, 1.0, 'Abc', 'a  ', 2), (3, NULL, NULL, 'A', 1), (4, NULL, 'abc', NULL, -0.0), (5, 2, 'ABC ', 'a ', 0);

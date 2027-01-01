@@ -36,7 +36,7 @@ pub const Sorter = struct {
 
     const Heap = std.PriorityQueue(Row, []const Term, orderReversed);
 
-    /// `terms` has one item for each key, and must stay valid until `deinit`.
+    /// `terms` has one item for each key, and must stay valid until `deinit`. Without any, the rows come back in the order in which they are added, and nothing is compared.
     pub fn init(gpa: Allocator, terms: []const Term, limit: ?usize) Sorter {
         return .{ .gpa = gpa, .limit = limit, .rows = .initContext(terms) };
     }
@@ -57,6 +57,11 @@ pub const Sorter = struct {
         return orderKeys(self.rows.context, keys, last.values) == .lt;
     }
 
+    /// Whether there are as many rows as the limit. Without terms, `accepts` allows no other row then.
+    pub fn isFull(self: *const Sorter) bool {
+        return if (self.limit) |limit| self.rows.count() >= limit else false;
+    }
+
     /// Copies a row that `accepts` allows. If there are as many rows as the limit already, the last one is dropped.
     pub fn add(self: *Sorter, keys: []const Value, columns: []const Value) Allocator.Error!void {
         // Before the copy, so that there is never one row more than the limit.
@@ -69,6 +74,7 @@ pub const Sorter = struct {
 
     /// Puts the rows in order. After this, only `next` and `deinit` can be called.
     pub fn finish(self: *Sorter) void {
+        if (self.rows.context.len == 0) return;
         std.mem.sortUnstable(Row, self.rows.items, self.rows.context, struct {
             fn isBefore(terms: []const Term, a: Row, b: Row) bool {
                 return orderRows(terms, a, b) == .lt;
@@ -84,6 +90,8 @@ pub const Sorter = struct {
     }
 
     fn orderReversed(terms: []const Term, a: Row, b: Row) Order {
+        // A heap does not move a row that is equal to the one above it, so each stays where it was added.
+        if (terms.len == 0) return .eq;
         return orderRows(terms, b, a);
     }
 };
@@ -145,11 +153,14 @@ pub fn orderKeys(terms: []const Term, a: []const Value, b: []const Value) Order 
     return .eq;
 }
 
-/// Sorts rows that have a key for each term and their number as the only column, and checks the numbers.
+/// Sorts rows that have a key for each term and their number as the only column, and checks the numbers. `keys` can have more values than there are terms.
 fn expectSorted(expected: []const i64, terms: []const Term, limit: ?usize, keys: []const []const Value) !void {
     var sorter: Sorter = .init(testing.allocator, terms, limit);
     defer sorter.deinit();
-    for (keys, 0..) |one, i| if (sorter.accepts(one)) try sorter.add(one, &.{.{ .integer = @intCast(i) }});
+    for (keys, 0..) |values, i| {
+        const one = values[0..terms.len];
+        if (sorter.accepts(one)) try sorter.add(one, &.{.{ .integer = @intCast(i) }});
+    }
     sorter.finish();
     for (expected) |number| try testing.expectEqualDeep(@as(?[]const Value, &.{.{ .integer = number }}), sorter.next());
     for (0..2) |_| try testing.expectEqual(null, sorter.next());
@@ -157,6 +168,8 @@ fn expectSorted(expected: []const i64, terms: []const Term, limit: ?usize, keys:
 
 test "sort: values are in the order of sqlite3, and NULL goes where it is told" {
     const keys = [_][]const Value{ &.{.{ .blob = "" }}, &.{.null}, &.{.{ .text = "a" }}, &.{.{ .integer = 2 }}, &.{.{ .text = "B" }}, &.{.{ .real = 1.5 }}, &.{.{ .real = std.math.nan(f64) }} };
+    try expectSorted(&.{ 0, 1, 2, 3, 4, 5, 6 }, &.{}, null, &keys);
+    try expectSorted(&.{ 0, 1, 2, 3 }, &.{}, 4, &keys);
     try expectSorted(&.{ 1, 6, 5, 3, 4, 2, 0 }, &.{.{}}, null, &keys);
     try expectSorted(&.{ 5, 3, 4, 2, 0, 1, 6 }, &.{.{ .nulls = .last }}, null, &keys);
     try expectSorted(&.{ 0, 2, 4, 3, 5, 1, 6 }, &.{.{ .is_descending = true, .nulls = .last }}, null, &keys);

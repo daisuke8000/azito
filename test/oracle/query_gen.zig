@@ -43,7 +43,8 @@
 //! The statements whose conditions sqlite3 and azito can use an index for are made on their own too, by `generateIndexed`. Their tables have rowids, a
 //! `UNIQUE` constraint or index, other indexes, and only a few different values, so that many rows have the same ones. The order of the rows does not matter in
 //! these, or an `ORDER BY` leaves only one. `generateRanges` makes such statements with a `<`, `<=`, `>`, `>=`, or `BETWEEN` in each of them.
-//! `generateKeyed` makes both kinds for `WITHOUT ROWID` tables, and their conditions can be about the primary key too.
+//! `generateKeyed` makes both kinds for `WITHOUT ROWID` tables, and their conditions can be about the primary key too. Some of all these have an `ORDER BY`
+//! that starts with the terms of an index, or with the reverse of them.
 //!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
@@ -196,11 +197,18 @@ const IndexedTable = struct {
     name: []const u8,
     /// Without `pad`.
     columns: []const []const u8,
-    /// The columns of each index, in order.
-    keys: []const []const []const u8,
+    keys: []const Key,
     /// The columns of the primary key if the table is `WITHOUT ROWID`. Then `keys` has them too.
     primary_key: ?[]const []const u8,
     literals: []const []const u8,
+
+    /// What an index is sorted by.
+    const Key = struct {
+        /// In order.
+        columns: []const []const u8,
+        /// The terms of an `ORDER BY` in the order of the items, and in the reverse of it.
+        terms: [2][]const u8,
+    };
 };
 
 const Table = struct {
@@ -506,14 +514,14 @@ const Builder = struct {
     fn indexedTable(self: *Builder, out: *Io.Writer, number: usize, stored_by: StoredBy) !IndexedTable {
         const name = try self.format("t{d}", .{number});
         const columns: []const []const u8 = (&[_][]const u8{ "a", "b", "c", "d" })[0 .. 3 + self.below(2)];
-        var keys: std.ArrayList([]const []const u8) = .empty;
+        var keys: std.ArrayList(IndexedTable.Key) = .empty;
         try out.print("CREATE TABLE {s}({s}", .{ name, if (stored_by == .rowid) self.pick(&.{ "", "id INTEGER PRIMARY KEY, " }) else "" });
         for (columns) |column| {
             try out.print("{s} {s}{s}", .{ column, self.pick(&types), self.pick(&collations) });
             // Without rowids, a table with such a column would have few rows.
             if (stored_by == .rowid and self.chance(1, 8)) {
                 try out.writeAll(" UNIQUE");
-                try keys.append(self.arena, try self.arena.dupe([]const u8, &.{column}));
+                try keys.append(self.arena, .{ .columns = try self.arena.dupe([]const u8, &.{column}), .terms = .{ column, try self.format("{s} DESC", .{column}) } });
             }
             try out.writeAll(", ");
         }
@@ -527,10 +535,11 @@ const Builder = struct {
         if (stored_by == .primary_key) {
             try out.writeAll(", PRIMARY KEY(");
             // With only a few columns, there are few rows, because no two can have the same values.
-            primary_key = try self.indexedColumns(out, columns, if (self.chance(1, 5)) 1 else 3);
+            const key = try self.indexedColumns(out, columns, if (self.chance(1, 5)) 1 else 3);
+            primary_key = key.columns;
             try out.writeAll(")");
             // About half of the statements are about the primary key.
-            try keys.appendNTimes(self.arena, primary_key.?, 1 + keys.items.len + self.below(3));
+            try keys.appendNTimes(self.arena, key, 1 + keys.items.len + self.below(3));
         }
         try out.print("){s};\n", .{if (stored_by == .rowid) "" else " WITHOUT ROWID"});
         // Most of them come before all rows. A unique one leaves out a row whose values are there already.
@@ -559,15 +568,20 @@ const Builder = struct {
         return .{ .name = name, .columns = columns, .keys = keys.items, .primary_key = primary_key, .literals = literals.items };
     }
 
-    /// Writes the terms of an index, and returns their columns.
-    fn indexedColumns(self: *Builder, out: *Io.Writer, columns: []const []const u8, min_count: usize) ![]const []const u8 {
+    /// Writes the terms of an index, and returns what it is sorted by.
+    fn indexedColumns(self: *Builder, out: *Io.Writer, columns: []const []const u8, min_count: usize) !IndexedTable.Key {
         const key = try self.arena.alloc([]const u8, min_count + self.below(columns.len - min_count + 1));
         const first = self.below(columns.len);
+        var terms: [2]Io.Writer.Allocating = @splat(.init(self.arena));
         for (key, 0..) |*column, i| {
             column.* = columns[(first + i) % columns.len];
-            try out.print("{s}{s}{s}{s}", .{ if (i == 0) "" else ", ", column.*, if (self.chance(1, 6)) self.pick(&collations) else "", self.pick(&.{ "", "", " DESC" }) });
+            const before = if (i == 0) "" else ", ";
+            const collation = if (self.chance(1, 6)) self.pick(&collations) else "";
+            const direction = self.pick(&.{ "", "", " DESC" });
+            try out.print("{s}{s}{s}{s}", .{ before, column.*, collation, direction });
+            for (&terms, [_][]const u8{ direction, if (direction.len == 0) " DESC" else "" }) |*one, written| try one.writer.print("{s}{s}{s}{s}", .{ before, column.*, collation, written });
         }
-        return key;
+        return .{ .columns = key, .terms = .{ terms[0].written(), terms[1].written() } };
     }
 
     /// Writes rows with only a few different values in each column. Adds these to `literals`. There are about 50 rows for each of `tries`.
@@ -595,7 +609,8 @@ const Builder = struct {
         self.expressions.trouble = .none;
         self.expressions.can_fail = false;
         var conditions: std.ArrayList([]const u8) = .empty;
-        const key = from.keys[self.below(from.keys.len)];
+        const index = from.keys[self.below(from.keys.len)];
+        const key = index.columns;
         const used = key[0 .. 1 + self.below(key.len)];
         const settled = if (has_range) used[0 .. used.len - 1] else used;
         for (settled) |column| try conditions.append(self.arena, try self.indexedCondition(column, from.literals));
@@ -613,11 +628,14 @@ const Builder = struct {
             try conditions.append(self.arena, other.written());
         }
         self.random.shuffle([]const u8, conditions.items);
-        const where = try std.mem.join(self.arena, " AND ", conditions.items);
+        const all_conditions = try std.mem.join(self.arena, " AND ", conditions.items);
 
-        if (from.primary_key) |primary_key| return self.keyedQuery(from, primary_key, key, where);
+        // An index can also give the rows in the order of an `ORDER BY`, with conditions or without them.
+        const order = if (self.chance(1, 3)) index.terms[self.below(2)] else null;
+        const where = if (order != null and !has_range and self.chance(1, 3)) "1" else all_conditions;
+        if (from.primary_key) |primary_key| return self.keyedQuery(from, primary_key, key, where, order);
         const column = self.pick(from.columns);
-        const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
+        const kind: enum { rows, ordered, all_rows, groups } = if (order != null) .ordered else switch (self.below(8)) {
             0, 1, 2 => .rows,
             3, 4, 5 => .ordered,
             6 => .all_rows,
@@ -635,7 +653,7 @@ const Builder = struct {
         switch (kind) {
             .rows, .all_rows => {},
             .ordered => {
-                if (self.chance(1, 3)) try rest.writer.print(" ORDER BY {s}{s}, rowid{s}", .{ column, self.pick(&directions), self.pick(&directions) }) else try rest.writer.print(" ORDER BY rowid{s}", .{self.pick(&directions)});
+                if (order) |terms| try rest.writer.print(" ORDER BY {s}, rowid{s}", .{ terms, self.pick(&directions) }) else if (self.chance(1, 3)) try rest.writer.print(" ORDER BY {s}{s}, rowid{s}", .{ column, self.pick(&directions), self.pick(&directions) }) else try rest.writer.print(" ORDER BY rowid{s}", .{self.pick(&directions)});
                 has_limit = self.chance(1, 2);
                 if (has_limit) try self.limit(&rest.writer, false);
             },
@@ -655,15 +673,15 @@ const Builder = struct {
     }
 
     /// Makes a statement with the condition `where` on a `WITHOUT ROWID` table. Nothing in it depends on the order of the rows, or on which of several equal
-    /// values is given. `key` has the columns of an index, which can have all that is needed.
-    fn keyedQuery(self: *Builder, from: *const IndexedTable, primary_key: []const []const u8, key: []const []const u8, where: []const u8) !Query {
+    /// values is given. `key` has the columns of an index, which can have all that is needed. If there are `terms`, they are the first ones of an `ORDER BY`.
+    fn keyedQuery(self: *Builder, from: *const IndexedTable, primary_key: []const []const u8, key: []const []const u8, where: []const u8, terms: ?[]const u8) !Query {
         const column = self.pick(from.columns);
-        const result, const rest: []const u8, const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
+        const result, const rest: []const u8, const kind: enum { rows, ordered, all_rows, groups } = switch (if (terms != null) 3 else self.below(8)) {
             0, 1, 2 => .{ if (self.chance(1, 3)) try std.mem.join(self.arena, ", ", key) else self.pick(&.{ "*", "a, pad", "typeof(b), c", "a || b", "pad, a, b, c" }), "", .rows },
             3, 4, 5 => ordered: {
                 var order: Io.Writer.Allocating = .init(self.arena);
                 try order.writer.writeAll(" ORDER BY ");
-                if (self.chance(1, 2)) try order.writer.print("{s}{s}, ", .{ column, self.pick(&directions) });
+                if (terms) |first| try order.writer.print("{s}, ", .{first}) else if (self.chance(1, 2)) try order.writer.print("{s}{s}, ", .{ column, self.pick(&directions) });
                 // Two rows can have the same key with the collation of the column, if another one is written in the `PRIMARY KEY`.
                 for (primary_key, 0..) |one, i| try order.writer.print("{s}{s} COLLATE binary{s}", .{ if (i == 0) "" else ", ", one, self.pick(&directions) });
                 if (self.chance(1, 2)) try self.limit(&order.writer, false);
