@@ -38,10 +38,10 @@ carol	1	25
   - [ ] Subqueries, `UNION`, and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Files whose text is UTF-16
-  - [x] Finding rows with an index, or the primary key of a `WITHOUT ROWID` table, for `=`, `IS`, `IN`, and ranges on one table
+  - [x] Finding rows with an index, or the primary key of a `WITHOUT ROWID` table, for `=`, `IS`, `IN`, and ranges
   - [x] Reading only the index if it has every column that is needed
   - [x] Reading an index in its order for `ORDER BY`, `min`, and `max`, on one table
-  - [ ] Finding rows with an index, for joins
+  - [x] Finding rows with an index for joins, except beside a `RIGHT JOIN` or `FULL JOIN`
 - [ ] Writes
 - [ ] Crash safety
 - [ ] Faster than SQLite
@@ -69,7 +69,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. With an `ORDER BY` and a `LIMIT`, only the rows that are needed are read if an index has that order. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it, so put the one first of which the conditions keep the fewest rows. If a condition compares the rowid of a later table with a value of an earlier one, as in `ON orders.customer = customers.id` with an `INTEGER PRIMARY KEY`, only that one row is read.
+`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. With an `ORDER BY` and a `LIMIT`, only the rows that are needed are read if an index has that order. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it, so put the one first of which the conditions keep the fewest rows. If a condition compares the rowid or an indexed column of a later table with a value of an earlier one, as in `ON orders.customer = customers.id`, only the rows with that value are read.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");

@@ -46,6 +46,8 @@
 //! `generateKeyed` makes both kinds for `WITHOUT ROWID` tables, and their conditions can be about the primary key too. Some of all these have an `ORDER BY`
 //! that starts with the terms of an index, or with the reverse of them.
 //!
+//! `generateIndexedJoins` joins two or three such tables, of both kinds. Each join has a condition that compares a column of an index with a value of a table before.
+//!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
 //! together with the mistakes in its `ON`, and it can take a `FULL JOIN` for a `LEFT JOIN`. So if there is a mistake in the `ON` of an outer join, a
@@ -71,6 +73,9 @@ pub const range_count = 60;
 
 /// How many statements with conditions on the primary key or an index of a `WITHOUT ROWID` table each seed has.
 pub const keyed_count = 60;
+
+/// How many statements that join tables by indexed columns each seed has.
+pub const indexed_join_count = 30;
 
 /// How many statements on several tables each seed has.
 pub const join_count = 60;
@@ -165,6 +170,27 @@ pub fn generateRanges(arena: Allocator, seed: u64) !Script {
 /// Like `generateIndexed` and `generateRanges`, but the tables are `WITHOUT ROWID`, and the conditions are about their primary keys or about an index.
 pub fn generateKeyed(arena: Allocator, seed: u64) !Script {
     return generateForIndexes(arena, seed, keyed_count, .primary_key, .both);
+}
+
+/// Like `generateIndexed`, but the statements join two or three tables, which can be `WITHOUT ROWID`.
+pub fn generateIndexedJoins(arena: Allocator, seed: u64) !Script {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var builder: Builder = .{
+        .arena = arena,
+        .random = prng.random(),
+        .expressions = .{ .arena = arena, .random = prng.random() },
+        // Without an index, each row of one table is compared with each of another one.
+        .more_indexed_rows = 10,
+    };
+    var setup: Io.Writer.Allocating = .init(arena);
+    try setup.writer.writeAll("PRAGMA page_size = 512;\nBEGIN;\n");
+    var tables: [3]IndexedTable = undefined;
+    for (&tables, 1..) |*table, number| table.* = try builder.indexedTable(&setup.writer, number, if (builder.chance(1, 3)) .primary_key else .rowid);
+    try setup.writer.writeAll("COMMIT;\n");
+
+    const queries = try arena.alloc(Query, indexed_join_count);
+    for (queries) |*query| query.* = try builder.indexedJoin(&tables);
+    return .{ .setup = setup.written(), .queries = queries };
 }
 
 /// What a table is stored by.
@@ -303,6 +329,8 @@ const Builder = struct {
     max_rows: usize = 30,
     /// Most rowids are not larger.
     max_rowid: i64 = 40,
+    /// How much the number of rows that `indexedRows` tries to add can differ.
+    more_indexed_rows: usize = 60,
 
     /// Writes the SQL that makes one table with its rows and indexes.
     fn table(self: *Builder, out: *Io.Writer, number: usize) !Table {
@@ -584,14 +612,14 @@ const Builder = struct {
         return .{ .columns = key, .terms = .{ terms[0].written(), terms[1].written() } };
     }
 
-    /// Writes rows with only a few different values in each column. Adds these to `literals`. There are about 50 rows for each of `tries`.
+    /// Writes rows with only a few different values in each column. Adds these to `literals`. There are at least 20 rows for each of `tries`.
     fn indexedRows(self: *Builder, out: *Io.Writer, name: []const u8, columns: []const []const u8, tries: usize, literals: ?*std.ArrayList([]const u8)) !void {
         var pool: [7]Value = undefined;
         for (&pool) |*value| {
             value.* = self.cell();
             if (literals) |list| try list.append(self.arena, try self.literal(value.*));
         }
-        for (0..tries * (20 + self.below(60))) |_| {
+        for (0..tries * (20 + self.below(self.more_indexed_rows))) |_| {
             try out.print("INSERT OR IGNORE INTO {s}(", .{name});
             for (columns) |column| try out.print("{s}, ", .{column});
             try out.writeAll("pad) VALUES (");
@@ -701,6 +729,165 @@ const Builder = struct {
             .has_aggregate = kind == .all_rows,
             .is_grouped = kind == .groups,
         };
+    }
+
+    /// Makes a statement that joins two or three of `tables`, and each one after the first by the first columns of one of its indexes. Nothing in it depends on the order of the rows, or on which
+    /// of several equal values is given.
+    fn indexedJoin(self: *Builder, tables: []const IndexedTable) !Query {
+        self.expressions.trouble = .none;
+        self.expressions.can_fail = false;
+        const aliases = [_][]const u8{ "x", "y", "z" };
+        const joined = try self.arena.alloc(IndexedTable, if (self.chance(1, 4)) 3 else 2);
+        // All of the statement after the `SELECT`, for azito with and without indexes. Without rowids, a `NOT INDEXED` leaves the primary key.
+        var with: Io.Writer.Allocating = .init(self.arena);
+        var without: Io.Writer.Allocating = .init(self.arena);
+        var where: [2]std.ArrayList([]const u8) = @splat(.empty);
+        var names: std.ArrayList([]const u8) = .empty;
+        var keys: std.ArrayList([]const u8) = .empty;
+        var order: std.ArrayList([]const u8) = .empty;
+        var has_left_join = false;
+        for (joined, aliases[0..joined.len], 0..) |*one, alias, i| {
+            const chosen = &tables[self.below(tables.len)];
+            one.* = try self.qualified(chosen, alias);
+            const earlier = names.items;
+            try names.appendSlice(self.arena, one.columns);
+            self.expressions.columns = names.items;
+
+            var conditions: std.ArrayList([]const u8) = .empty;
+            const key = one.keys[self.below(one.keys.len)].columns;
+            try keys.appendSlice(self.arena, key);
+            if (i == 0) {
+                if (self.chance(1, 3)) try conditions.append(self.arena, try self.indexedCondition(key[0], one.literals));
+            } else {
+                const used = key[0 .. 1 + self.below(key.len)];
+                // So that there are not too many rows, at least one column is compared with one of a table before.
+                const first = self.below(used.len);
+                for (used, 0..) |column, at| try conditions.append(self.arena, if (at == first or self.chance(1, 2))
+                    try self.joinedCondition(column, earlier)
+                else if (at == used.len - 1 and self.chance(1, 2))
+                    try self.rangeCondition(column, one)
+                else
+                    try self.indexedCondition(column, one.literals));
+            }
+            while (self.chance(1, 4)) {
+                var other: Io.Writer.Allocating = .init(self.arena);
+                if (one.primary_key == null and self.chance(1, 3))
+                    try other.writer.print("{s}.rowid {s} {d}", .{ alias, self.pick(&.{ ">", ">=", "<", "<=" }), self.below(40) })
+                else
+                    try self.condition(&other.writer, one.columns, one.literals);
+                try conditions.append(self.arena, other.written());
+            }
+            self.random.shuffle([]const u8, conditions.items);
+
+            const is_left = i > 0 and self.chance(1, 3);
+            has_left_join = has_left_join or is_left;
+            const kind_of_join = if (i == 0) "" else if (is_left) " LEFT JOIN " else self.pick(&.{ " JOIN ", " CROSS JOIN " });
+            try with.writer.print("{s}{s} {s}", .{ kind_of_join, one.name, alias });
+            try without.writer.print("{s}{s} {s} NOT INDEXED", .{ kind_of_join, one.name, alias });
+            if (conditions.items.len > 0) {
+                const all = try std.mem.join(self.arena, " AND ", conditions.items);
+                const hidden = if (one.primary_key == null) all else try self.format("(({s}) OR 0)", .{all});
+                if (i > 0 and (is_left or self.chance(1, 2))) {
+                    try with.writer.print(" ON {s}", .{all});
+                    try without.writer.print(" ON {s}", .{hidden});
+                } else for (&where, [_][]const u8{ all, hidden }) |*list, text| try list.append(self.arena, text);
+            }
+            // This says nothing about which rows match in a `LEFT JOIN`, but it can leave out the row of NULLs.
+            if (is_left and self.chance(1, 3)) {
+                const other = if (self.chance(1, 2)) try self.joinedCondition(self.pick(one.columns), earlier) else try self.indexedCondition(self.pick(one.columns), one.literals);
+                const kept = if (self.chance(1, 2)) other else try self.format("({s} OR {s} IS NULL)", .{ other, self.pick(one.columns) });
+                for (&where) |*list| try list.append(self.arena, kept);
+            }
+            if (one.primary_key) |primary_key| {
+                for (primary_key) |column| try order.append(self.arena, try self.format("{s} COLLATE binary", .{column}));
+            } else try order.append(self.arena, try self.format("{s}.rowid", .{alias}));
+        }
+        for ([_]*Io.Writer.Allocating{ &with, &without }, &where) |out, *list| {
+            if (list.items.len > 0) try out.writer.print(" WHERE {s}", .{try std.mem.join(self.arena, " AND ", list.items)});
+        }
+
+        const last = &joined[joined.len - 1];
+        const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
+            0, 1, 2 => .rows,
+            3, 4, 5 => .ordered,
+            6 => .all_rows,
+            else => .groups,
+        };
+        const column = self.pick(names.items);
+        const result = switch (kind) {
+            // The indexes can have all that is needed for the first of these.
+            .rows, .ordered => switch (self.below(3)) {
+                0 => try std.mem.join(self.arena, ", ", keys.items),
+                1 => try std.mem.join(self.arena, ", ", names.items),
+                else => try self.format("{s}, {s}, z.pad", .{ joined[0].columns[0], column }),
+            },
+            .all_rows => try self.format("count(*), count({s}), count(DISTINCT typeof({s}))", .{ column, self.pick(last.columns) }),
+            .groups => try self.format("typeof({s}), count(*)", .{column}),
+        };
+        const columns = try std.mem.replaceOwned(u8, self.arena, result, "z.pad", try self.format("{s}.pad", .{aliases[joined.len - 1]}));
+        var rest: Io.Writer.Allocating = .init(self.arena);
+        switch (kind) {
+            .rows, .all_rows => {},
+            .ordered => {
+                try rest.writer.writeAll(" ORDER BY ");
+                if (self.chance(1, 2)) try rest.writer.print("{s}{s}, ", .{ self.pick(names.items), self.pick(&directions) });
+                const direction = self.pick(&.{ "", "", " DESC" });
+                for (order.items, 0..) |term, i| try rest.writer.print("{s}{s}{s}", .{ if (i == 0) "" else ", ", term, direction });
+                if (self.chance(1, 2)) try self.limit(&rest.writer, false);
+            },
+            .groups => try rest.writer.print(" GROUP BY typeof({s}) ORDER BY 1", .{column}),
+        }
+        return .{
+            .sql = try self.format("SELECT {s} FROM {s}{s}", .{ columns, with.written(), rest.written() }),
+            .without_index = try self.format("SELECT {s} FROM {s}{s}", .{ columns, without.written(), rest.written() }),
+            .column_count = 1 + std.mem.count(u8, columns, ","),
+            .has_limit = std.mem.find(u8, rest.written(), " LIMIT ") != null,
+            .is_ordered = kind == .ordered or kind == .groups,
+            .has_aggregate = kind == .all_rows,
+            .is_grouped = kind == .groups,
+            .table_count = joined.len,
+            .has_left_join = has_left_join,
+        };
+    }
+
+    /// The same table with `alias` before the name of each column.
+    fn qualified(self: *Builder, from: *const IndexedTable, alias: []const u8) !IndexedTable {
+        const keys = try self.arena.alloc(IndexedTable.Key, from.keys.len);
+        for (keys, from.keys) |*to, *key| to.* = .{ .columns = try self.qualifiedNames(key.columns, alias), .terms = key.terms };
+        return .{
+            .name = from.name,
+            .columns = try self.qualifiedNames(from.columns, alias),
+            .keys = keys,
+            .primary_key = if (from.primary_key) |columns| try self.qualifiedNames(columns, alias) else null,
+            .literals = from.literals,
+        };
+    }
+
+    fn qualifiedNames(self: *Builder, columns: []const []const u8, alias: []const u8) ![]const []const u8 {
+        const names = try self.arena.alloc([]const u8, columns.len);
+        for (names, columns) |*name, column| name.* = try self.format("{s}.{s}", .{ alias, column });
+        return names;
+    }
+
+    /// Writes a condition that compares `column` with a value of a table before, one of whose columns is in `earlier`. Most can be looked up in an index, and the others show if azito takes one that
+    /// cannot.
+    fn joinedCondition(self: *Builder, column: []const u8, earlier: []const []const u8) ![]const u8 {
+        const name = switch (self.below(20)) {
+            0, 1 => try self.format("{s} COLLATE {s}", .{ column, self.pick(&.{ "nocase", "rtrim", "binary" }) }),
+            2 => try self.format("+{s}", .{column}),
+            else => column,
+        };
+        const other = self.pick(earlier);
+        const value = switch (self.below(14)) {
+            0 => try self.format("CAST({s} AS {s})", .{ other, self.pick(&.{ "INT", "TEXT", "REAL", "NUMERIC", "BLOB" }) }),
+            1 => try self.format("({s} || '')", .{other}),
+            2 => try self.format("({s} + 0)", .{other}),
+            3 => try self.format("{s} COLLATE {s}", .{ other, self.pick(&.{ "nocase", "rtrim", "binary" }) }),
+            4 => try self.format("coalesce({s}, {s})", .{ other, self.pick(earlier) }),
+            else => other,
+        };
+        const operator = self.pick(&.{ "=", "=", "=", "IS" });
+        return if (self.chance(1, 2)) self.format("{s} {s} {s}", .{ name, operator, value }) else self.format("{s} {s} {s}", .{ value, operator, name });
     }
 
     /// Writes a condition that compares `column` with constants. Most can be looked up in an index, and the others show if azito takes one that cannot.
@@ -1480,6 +1667,24 @@ test "query_gen: a seed always makes the same statements for ranges, and each ha
         try testing.expectEqualStrings(query.sql, try std.mem.replaceOwned(u8, arena, query.without_index.?, " NOT INDEXED", ""));
         try testing.expect(std.mem.findAny(u8, query.sql, "<>") != null or std.mem.find(u8, query.sql, "BETWEEN") != null);
     }
+}
+
+test "query_gen: a seed always makes the same joins by indexes, of both kinds of tables" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var hidden: usize = 0;
+    for (0..4) |seed| {
+        const first = try generateIndexedJoins(arena, seed);
+        try testing.expectEqualDeep(first, try generateIndexedJoins(arena, seed));
+        try testing.expectEqual(indexed_join_count, first.queries.len);
+        for (first.queries) |query| {
+            const without = query.without_index.?;
+            try testing.expectEqual(query.table_count, std.mem.count(u8, without, " NOT INDEXED"));
+            hidden += @intFromBool(std.mem.find(u8, without, " OR 0)") != null);
+        }
+    }
+    try testing.expect(hidden > 0 and hidden < 4 * indexed_join_count);
 }
 
 test "query_gen: a seed always makes the same statements for WITHOUT ROWID tables, and some have a NOT INDEXED" {
