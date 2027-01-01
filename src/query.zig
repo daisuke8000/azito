@@ -1,4 +1,4 @@
-//! Runs `SELECT` statements on one table, or on no table, and gives the rows one by one with the
+//! Runs `SELECT` statements on any number of tables, or on no table, and gives the rows one by one with the
 //! answers of sqlite3 3.55. `Database.query` and `Database.prepare` start here.
 //!
 //! `scan.zig` finds the rows for which the `WHERE` is true. What is made of them, which is the groups, the `DISTINCT`, the
@@ -12,11 +12,16 @@
 //! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
+//! With several tables, each row is made of one row of each table. All rows of the second table are read for each row of the first one, and so
+//! on. The conditions of an `ON` count as part of the `WHERE`, after those that are written there, and each one is computed as soon as all the
+//! tables that it needs are at a row. So nothing of a later table is read if the conditions leave out every row of the earlier ones.
+//!
 //! For an `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
 //! `LIMIT`, only as many rows as that and the `OFFSET` let through are held at a time, and the columns
 //! are not computed for a row that is already known not to be one of them. If the first term is the
 //! rowid, nothing is sorted: the table is read in that order, or from its last row to its first. The
-//! other terms do not matter then, because no two rows have the same rowid.
+//! other terms do not matter then, because no two rows have the same rowid. With several tables, the second term has to be the rowid of the
+//! second table, and so on.
 //!
 //! For a `DISTINCT`, the columns of every row are computed, and those of each different row are kept in memory.
 //! Two rows are the same if all their values are, each compared as an `ORDER BY` of that column does. The first
@@ -29,10 +34,10 @@
 //!
 //! With an aggregate function in a column, there is one row for all rows that the conditions keep, even if there are
 //! none. All of the functions are computed, also those of the `ORDER BY`, which changes nothing else, and those of a
-//! row that the `OFFSET` skips. The columns of the table that are outside of these functions have the values of one
+//! row that the `OFFSET` skips. The columns of the tables that are outside of these functions have the values of one
 //! row, or NULL if there is none. That is the first row, or if there is a `min` or `max`, the first one that has its
-//! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. If the only function is the
-//! `min` or `max` of the rowid, only the first or the last row is read, unless there is a `HAVING` or the conditions list
+//! result, or the last row if that is NULL. Of several, the last `min` or `max` counts. If there is one table and the only function is the
+//! `min` or `max` of its rowid, only the first or the last row is read, unless there is a `HAVING` or the conditions list
 //! the rowids, as in `rowid IN (1, 9)`.
 //!
 //! With a `GROUP BY`, there is such a row for each group of rows that are the same in all its terms, each compared as an
@@ -40,11 +45,11 @@
 //! kept in memory, but not its rows. The groups come in the order of the terms, or if the `ORDER BY` has as many terms, in
 //! its directions, so nothing more is sorted if it has the same terms. A `DISTINCT`, an `ORDER BY`, and a `LIMIT` see the
 //! groups as they see rows without a `GROUP BY`. A mistake in the argument of a function is noticed only when its group is
-//! needed. If a term is the rowid, each row is a group of its own. Then nothing is kept, and only one row more than needed
+//! needed. If there is one table and a term is its rowid, each row is a group of its own. Then nothing is kept, and only one row more than needed
 //! is read.
 //!
 //! If a column of the result is a term of the `GROUP BY` too, it has the value of the first row of the group, also beside a
-//! `min` or `max`, unless it is only the name of a column of the table.
+//! `min` or `max`, unless it is only the name of a column of a table.
 //!
 //! A `HAVING` is computed for each group. But those of its conditions that only compare terms of the `GROUP BY` count as part
 //! of the `WHERE`, so they leave out rows before there are groups. `having.zig` tells which ones these are.
@@ -54,7 +59,7 @@
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: more than one table, `INDEXED BY`, tables that `Database.table` refuses so, files
+//! These are refused with `error.Unsupported`: `LEFT`, `RIGHT`, `FULL`, and `NATURAL JOIN`, `USING`, `INDEXED BY`, tables that `Database.table` refuses so, files
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
@@ -63,9 +68,10 @@
 //! the aggregate functions are the ones that sqlite3 has by default. If the values that are computed for one row and
 //! everything that is kept in memory from one row to the next take more than `Database.Options.max_held` together, the statement is
 //! refused with `error.TooBig`, where sqlite3 has a limit only for each value alone. What is read from the table adds to that limit,
-//! so the rows of a large table can still be sorted and grouped.
+//! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
+//! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in six ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in seven ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -90,6 +96,8 @@
 //!   other. Then it computes the values of each side, even if no row needs them, and those of the conditions beside
 //!   the `OR` only for the rows that it finds. Here the values in the `OR` are computed only for a row that needs
 //!   them.
+//! * Without a `CROSS JOIN`, sqlite3 can read the tables in another order than the written one. So the order of the rows can be another one, with
+//!   all that depends on it, and a condition can be computed for rows for which it is not computed here, or the other way round.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
@@ -200,13 +208,18 @@ pub const Plan = struct {
         const query = try arena.create(resolve.Query);
         query.* = try resolve.resolve(arena, select, entries);
         // The names in the statement are known here, so a mistake in them is found first.
-        if (query.tables.len > 1) return error.Unsupported;
-        const source_table = if (query.tables.len == 1) &query.tables[0] else null;
-        const definition = if (source_table) |table| table.definition else null;
-        if (source_table) |table| {
+        const definitions = try arena.alloc(*const Definition, query.tables.len);
+        for (definitions, query.tables) |*definition, *table| {
+            definition.* = table.definition;
             if (table.definition.hasGenerated()) return error.Unsupported;
             // sqlite3 refuses the statement if it cannot use the index, and that is not known here.
             if (table.index == .only) return error.Unsupported;
+            switch (table.join) {
+                .inner, .cross => {},
+                .left, .right, .full => return error.Unsupported,
+            }
+            // From a `USING` or a `NATURAL JOIN`.
+            if (table.condition == .equal) return error.Unsupported;
         }
 
         const is_grouped = query.group_by.len > 0;
@@ -214,20 +227,21 @@ pub const Plan = struct {
             if (column.has_aggregate) break true;
         } else false;
 
-        var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables };
+        var preparer: evaluate.Preparer = .{ .arena = arena, .definitions = definitions, .variables = variables };
         // For what is computed from a group.
         var aggregates: evaluate.Aggregates = .{ .arguments = &preparer };
-        var results: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = variables, .aggregates = &aggregates };
+        var results: evaluate.Preparer = .{ .arena = arena, .definitions = definitions, .variables = variables, .aggregates = &aggregates };
         const computed = if (is_aggregated) &results else &preparer;
         // For what is not computed. It can still have a mistake or an aggregate function, but no value is read for it.
         var unused = computed.*;
 
         var conditions: std.ArrayList(*const resolve.Expression) = .empty;
         if (query.where) |*where| try splitCondition(arena, &conditions, where);
+        for (query.ons) |on| try splitCondition(arena, &conditions, on);
         const having: ?*const resolve.Expression = if (query.having) |*all| having: {
             // Without a `GROUP BY`, sqlite3 leaves even a constant where it is.
             if (!is_grouped) break :having all;
-            const divided = try having_conditions.divide(arena, all, try binaryTerms(arena, query.group_by, &unused), definition);
+            const divided = try having_conditions.divide(arena, all, try binaryTerms(arena, query.group_by, &unused), definitions);
             for (divided.moved) |condition| try splitCondition(arena, &conditions, condition);
             break :having divided.rest;
         } else null;
@@ -257,12 +271,12 @@ pub const Plan = struct {
         const distinct_value_count = preparer.columns.items.len;
 
         const order_by = query.order_by;
-        const starts_with_rowid = !is_aggregated and order_by.len > 0 and rowid_range.isRowid(&order_by[0].expression);
+        const has_table_order = !is_aggregated and hasTableOrder(query);
         const is_sorted = order_by.len > 0 and if (grouping) |*one|
             !one.is_ordered
         else
             // Without a table, or with only one group, there is only one row.
-            !is_aggregated and source_table != null and !starts_with_rowid;
+            !is_aggregated and query.tables.len > 0 and !has_table_order;
         const keys = try arena.alloc(Expression, order_by.len);
         const key_terms = try arena.alloc(sort.Term, order_by.len);
         for (keys, key_terms, order_by) |*key, *term, *resolved| {
@@ -278,22 +292,26 @@ pub const Plan = struct {
         const aggregation: ?Aggregation = if (is_aggregated) aggregation: {
             const prepared = if (having) |condition| try results.prepare(condition) else null;
             if (aggregates.refusal) |err| return err;
-            break :aggregation try .init(arena, aggregates.calls.items, &results, &preparer, group_value_count, grouping, prepared, prepared_conditions.searches);
+            break :aggregation try .init(arena, aggregates.calls.items, &results, &preparer, group_value_count, grouping, prepared, if (prepared_conditions.by_table.len > 0) prepared_conditions.by_table[0].searches else &.{});
         } else null;
         const limit: ?Limit = if (query.limit) |*limit| .{
             .count = try preparer.prepare(&limit.count),
             .offset = if (limit.offset) |*offset| try preparer.prepare(offset) else null,
         } else null;
 
-        const is_backward = if (aggregation) |*one| one.is_backward else starts_with_rowid and order_by[0].is_descending;
+        const source_tables = try arena.alloc(scan.Plan.Table, query.tables.len);
+        for (source_tables, query.tables, 0..) |*source_table, *table, i| source_table.* = .{
+            .entry = table.entry,
+            .is_backward = if (aggregation) |*one| one.is_backward else has_table_order and i < order_by.len and order_by[i].is_descending,
+        };
 
         const sources = preparer.columns.items;
-        const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definition, sources, distinct_value_count, key_value_count);
+        const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
-        const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definition, sources, column_start, column_end);
+        const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end, .columns);
         return .{
             .arena = arena_state,
-            .source = .init(if (source_table) |table| table.entry else null, prepared_conditions, is_backward, sources.len),
+            .source = .init(source_tables, prepared_conditions, sources.len),
             .keys = if (is_sorted) keys else &.{},
             .key_terms = if (is_sorted) key_terms else &.{},
             .columns = columns,
@@ -314,6 +332,14 @@ pub const Plan = struct {
     /// Whether something of a row is still needed after the next one was read.
     pub fn keepsRows(self: *const Plan) bool {
         return self.keys.len > 0 or self.distinct_collations != null or self.aggregation != null;
+    }
+
+    /// Whether the rows are in the order of the `ORDER BY` if each table is read in the order of its rowids, or its reverse. That is so if
+    /// the first term is the rowid of the first table, the second one that of the second table, and so on.
+    fn hasTableOrder(query: *const resolve.Query) bool {
+        const count = @min(query.order_by.len, query.tables.len);
+        for (query.order_by[0..count], 0..) |*term, table| if (!rowid_range.isRowid(&term.expression, table)) return false;
+        return count > 0;
     }
 
     /// Adds the conditions between the outer `AND`s to `conditions`. sqlite3 looks through a `COLLATE`
@@ -357,7 +383,7 @@ const Grouping = struct {
     collations: []const Collation,
     /// The order of the groups.
     terms: []const sort.Term,
-    /// Whether one of `keys` is the rowid. Then each row is a group of its own, and they are given in the order of the table.
+    /// Whether there is one table and one of `keys` is its rowid. Then each row is a group of its own, and they are given in the order of the table.
     has_rowid: bool,
     /// Whether the order of the groups is that of the `ORDER BY`.
     is_ordered: bool,
@@ -381,17 +407,17 @@ const Grouping = struct {
             // The directions count even if the terms are others.
             const is_descending = has_directions and query.order_by[i].is_descending;
             term.* = .{ .collation = prepared.collation, .is_descending = is_descending, .nulls = if (is_descending) .last else .first };
-            has_rowid = has_rowid or rowid_range.isRowid(resolved);
+            has_rowid = has_rowid or (query.tables.len == 1 and rowid_range.isRowid(resolved, 0));
             if (has_same_terms) {
                 const other = &query.order_by[i];
                 has_same_terms = other.nulls == term.nulls and resolve.isSame(resolved, &other.expression);
             }
         }
         // The order of the table is that of the `ORDER BY` only if the rowid comes first.
-        const is_ordered = has_same_terms and (!has_rowid or rowid_range.isRowid(&query.group_by[0]));
+        const is_ordered = has_same_terms and (!has_rowid or rowid_range.isRowid(&query.group_by[0], 0));
         return .{
             .keys = keys,
-            .needs = try .init(arena, rows.definition, rows.columns.items, first_place, rows.columns.items.len),
+            .needs = try .init(arena, rows.definitions, rows.columns.items, first_place, rows.columns.items.len, .group_terms),
             .collations = collations,
             .terms = terms,
             .has_rowid = has_rowid,
@@ -422,7 +448,7 @@ const Aggregation = struct {
 
     /// `results` has prepared everything that is computed from a group, and `rows` everything that is computed from a row. The
     /// values from `argument_start` on are those that only the arguments of `calls` need. `searches` is what the conditions say
-    /// about the rowid.
+    /// about the rowid of the first table.
     fn init(
         arena: Allocator,
         calls: []const evaluate.Aggregate,
@@ -433,13 +459,14 @@ const Aggregation = struct {
         having: ?Expression,
         searches: []const rowid_range.Search,
     ) Allocator.Error!Aggregation {
-        const is_extreme_rowid = grouping == null and having == null and calls.len == 1 and calls[0].function.isExtreme() and rowid_range.isRowid(&calls[0].resolved.arguments[0]);
+        const is_extreme_rowid = grouping == null and having == null and calls.len == 1 and calls[0].function.isExtreme() and
+            rows.definitions.len == 1 and rowid_range.isRowid(&calls[0].resolved.arguments[0], 0);
         return .{
             .grouping = grouping,
             .calls = calls,
-            .argument_needs = try .init(arena, rows.definition, rows.columns.items, argument_start, rows.columns.items.len),
+            .argument_needs = try .init(arena, rows.definitions, rows.columns.items, argument_start, rows.columns.items.len, .arguments),
             .sources = results.columns.items,
-            .row_needs = try .init(arena, rows.definition, results.columns.items, 0, results.columns.items.len),
+            .row_needs = try .init(arena, rows.definitions, results.columns.items, 0, results.columns.items.len, .group_values),
             .having = having,
             .is_backward = if (grouping) |*one| one.is_backward else is_extreme_rowid and calls[0].function == .max,
             .needs_one_row = is_extreme_rowid and !rowid_range.areListed(searches),
@@ -524,7 +551,7 @@ const Group = struct {
     /// Copies the values beside the functions, which were just read from a row into `values`, so that they stay after it.
     fn keepRow(self: *Group) Allocator.Error!void {
         _ = self.row_arena.reset(.{ .retain_with_limit = scan.retained_size });
-        for (self.aggregation.row_needs.stored) |stored| switch (self.values[stored.place]) {
+        for (self.aggregation.row_needs.by_table) |*needs| for (needs.stored) |stored| switch (self.values[stored.place]) {
             .text, .blob => |*content| content.* = try self.row_arena.allocator().dupe(u8, content.*),
             .null, .integer, .real => {},
         };
@@ -628,7 +655,7 @@ pub const Rows = struct {
     owns_statement: bool,
     /// That of `statement`.
     plan: *const Plan,
-    /// Gives the rows of the table for which the `WHERE` is true. Everything else here works on what it gives.
+    /// Gives the rows of the tables, joined, for which the `WHERE` is true. Everything else here works on what it gives.
     source: scan.Scan,
     /// Owns the values of the current row, and what was needed to compute them.
     memory: evaluate.Memory,
@@ -741,7 +768,7 @@ pub const Rows = struct {
         return null;
     }
 
-    /// Moves to the next row of the table for which the `WHERE` is true, or to the next group for which the `HAVING` is, and
+    /// Moves to the next row of the tables for which the `WHERE` is true, or to the next group for which the `HAVING` is, and
     /// returns the values that everything else is computed from. They are valid until this is called again.
     fn nextValues(self: *Rows) Error!?[]record.Value {
         if (self.groups == null) return self.source.next(&self.memory);
@@ -1048,7 +1075,7 @@ test "query: what is not supported and what is wrong is refused, and no lock is 
     defer db.close();
     for ([_]struct { Database.QueryError, []const []const u8 }{
         .{ error.Unsupported, &.{
-            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t, t AS u",                           "SELECT 1 FROM t JOIN u",
+            "SELECT count(*) FILTER (WHERE a) FROM t",      "SELECT count(a ORDER BY a) FROM t",        "SELECT 1 FROM t LEFT JOIN t AS u",                  "SELECT 1 FROM t JOIN u",
             "SELECT (SELECT 1)",                            "SELECT 1 UNION SELECT 2",                  "SELECT a FROM u",                                   "SELECT 1 FROM sqlite_schema",
             "INSERT INTO t VALUES (1)",                     "SELECT a -> 1 FROM t",                     "SELECT a FROM t WHERE @a",                          "SELECT json_group_array(a) FROM t",
             "SELECT json_group_array(a) FROM t GROUP BY a", "SELECT group_concat(a ORDER BY a) FROM t", "SELECT group_concat(a, 1) FILTER (WHERE a) FROM t", "SELECT count(*) OVER () FROM t",
@@ -1882,6 +1909,124 @@ test "query: running out of memory in a LIMIT or OFFSET is reported without a le
     try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08", "\x02\x09" } } }});
     defer fixture.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, readLimited, .{fixture.file});
+}
+
+test "query: joined tables give a row for each pair of rows that the conditions keep" {
+    var fixture: Fixture = undefined;
+    // 1, 2, and NULL, and then 2, 1, and 2.
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x01\x02", "\x02\x00" } } },
+        .{ .sql = "CREATE TABLE u(b)", .node = .{ .rows = &.{ "\x02\x01\x02", "\x02\x09", "\x02\x01\x02" } } },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const two: Value = .{ .integer = 2 };
+    const three: Value = .{ .integer = 3 };
+    // The order is that of the first table, and then that of the second one.
+    for ([_][]const u8{
+        "SELECT a, b, t.rowid FROM t, u WHERE a = b",        "SELECT a, b, t.rowid FROM t JOIN u ON a = b",                               "SELECT a, b, t.rowid FROM t INNER JOIN u ON b = a WHERE u.rowid",
+        "SELECT a, b, t.rowid FROM t CROSS JOIN u ON a = b", "SELECT t.a, b, t.rowid FROM t, u ON 1 JOIN t y ON y.rowid = 3 AND t.a = b",
+    }) |sql| try expectRows(&.{ &.{ one, one, one }, &.{ two, two, two }, &.{ two, two, two } }, db, sql);
+    // A condition can use a table that is joined later.
+    try expectRows(&.{&.{ one, three }}, db, "SELECT t.a, y.rowid FROM t JOIN u ON y.rowid = 3 AND t.a = b JOIN t y WHERE b = 1");
+    try expectRows(&.{&.{.{ .integer = 9 }}}, db, "SELECT count(*) FROM t, u");
+    try expectRows(&.{&.{.{ .integer = 0 }}}, db, "SELECT count(*) FROM t JOIN u ON 0");
+    try expectRows(&.{ &.{ two, two }, &.{ one, one } }, db, "SELECT a, count(*) FROM t, u WHERE a = b GROUP BY a ORDER BY a DESC");
+    try expectRows(&.{ &.{ one, one }, &.{ two, two } }, db, "SELECT DISTINCT a, b FROM t, u WHERE a = b");
+    try expectRows(&.{ &.{ two, three }, &.{ two, one } }, db, "SELECT t.rowid, u.rowid FROM t, u WHERE t.rowid < 3 AND b = 2 ORDER BY t.rowid DESC, u.rowid DESC LIMIT 2");
+    // The rowid of one table does not tell its rows apart from those with other rows of the second table.
+    try expectRows(&.{ &.{ one, three }, &.{ two, three } }, db, "SELECT t.rowid, count(*) FROM t, u WHERE t.rowid < 3 GROUP BY t.rowid");
+    try expectRows(&.{&.{ three, one }}, db, "SELECT max(t.rowid), u.rowid FROM t, u");
+}
+
+test "query: a later table is not read if the conditions leave out every row of the earlier ones" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } },
+        .{ .sql = "CREATE TABLE u(a)" },
+        .{ .sql = "CREATE TABLE v(a)", .node = .index_leaf },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // `u` has no rows, and `v` cannot be read.
+    for ([_][]const u8{
+        "SELECT * FROM t, v WHERE t.a > 1",            "SELECT * FROM t JOIN v ON t.a > 1",                    "SELECT * FROM t JOIN v ON t.a = v.a AND t.a > 1", "SELECT * FROM t CROSS JOIN v WHERE v.a = t.a AND t.a IS NULL",
+        "SELECT * FROM t, v WHERE t.rowid = 3",        "SELECT * FROM t, v WHERE t.a > 1 AND v.rowid = 1",     "SELECT * FROM u, v",                              "SELECT * FROM t, u, v",
+        "SELECT * FROM t JOIN v ON 0",                 "SELECT * FROM v, t WHERE 0.0",                         "SELECT * FROM t, t y, v WHERE t.a = y.a + 2",     "SELECT v.a FROM t, v WHERE t.a > 1 ORDER BY v.a",
+        "SELECT DISTINCT v.a FROM t, v WHERE t.a > 1", "SELECT count(*) FROM t, v WHERE t.a > 1 GROUP BY v.a", "SELECT * FROM t, v LIMIT 0",
+    }) |sql| try expectRows(&.{}, db, sql);
+    try expectRows(&.{&.{ .{ .integer = 0 }, .null }}, db, "SELECT count(*), max(v.a) FROM t, v WHERE t.a > 1");
+    // One row is enough to need the next table.
+    for ([_][]const u8{ "SELECT 1 FROM t, v", "SELECT 1 FROM t, v WHERE t.a = 0", "SELECT 1 FROM t JOIN v ON t.a = v.a", "SELECT 1 FROM v, t WHERE t.a > 1" }) |sql| try expectFailure(error.Corrupt, db, sql);
+}
+
+test "query: what a later table needs is computed or read only once there is a row before it" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a, d DEFAULT CURRENT_TIME)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08" } } },
+        .{ .sql = "CREATE TABLE u(a)" },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    // The value for the rowid is refused when it is computed.
+    try expectRows(&.{}, db, "SELECT 1 FROM u CROSS JOIN t WHERE t.rowid = " ++ failing);
+    try expectRows(&.{}, db, "SELECT 1 FROM t CROSS JOIN t y WHERE t.a > 1 AND y.rowid = " ++ failing);
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t CROSS JOIN t y WHERE y.rowid = " ++ failing);
+    // The value of `d` is not known. Without a row that the first condition keeps, it is not read.
+    try expectRows(&.{}, db, "SELECT 1 FROM t, t y WHERE t.a > 1 AND t.d = y.a");
+    try expectFailure(error.Unsupported, db, "SELECT 1 FROM t, t y WHERE t.a = 1 AND t.d = y.a");
+    // The rows are in the order of the two rowids already, so the ones after the `LIMIT` are not computed.
+    try expectRows(&.{&.{.{ .integer = 1 }}}, db, "SELECT CASE WHEN t.rowid = 2 AND y.rowid = 1 THEN 1 ELSE abs(-9223372036854775808 + 0 * y.a) END FROM t, t y ORDER BY t.rowid DESC, y.rowid LIMIT 1");
+}
+
+test "query: a few small tables cannot use up the memory when they are joined" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x08", "\x02\x00" } } }});
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{ .max_held = 64 * 1024 });
+    defer db.close();
+    // 3 to the power of 8 rows.
+    const from = " FROM t, t b, t c, t d, t e, t f, t g, t h";
+    try expectRows(&.{&.{.{ .integer = 6561 }}}, db, "SELECT count(*)" ++ from);
+    try expectRows(&.{&.{.null}}, db, "SELECT t.a" ++ from ++ " ORDER BY h.a, t.a LIMIT 1");
+    try expectFailure(error.TooBig, db, "SELECT t.a" ++ from ++ " ORDER BY h.a");
+}
+
+fn readJoined(gpa: Allocator, file: Storage) !void {
+    const db: *Database = try .open(gpa, file, .{});
+    defer db.close();
+    defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "SELECT t.s || u.s FROM t JOIN u ON t.s || '' < u.s COLLATE nocase WHERE u.rowid IN (1, 2)", &.{ "Ab", "AC" } },
+        .{ "SELECT t.s || u.s FROM t, u WHERE t.s <> 'x' ORDER BY u.s, t.s LIMIT 2", &.{ "AC", "cC" } },
+        .{ "SELECT group_concat(t.s, u.s) FROM t, u GROUP BY t.s", &.{ "ACAdA", "cCcdc" } },
+    }) |case| {
+        var rows = try db.query(case[0]);
+        defer rows.deinit();
+        for (case[1]) |text| try testing.expectEqualStrings(text, (try rows.next()).?[0].text.bytes);
+        try testing.expectEqual(null, try rows.next());
+    }
+}
+
+test "query: failed reads and running out of memory in a join are reported without a leak or a lock" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(s)", .node = .{ .rows = &.{ "\x02\x0fA", "\x02\x0fc" } } },
+        .{ .sql = "CREATE TABLE u(s)", .node = .{ .rows = &.{ "\x02\x0fb", "\x02\x0fC", "\x02\x0fd" } } },
+    });
+    defer fixture.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, readJoined, .{WatchedLock.wrap(fixture.file)});
+    // The header, page 1, and for the first statement the header again, page 2, and page 3.
+    for (1..6) |n| {
+        var fault: FaultStorage = .init(testing.allocator, .{ .n = n, .options = .{ .op = .read } });
+        const file = try fault.wrap(try fixture.mem.open());
+        defer file.close();
+        try testing.expectError(error.InputOutput, readJoined(testing.allocator, WatchedLock.wrap(file)));
+    }
 }
 
 const failure_sql = "SELECT s || r AS z, *, upper(s) FROM t WHERE 1 < '2' AND a AND z LIKE '%1.0' || ''";

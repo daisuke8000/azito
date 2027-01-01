@@ -1,8 +1,12 @@
-//! Gives the rows of a table for which the `WHERE` of a statement is true, one by one. `query.zig` makes the answer from them.
+//! Gives the rows for which the `WHERE` of a statement is true, one by one. `query.zig` makes the answer from them.
 //!
-//! This is the only place that knows where the rows come from: which table is read, in which direction, and which rowids are
+//! This is the only place that knows where the rows come from: which tables are read, in which direction, and which rowids are
 //! looked for. What is done with the rows sees each one only as a list of values. Those that the conditions need are there when
 //! the row is given. The others are read when `Scan.read` asks for them, so nothing is read for a row that is left out before.
+//!
+//! With several tables, a row is made of one row of each. The tables are read in the order in which they are written: for each row of the first
+//! one, all rows of the second one are read, and so on. A condition is computed as soon as all tables that it needs are at a row. If it is
+//! not true, the tables after these are not read for that row. So if no row of the first table is left, nothing of the others is read.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -32,151 +36,254 @@ const allowed_copies = 8;
 pub const Conditions = struct {
     /// Those to which no column matters. They are computed only once, before the first row.
     constant: []const Expression,
-    /// The others.
-    by_row: []const Expression,
-    /// What `by_row` say about the rowid. Empty if they do not limit it.
-    searches: []rowid_range.Search,
-    /// What `by_row` need.
-    needs: Needs,
+    /// The others, by the last table that each of them needs. One for each of `Plan.tables`.
+    by_table: []const OfTable,
+
+    /// The conditions that can be computed once a table and all tables before it are at a row.
+    pub const OfTable = struct {
+        by_row: []const Expression,
+        /// What `by_row` say about the rowid of this table. Empty if they do not limit it.
+        searches: []rowid_range.Search,
+        /// What `by_row` need from this table. What they need from the tables before it is in `needs` or `later_needs` of those.
+        needs: Needs,
+        /// What else is needed from this table once `by_row` are true: the values for the conditions of later tables, and those for
+        /// other parts of the statement that `constant` named first.
+        later_needs: Needs,
+    };
 
     /// `conditions` are those between the outer `AND`s of the `WHERE`. `rows` has prepared nothing before. Adds the values that
     /// they need to it.
     pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: []const *const resolve.Expression) evaluate.PrepareError!Conditions {
+        const Found = struct { by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty };
+        const found = try arena.alloc(Found, rows.definitions.len);
+        @memset(found, .{});
         var constant: std.ArrayList(Expression) = .empty;
-        var by_row: std.ArrayList(Expression) = .empty;
-        var searches: std.ArrayList(rowid_range.Search) = .empty;
+        // For each place, the first table whose conditions need the value. It is never one before the table that the value is from.
+        var first_tables: std.ArrayList(usize) = .empty;
+        var uses: std.ArrayList(usize) = .empty;
+        rows.uses = &uses;
+        defer rows.uses = null;
         for (conditions) |condition| {
+            uses.clearRetainingCapacity();
             const prepared = try rows.prepareCondition(condition);
+            const sources = rows.columns.items;
+            try first_tables.appendNTimes(arena, std.math.maxInt(usize), sources.len - first_tables.items.len);
             if (prepared.is_constant) {
                 try constant.append(arena, prepared.expression);
                 continue;
             }
-            try rowid_range.addSearches(arena, rows.definition, rows.variables, &searches, condition, by_row.items.len);
-            try by_row.append(arena, prepared.expression);
+            var table: usize = 0;
+            for (uses.items) |place| table = @max(table, sources[place].table().?);
+            for (uses.items) |place| first_tables.items[place] = @min(first_tables.items[place], table);
+            const of_table = &found[table];
+            try rowid_range.addSearches(arena, rows.definitions, rows.variables, table, &of_table.searches, condition, of_table.by_row.items.len);
+            try of_table.by_row.append(arena, prepared.expression);
         }
-        return .{
-            .constant = constant.items,
-            .by_row = by_row.items,
-            .searches = searches.items,
-            .needs = try .init(arena, rows.definition, rows.columns.items, 0, rows.columns.items.len),
-        };
+
+        const by_table = try arena.alloc(OfTable, found.len);
+        for (by_table, found, 0..) |*of_table, one, table| {
+            var places: std.ArrayList(usize) = .empty;
+            var later_places: std.ArrayList(usize) = .empty;
+            for (rows.columns.items, first_tables.items, 0..) |source, first_table, place| {
+                if (source.table() == table) try (if (first_table == table) &places else &later_places).append(arena, place);
+            }
+            of_table.* = .{
+                .by_row = one.by_row.items,
+                .searches = one.searches.items,
+                .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
+                .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
+            };
+        }
+        return .{ .constant = constant.items, .by_table = by_table };
     }
 };
 
 /// Which rows to give, and how to find them. It does not change while a `Scan` uses it.
 pub const Plan = struct {
-    /// null if there is no `FROM`.
-    table: ?*const Entry,
+    /// In the order of `Query.tables`. Empty if there is no `FROM`.
+    tables: []const Table,
     conditions: Conditions,
-    /// Whether the table is read from its last row to its first.
-    is_backward: bool,
     /// How many values all expressions of the statement need from a row.
     value_count: usize,
 
-    /// Sets when the values in `conditions.searches` are computed, which depends on the direction.
-    pub fn init(table: ?*const Entry, conditions: Conditions, is_backward: bool, value_count: usize) Plan {
-        rowid_range.setTimings(conditions.searches, is_backward);
-        return .{ .table = table, .conditions = conditions, .is_backward = is_backward, .value_count = value_count };
+    /// One of the tables that the rows are made of.
+    pub const Table = struct {
+        entry: *const Entry,
+        /// Whether the table is read from its last row to its first.
+        is_backward: bool,
+    };
+
+    /// Sets when the values in the searches of `conditions` are computed, which depends on the direction.
+    pub fn init(tables: []const Table, conditions: Conditions, value_count: usize) Plan {
+        for (tables, conditions.by_table) |*table, *of_table| rowid_range.setTimings(of_table.searches, table.is_backward);
+        return .{ .tables = tables, .conditions = conditions, .value_count = value_count };
     }
 };
 
 /// The errors of finding a row and computing its conditions.
 pub const Error = Cursor.Error || evaluate.Error;
 
-/// Gives the rows of a `Plan`. Call `start` once, and then `next` for each row. After an error, only `deinit` can be called.
+/// Gives the rows of a `Plan`. Call `addCursor` for each table, `start` once, and then `next` for each row. After an error, only
+/// `deinit` can be called.
 pub const Scan = struct {
     plan: *const Plan,
-    /// null if there is no `FROM`.
-    cursor: ?Cursor,
-    /// Whether something of a row is still needed after the next one was read. Then each row adds to what the statement can hold.
+    /// One for each of `Plan.tables`, once all were added.
+    cursors: std.ArrayList(Cursor),
+    /// One for each of `cursors`. They are there from `start` on.
+    levels: []Level = &.{},
+    /// Whether something of a row is still needed after the next one was read. Then what is read adds to what the statement can hold.
     keeps_rows: bool,
-    /// Owns `walk` and `conditions`.
+    /// Owns `cursors`, `levels`, and what they point to.
     arena: std.heap.ArenaAllocator,
     /// Whether the first row was asked for.
     is_started: bool = false,
-    /// Where the rows are, if the conditions limit the rowid. It is there from `start` on.
-    walk: ?Walk = null,
     /// Whether the conditions without a column leave out every row.
     has_no_rows: bool = false,
-    /// Those of `Conditions.by_row` that are not known to be true for all rows of `walk`.
-    conditions: []const Expression = &.{},
-    /// The reason to refuse the statement if `walk` finds a row.
-    first_row_error: ?evaluate.Error = null,
 
-    /// Takes `cursor`, which has not been moved yet and is on `plan.table`. Reads and computes nothing.
-    pub fn init(gpa: Allocator, plan: *const Plan, cursor: ?Cursor, keeps_rows: bool) Scan {
-        return .{ .plan = plan, .cursor = cursor, .keeps_rows = keeps_rows, .arena = .init(gpa) };
+    /// What is known of one table. It is read once for each row of the tables before it.
+    const Level = struct {
+        /// Whether `ranges`, `conditions`, and `first_row_error` are there.
+        is_prepared: bool = false,
+        /// Where the rows are, if the conditions limit the rowid.
+        ranges: ?[]const rowid_range.Range = null,
+        /// Those of `Conditions.OfTable.by_row` that are not known to be true for all rows of `ranges`.
+        conditions: []const Expression = &.{},
+        /// The reason to refuse the statement if there is a row in `ranges`.
+        first_row_error: ?evaluate.Error = null,
+        /// The way through `ranges`. It starts again each time the table is read.
+        walk: ?Walk = null,
+        /// Whether the cursor is at a row.
+        is_at_row: bool = false,
+        /// Which row of `ranges` the current one is, counting from 0. The file does not change while it is read, so each row has the same
+        /// number every time.
+        row_number: usize = 0,
+        /// For each row, by its number, what it added to what the statement can hold already. It does so only once for each purpose, whenever
+        /// that is. If it did so for each row of the other tables, a few small tables would be enough to use up the memory. The first table is
+        /// read only once, so there this has only the current row. Rows at the end that added nothing yet can be missing.
+        counted: std.ArrayList(Counted) = .empty,
+        /// Owns what was read from the current row while the tables after it are read. The last table does not need it for that.
+        memory: evaluate.Memory,
+        /// Those of this table and of the ones before it that the conditions need.
+        values: []const record.Value = &.{},
+    };
+
+    /// What a row was needed for. This takes one byte for each row of a table.
+    const Counted = std.EnumSet(Needs.Purpose);
+
+    /// Reads and computes nothing.
+    pub fn init(gpa: Allocator, plan: *const Plan, keeps_rows: bool) Allocator.Error!Scan {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const cursors: std.ArrayList(Cursor) = try .initCapacity(arena.allocator(), plan.tables.len);
+        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = arena };
     }
 
-    /// Frees the memory and the cursor.
+    /// Takes `cursor`, which has not been moved yet and is on the next one of `Plan.tables`.
+    pub fn addCursor(self: *Scan, cursor: Cursor) void {
+        self.cursors.appendAssumeCapacity(cursor);
+    }
+
+    /// Frees the memory and the cursors.
     pub fn deinit(self: *Scan) void {
-        if (self.cursor) |*cursor| cursor.deinit();
+        for (self.cursors.items) |*cursor| cursor.deinit();
+        for (self.levels) |*level| {
+            level.counted.deinit(level.memory.budget.gpa);
+            level.memory.deinit();
+        }
         self.arena.deinit();
         self.* = undefined;
     }
 
     /// Computes what does not depend on a row. No row is read.
     pub fn start(self: *Scan, memory: *evaluate.Memory) Error!void {
+        self.levels = try self.arena.allocator().alloc(Level, self.cursors.items.len);
+        for (self.levels) |*level| level.* = .{ .memory = .init(memory.budget) };
         self.has_no_rows = !try areTrue(memory, self.plan.conditions.constant, &.{});
-        if (!self.has_no_rows) try self.startWalk(memory);
+        // The values for the other tables are computed only if there is a row before them.
+        if (!self.has_no_rows and self.levels.len > 0) try self.prepare(0);
     }
 
     /// Moves to the next row for which the conditions are true. Returns room for all of its values, with those that the
     /// conditions need. `memory` owns them, and forgets the previous row.
     pub fn next(self: *Scan, memory: *evaluate.Memory) Error!?[]record.Value {
-        while (try self.advance()) if (try self.readConditions(memory)) |values| {
-            if (self.keeps_rows) memory.budget.allow(allowance_per_row);
-            return values;
-        };
-        return null;
+        const is_first = !self.is_started;
+        self.is_started = true;
+        if (self.has_no_rows) return null;
+        const values = if (self.levels.len > 0)
+            try self.nextJoined(memory, is_first) orelse return null
+        else if (is_first)
+            // Without a table, there is one row that has no values.
+            try self.startRow(memory)
+        else
+            return null;
+        if (self.keeps_rows) {
+            if (self.levels.len == 0) memory.budget.allow(allowance_per_row);
+            for (0..self.levels.len) |table| if (try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
+        }
+        return values;
     }
 
     /// Reads the values in `needs` from the current row to their places in `values`. They are valid until `memory` is reset
     /// or the next call of `next`. Without a table, this does nothing.
     ///
-    /// Every value that is read from the table comes through here, so that it adds to what the statement can hold before anything
+    /// Every value that is read from a table comes through here, so that it adds to what the statement can hold before anything
     /// copies it.
     pub fn read(self: *Scan, memory: *evaluate.Memory, needs: *const Needs, values: []record.Value) Cursor.Error!void {
-        const cursor = if (self.cursor) |*cursor| cursor else return;
-        try needs.read(memory.uncounted(), cursor, values);
-        if (!self.keeps_rows) return;
-        for (needs.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
-            .text, .blob => |content| allowed_copies *| content.len,
-            .null, .integer, .real => 0,
-        });
+        for (needs.by_table) |*of_table| {
+            try of_table.read(memory.uncounted(), &self.cursors.items[of_table.table], values);
+            if (!self.keeps_rows or !try self.countOnce(of_table.table, needs.purpose)) continue;
+            for (of_table.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
+                .text, .blob => |content| allowed_copies *| content.len,
+                .null, .integer, .real => 0,
+            });
+        }
     }
 
-    /// Computes which rowids the conditions let through, if they limit them.
-    fn startWalk(self: *Scan, memory: *evaluate.Memory) Error!void {
+    /// Whether the current row of the table with this index did not add to what the statement can hold for this purpose yet. From now on, it did.
+    fn countOnce(self: *Scan, table: usize, purpose: Needs.Purpose) Allocator.Error!bool {
+        const level = &self.levels[table];
+        const index = if (table == 0) 0 else level.row_number;
+        const counted = &level.counted;
+        if (index >= counted.items.len) try counted.appendNTimes(level.memory.budget.gpa, .empty, index + 1 - counted.items.len);
+        if (counted.items[index].contains(purpose)) return false;
+        counted.items[index].insert(purpose);
+        return true;
+    }
+
+    /// Computes which rowids the conditions let through in the table with this index, if they limit them.
+    fn prepare(self: *Scan, table: usize) Error!void {
+        const level = &self.levels[table];
+        const conditions = &self.plan.conditions.by_table[table];
+        const memory = &level.memory;
         const arena = memory.uncounted();
-        const plan = self.plan;
-        self.conditions = plan.conditions.by_row;
-        if (plan.conditions.searches.len == 0) return;
-        const is_decided = try arena.alloc(bool, plan.conditions.by_row.len);
+        level.is_prepared = true;
+        level.conditions = conditions.by_row;
+        if (conditions.searches.len == 0) return;
+        const is_decided = try arena.alloc(bool, conditions.by_row.len);
         @memset(is_decided, false);
-        for (plan.conditions.searches) |*search| is_decided[search.condition] = search.is_exact;
+        for (conditions.searches) |*search| is_decided[search.condition] = search.is_exact;
         const gpa = memory.budget.gpa;
         var ranges: []const rowid_range.Range = try gpa.dupe(rowid_range.Range, rowid_range.everything);
         defer gpa.free(ranges);
-        for (plan.conditions.searches) |*search| {
+        for (conditions.searches) |*search| {
             if (search.timing == .before_rows) try limitTo(gpa, &ranges, try search.set.ranges(gpa, memory));
         }
-        if (try rowid_range.knownValue(memory, plan.conditions.searches)) |known| {
+        if (try rowid_range.knownValue(memory, conditions.searches)) |known| {
             // These need no other value of the row.
-            const values = try arena.alloc(record.Value, plan.value_count);
-            values[plan.conditions.needs.rowid_place.?] = known.value;
-            for (plan.conditions.by_row, is_decided, 0..) |*condition, is_exact, i| {
+            const values = try arena.alloc(record.Value, self.plan.value_count);
+            values[conditions.needs.by_table[0].rowid_place.?] = known.value;
+            for (conditions.by_row, is_decided, 0..) |*condition, is_exact, i| {
                 if (i == known.condition or !is_exact or try evaluate.isTrue(memory, condition, values)) continue;
                 gpa.free(ranges);
                 ranges = &.{};
                 break;
             }
         }
-        for (plan.conditions.searches) |*search| {
+        for (conditions.searches) |*search| {
             if (search.timing != .at_first_row and search.timing != .with_rows) continue;
             const found = search.set.ranges(gpa, memory) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                if (search.timing == .at_first_row) self.first_row_error = err;
+                if (search.timing == .at_first_row) level.first_row_error = err;
                 // It is computed again for each row, as the other conditions are.
                 is_decided[search.condition] = false;
                 continue;
@@ -184,10 +291,10 @@ pub const Scan = struct {
             try limitTo(gpa, &ranges, found);
         }
         const kept = self.arena.allocator();
-        var conditions: std.ArrayList(Expression) = .empty;
-        for (plan.conditions.by_row, is_decided) |condition, is_known| if (!is_known) try conditions.append(kept, condition);
-        self.conditions = conditions.items;
-        self.walk = .{ .ranges = try kept.dupe(rowid_range.Range, ranges), .is_backward = plan.is_backward };
+        var undecided: std.ArrayList(Expression) = .empty;
+        for (conditions.by_row, is_decided) |condition, is_known| if (!is_known) try undecided.append(kept, condition);
+        level.conditions = undecided.items;
+        level.ranges = try kept.dupe(rowid_range.Range, ranges);
         // A list can be long, so do not hold what it took to compute it.
         memory.reset(.free_all);
     }
@@ -201,27 +308,64 @@ pub const Scan = struct {
         ranges.* = shared;
     }
 
-    /// Moves to the next row to read. Without a table, there is one row that has no values.
-    fn advance(self: *Scan) Error!bool {
-        const is_first = !self.is_started;
-        self.is_started = true;
-        if (self.has_no_rows) return false;
-        const cursor = if (self.cursor) |*cursor| cursor else return is_first;
-        if (self.walk) |*walk| {
-            if (!try walk.next(cursor)) return false;
-            return self.first_row_error orelse true;
+    /// Moves the last table to its next row for which the conditions are true. When it has no more, moves the one before it and starts again with
+    /// the last one, and so on.
+    fn nextJoined(self: *Scan, memory: *evaluate.Memory, is_first: bool) Error!?[]record.Value {
+        const last = self.levels.len - 1;
+        var table = if (is_first) 0 else last;
+        while (true) {
+            if (!try self.advance(table)) {
+                if (table == 0) return null;
+                table -= 1;
+                continue;
+            }
+            const values = try self.readConditions(table, if (table == last) memory else &self.levels[table].memory) orelse continue;
+            if (table == last) return values;
+            table += 1;
         }
-        if (self.plan.is_backward) return if (is_first) cursor.last() else cursor.previous();
-        return if (is_first) cursor.first() else cursor.next();
     }
 
-    /// Forgets the previous row. Returns room for the values of the current one, with those that the conditions
-    /// need. Returns null if a condition is not true.
-    fn readConditions(self: *Scan, memory: *evaluate.Memory) Error!?[]record.Value {
+    /// Moves the table with this index to its next row, or to its first one if it is at none. Returns false when there are no more rows, and
+    /// then it is at none.
+    fn advance(self: *Scan, table: usize) Error!bool {
+        const level = &self.levels[table];
+        if (!level.is_prepared) try self.prepare(table);
+        const cursor = &self.cursors.items[table];
+        const is_backward = self.plan.tables[table].is_backward;
+        const is_first = !level.is_at_row;
+        if (is_first) if (level.ranges) |ranges| {
+            level.walk = .{ .ranges = ranges, .is_backward = is_backward };
+        };
+        level.is_at_row = if (level.walk) |*walk|
+            try walk.next(cursor)
+        else if (is_backward)
+            try if (is_first) cursor.last() else cursor.previous()
+        else
+            try if (is_first) cursor.first() else cursor.next();
+        if (!level.is_at_row) return false;
+        level.row_number = if (is_first) 0 else level.row_number + 1;
+        if (table == 0) level.counted.clearRetainingCapacity();
+        return level.first_row_error orelse true;
+    }
+
+    /// Forgets what `memory` has of the previous row. Returns room for the values of the current one, with those of this table and of
+    /// the ones before it that the conditions need. Returns null if a condition of this table is not true.
+    fn readConditions(self: *Scan, table: usize, memory: *evaluate.Memory) Error!?[]record.Value {
+        const values = try self.startRow(memory);
+        if (table > 0) @memcpy(values, self.levels[table - 1].values);
+        const level = &self.levels[table];
+        const conditions = &self.plan.conditions.by_table[table];
+        try self.read(memory, &conditions.needs, values);
+        if (!try areTrue(memory, level.conditions, values)) return null;
+        try self.read(memory, &conditions.later_needs, values);
+        level.values = values;
+        return values;
+    }
+
+    /// Forgets the previous row, and returns room for the values of the next one.
+    fn startRow(self: *const Scan, memory: *evaluate.Memory) Allocator.Error![]record.Value {
         memory.reset(.{ .retain_with_limit = retained_size });
-        const values = try memory.uncounted().alloc(record.Value, self.plan.value_count);
-        try self.read(memory, &self.plan.conditions.needs, values);
-        return if (try areTrue(memory, self.conditions, values)) values else null;
+        return memory.uncounted().alloc(record.Value, self.plan.value_count);
     }
 
     /// Stops at the first condition that is not true.
@@ -234,13 +378,54 @@ pub const Scan = struct {
 /// Values that have to be read from a row before something can be computed. The place of a value is
 /// the one that `evaluate.Expression` knows it by.
 pub const Needs = struct {
+    /// Only the tables that something has to be read from.
+    by_table: []const TableNeeds,
+    purpose: Purpose,
+
+    /// Nothing has to be read.
+    pub const none: Needs = .{ .by_table = &.{}, .purpose = .row };
+
+    /// What the values are needed for. Each part of a statement that reads values of its own has another one, because a row can be needed for
+    /// one of them long before it is for the next.
+    pub const Purpose = enum {
+        /// Not for its values, but because the conditions keep it.
+        row,
+        conditions,
+        later_conditions,
+        keys,
+        columns,
+        group_terms,
+        arguments,
+        /// What is beside the aggregate functions.
+        group_values,
+    };
+
+    /// For the places from `start` to `end`. `sources` are those of all places.
+    pub fn init(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, start: usize, end: usize, purpose: Purpose) Allocator.Error!Needs {
+        const places = try arena.alloc(usize, end - start);
+        for (places, start..) |*place, number| place.* = number;
+        return ofPlaces(arena, definitions, sources, places, purpose);
+    }
+
+    /// For some of the places.
+    fn ofPlaces(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, places: []const usize, purpose: Purpose) Allocator.Error!Needs {
+        var by_table: std.ArrayList(TableNeeds) = .empty;
+        for (definitions, 0..) |definition, table| {
+            const found: TableNeeds = try .init(arena, table, definition, sources, places);
+            if (found.stored.len > 0 or found.rowid_place != null) try by_table.append(arena, found);
+        }
+        return .{ .by_table = by_table.items, .purpose = purpose };
+    }
+};
+
+/// What has to be read from the row of one table.
+const TableNeeds = struct {
+    /// The index in `Plan.tables`.
+    table: usize,
     /// In the order in which they are in the content of the row.
     stored: []const Stored,
     /// The place of the rowid, if it is needed.
     rowid_place: ?usize,
-
-    /// Nothing has to be read.
-    pub const none: Needs = .{ .stored = &.{}, .rowid_place = null };
 
     const Stored = struct {
         /// Which value of the content it is, counting from 0.
@@ -249,33 +434,37 @@ pub const Needs = struct {
         column: *const Column,
     };
 
-    /// For the places from `start` to `end`. `sources` are those of all places.
-    pub fn init(arena: Allocator, definition: ?*const Definition, sources: []const evaluate.Source, start: usize, end: usize) Allocator.Error!Needs {
+    /// Takes those of `places` whose source is the table with this index.
+    fn init(arena: Allocator, table: usize, definition: *const Definition, sources: []const evaluate.Source, places: []const usize) Allocator.Error!TableNeeds {
         var stored: std.ArrayList(Stored) = .empty;
         var rowid_place: ?usize = null;
-        for (sources[start..end], start..) |source, place| switch (source) {
-            .rowid => rowid_place = place,
-            .aggregate, .key => {}, // These are computed, not read.
-            .column => |index| try stored.append(arena, .{
-                // When the primary key of a `WITHOUT ROWID` table stores the same column twice, this is
-                // the first one. Only a generated column can be missing, and such a table was refused.
-                .position = std.mem.findScalar(usize, definition.?.record_columns, index).?,
-                .place = place,
-                .column = &definition.?.columns[index],
-            }),
-        };
+        for (places) |place| {
+            const source = sources[place];
+            if (source.table() != table) continue;
+            switch (source) {
+                .rowid => rowid_place = place,
+                .aggregate, .key => unreachable, // These are computed, not read.
+                .column => |column| try stored.append(arena, .{
+                    // When the primary key of a `WITHOUT ROWID` table stores the same column twice, this is
+                    // the first one. Only a generated column can be missing, and such a table was refused.
+                    .position = std.mem.findScalar(usize, definition.record_columns, column.index).?,
+                    .place = place,
+                    .column = &definition.columns[column.index],
+                }),
+            }
+        }
         std.mem.sortUnstable(Stored, stored.items, {}, struct {
             fn isBefore(_: void, a: Stored, b: Stored) bool {
                 return a.position < b.position;
             }
         }.isBefore);
-        return .{ .stored = stored.items, .rowid_place = rowid_place };
+        return .{ .table = table, .stored = stored.items, .rowid_place = rowid_place };
     }
 
     /// Reads the values from the current row of `cursor` to their places in `values`. They are valid
     /// until the cursor moves or `arena` is freed. Damage in a part of the row that is not needed is
     /// not noticed.
-    fn read(self: *const Needs, arena: Allocator, cursor: *const Cursor, values: []record.Value) Cursor.Error!void {
+    fn read(self: *const TableNeeds, arena: Allocator, cursor: *const Cursor, values: []record.Value) Cursor.Error!void {
         if (self.rowid_place) |place| values[place] = .{ .integer = cursor.rowid().? }; // Only tables with rowids have the name.
         if (self.stored.len == 0) return;
         const content = switch (cursor.tree) {

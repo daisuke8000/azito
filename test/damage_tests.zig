@@ -180,6 +180,7 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT \"{z}\", max(rowid) FROM \"{t}\"",
             "SELECT \"{z}\" FROM \"{t}\" WHERE rowid IN (1, 7, 40) OR rowid > 300",
             "SELECT rowid FROM \"{t}\" WHERE rowid BETWEEN 2 AND 300 ORDER BY rowid DESC",
+            "SELECT x.\"{z}\", y.\"{a}\" FROM \"{t}\" x JOIN \"{t}\" y ON x.\"{a}\" IS NOT y.\"{z}\" LIMIT 5",
         }) |form| {
             if (table.definition.without_rowid and std.mem.find(u8, form, "rowid") != null) continue;
             var sql: []const u8 = try gpa.dupe(u8, form);
@@ -936,6 +937,8 @@ const fixed_statements = [_][]const u8{
     "SELECT max(rowid), a || 'x' FROM t1 WHERE rowid < 9 || ''",
     "SELECT rowid, count(*), a || b FROM t1 GROUP BY rowid, a || 'x' LIMIT 2",
     "SELECT CASE a WHEN b || '' THEN 1 WHEN 2 THEN a || '1' ELSE coalesce(NULL, b, a) END, round(1.25, 1), quote(a), trim(b, a) FROM t1",
+    "SELECT x.a || y.b, y.k || 'x' FROM t1 x JOIN t1 y ON x.a || '' IS NOT y.b || 'x' WHERE x.b IS NOT 'x' || '' LIMIT 3",
+    "SELECT x.a || y.b FROM t1 x CROSS JOIN t1 y WHERE x.rowid IN (1, '2' || '', 3) AND y.rowid < 4 ORDER BY y.a || x.a, 1",
     "SELECT abs(-9223372036854775808 + 0 * k) FROM t1",
     "SELECT nope(a), \"no\"\"pe\" FROM t1",
     "SELECT a FROM t1 WHERE 'open",
@@ -1492,4 +1495,32 @@ fn runJoins() !void {
     const pairs = try nested(arena, " JOIN people USING (", "name,", 40_000, "name", "", ") FULL JOIN people");
     try bounded.expect(error.TooManyTables, try std.mem.concat(arena, u8, &.{ "SELECT 1", joins, " NATURAL FULL JOIN people" }));
     try bounded.expect(error.StatementTooLarge, try std.mem.concat(arena, u8, &.{ "SELECT 1", joins, pairs }));
+}
+
+test "damage: long joins are answered with a usual stack and limited memory" {
+    try withUsualStack(runLongJoins);
+}
+
+fn runLongJoins() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const two = "SELECT a.name FROM people a JOIN people b ON ";
+    // How many times a part is there, and what is around the part.
+    for ([_]struct { usize, []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        // As many tables as there can be.
+        .{ 63, "SELECT 1 FROM people", " JOIN people ON 0", "", "", "" },
+        .{ 63, "SELECT count(*) FROM people a", " JOIN people ON a.age > 1000", "", "", "" },
+        // Each condition needs both tables, and is computed for each pair of rows.
+        .{ 900, two ++ "1", " AND a.name || 'x' <> b.name", "", "", "" },
+        .{ 20_000, two ++ "a.name IN (", "b.name || 'x', ", "1", "", ")" },
+        .{ 900, two ++ "(a.age = 1", " OR b.age = a.age + 1", "", "", ")" },
+        .{ 20_000, two ++ "b.rowid IN (", "1, ", "2", "", ")" },
+    }) |case| {
+        const count, const head, const before, const middle, const after, const tail = case;
+        _ = arena_state.reset(.free_all);
+        try bounded.expect(null, try nested(arena_state.allocator(), head, before, count, middle, after, tail));
+    }
 }

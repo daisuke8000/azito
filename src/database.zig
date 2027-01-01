@@ -40,6 +40,7 @@ const read_start = @import("read_start.zig");
 const readStatement = @import("query.zig").read;
 const record = @import("record.zig");
 const Rows = @import("query.zig").Rows;
+const Scan = @import("scan.zig").Scan;
 const schema_reader = @import("schema.zig");
 const Select = @import("sql_select.zig").Select;
 const Storage = @import("storage.zig").Storage;
@@ -84,8 +85,8 @@ pub const Database = struct {
     pub const Options = struct {
         /// The maximum number of pages kept in memory. At least 1. A cursor that points to a row
         /// keeps as many pages borrowed as the tree is deep (20 at most), and one more while it
-        /// reads a large row. If there is not enough room, moving or reading gives
-        /// `error.CacheFull`.
+        /// reads a large row. A statement has a cursor for each table that it joins. If there is not
+        /// enough room, moving or reading gives `error.CacheFull`.
         cache_pages: usize = 256,
         /// The most bytes that the values of a running statement take at any one time, before it is refused with
         /// `error.TooBig`: those that are computed for a row, and those that an `ORDER BY`, `DISTINCT`, `GROUP BY`, or
@@ -257,7 +258,7 @@ pub const Database = struct {
         return .{ .database = self, .entry = entry, .definition = definition, .schema_count = self.schemas.items.len };
     }
 
-    /// Starts the only statement in `sql`, which is a `SELECT` on one table or on none. `query.zig`
+    /// Starts the only statement in `sql`, which is a `SELECT` on any number of tables. `query.zig`
     /// tells what is not supported. `sql` is UTF-8 and is not needed after this. Call `Rows.deinit`
     /// when done with the rows. Until then, the lock is held as by a cursor. The list of tables and
     /// their content are as of this call, and if another connection is rewriting the file, this
@@ -419,14 +420,16 @@ pub const Statement = struct {
             self.plan = plan;
             self.schema_count = database.schemas.items.len;
         }
-        const cursor = if (self.plan.source.table) |entry| (try database.choose(entry)).startCursor() else null;
+        var source: Scan = try .init(gpa, &self.plan.source, self.plan.keepsRows());
+        errdefer source.deinit();
+        for (self.plan.source.tables) |*from| source.addCursor((try database.choose(from.entry)).startCursor());
         self.is_running = true;
         self.budget = .{ .gpa = gpa, .max = database.max_held };
         return .{
             .statement = self,
             .owns_statement = false,
             .plan = &self.plan,
-            .source = .init(gpa, &self.plan.source, cursor, self.plan.keepsRows()),
+            .source = source,
             .memory = .init(&self.budget),
         };
     }

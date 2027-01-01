@@ -33,7 +33,9 @@ carol	1	25
 - [ ] SQL queries
   - [x] `SELECT` on one table, with `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and expressions
   - [x] `count`, `sum`, `total`, `avg`, `min`, `max`, and `group_concat`
-  - [ ] Joins, subqueries, `UNION`, and `WITH`
+  - [x] Several tables with `,`, `JOIN ... ON`, and `CROSS JOIN`
+  - [ ] `LEFT`, `RIGHT`, `FULL`, and `NATURAL JOIN`, and `USING`
+  - [ ] Subqueries, `UNION`, and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Files whose text is UTF-16
   - [ ] Finding rows with an index
@@ -64,7 +66,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read.
+`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it, so put the one first of which the conditions keep the fewest rows.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");
