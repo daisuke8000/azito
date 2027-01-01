@@ -405,6 +405,8 @@ pub const Scan = struct {
     /// Forgets everything but the plan and the cursors, so that `start` can be called again. From then on, `avoided` is not used. This can be called after an
     /// error too.
     pub fn restartWithout(self: *Scan, avoided: Avoided) void {
+        // The pages of the tables can be in the way of the trees that are read first now.
+        self.finish();
         self.freeLevels();
         self.is_started = false;
         self.has_no_rows = false;
@@ -1075,7 +1077,7 @@ const OrderedWalk = struct {
     /// How many pages can be read in vain, however small the table is.
     const free_pages = 32;
 
-    /// How many pages can be read in vain, if it turns out that the whole table has to be read after all. `table` may be at no row that is still needed.
+    /// How many pages can be read in vain, if it turns out that the whole table has to be read after all. `table` may be at no row that is still needed, and is at none after this.
     fn pageLimit(table: *Cursor) Cursor.Error!u64 {
         // This is only a guess, and the page can be one that the statement does not need.
         const is_found = table.first() catch |err| if (err == error.Corrupt) false else return err;
@@ -1083,6 +1085,8 @@ const OrderedWalk = struct {
         const path = switch (table.tree) {
             inline else => |*tree| &tree.path,
         };
+        // An index that is read next can need the room in the cache.
+        defer path.reset(.none);
         var leaf_count: u64 = 1;
         for (path.levels[0 .. path.depth - 1]) |*level| leaf_count *|= level.tree.cell_count + 1;
         return free_pages + @min(leaf_count, path.pager.page_count) / 8;

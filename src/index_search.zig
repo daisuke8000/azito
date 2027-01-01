@@ -427,7 +427,8 @@ pub const Items = struct {
                 return false;
             }
             // Two searches can only share the leaves at their ends, unless several pages of a broken tree point to the same one.
-            self.leaf_count += cursor.path.leaves_read;
+            // Before the first search, the cursor can still have the count of what it was used for before.
+            if (self.search_count > 0) self.leaf_count += cursor.path.leaves_read;
             if (self.leaf_count > @as(u64, cursor.path.pager.page_count) + 2 * self.search_count) return error.Corrupt;
             for (self.walk.start[0..self.lists.len], self.walk.stop[0..self.lists.len], self.lists, self.places) |*start, *stop, list, place| {
                 start.* = list[place];

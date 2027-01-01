@@ -3226,6 +3226,39 @@ test "query: the order of an index is never the reason to refuse a statement or 
     }.run);
 }
 
+test "query: a statement that starts again without the order of a primary key reads the same table once more" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // Nearly all pages of the file are leaves with a 2. From the end of the key, these come last, and from its start, they come first.
+            try create(arena, space, sqlite3, "again.db",
+                \\PRAGMA page_size = 512;
+                \\CREATE TABLE w(a INT, b INT, x, PRIMARY KEY(a DESC, b)) WITHOUT ROWID;
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO w SELECT 2, i, 'some' FROM n;
+                \\INSERT INTO w SELECT 1, b, x FROM w WHERE b < 4;
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "again.db");
+            defer opened.deinit();
+            const pages = try countPages(&opened, "SELECT x FROM w");
+            // There is no row, so the values beside the `min` could be those of one with NULL.
+            const without_rows = "SELECT min(a), x FROM w WHERE a IN (1, 2) AND x = 'none'";
+            try testing.expectEqual(1, try compare(arena, space, sqlite3, "again.db", opened.db, &.{without_rows}, .same));
+            const outcome = try answer(arena, opened.db, without_rows);
+            try testing.expectEqualDeep(&[_][]const statements.Value{&.{ .null, .null }}, outcome.rows);
+            // From the end, fewer rows were read before the ones that are kept, so they do not fit.
+            const kept = "SELECT a, b, '" ++ @as([4000]u8, @splat('y')) ++ "' || b FROM w WHERE a IN (1, 2) AND +b BETWEEN 4000 AND 4119 ORDER BY a, b DESC";
+            const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = 16 * 1024 });
+            defer db.close();
+            try testing.expectEqual(120, try compare(arena, space, sqlite3, "again.db", db, &.{kept}, .same));
+            // Both started again. Only a page that is not in the cache any more is read twice.
+            for ([_][]const u8{ without_rows, kept }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expect(try countPagesOf(&opened, sql, .{ .max_held = 16 * 1024, .cache_pages = 8 }) > pages + pages / 10);
+            }
+        }
+    }.run);
+}
+
 test "query: in the order of an index, an item without a row is corrupt if the row is needed" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
