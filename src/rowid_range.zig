@@ -2,7 +2,8 @@
 //!
 //! A condition limits the rowid if it compares the rowid with something that needs no value of the row: with
 //! `=`, `IS`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. An `OR` does if both sides do, and an `AND` if one does. As
-//! in sqlite3, a `COLLATE` around the rowid does not matter, but a `+` before it makes it another expression.
+//! in sqlite3, a `COLLATE` around the rowid does not matter, but a `+` before it makes it another expression. A value of another
+//! table counts as one of the row, so `a.rowid = b.x` limits neither of the two.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,10 +36,10 @@ pub const Range = struct {
 /// Every rowid.
 pub const everything: []const Range = &.{.{ .first = min_rowid, .last = max_rowid }};
 
-/// Whether the expression is the rowid, with at most a `COLLATE` around it.
-pub fn isRowid(expression: *const Resolved) bool {
+/// Whether the expression is the rowid of the table with this index in `Query.tables`, with at most a `COLLATE` around it.
+pub fn isRowid(expression: *const Resolved, table: usize) bool {
     const inner = resolve.withoutCollate(expression);
-    return inner.* == .name and inner.name == .rowid;
+    return inner.* == .name and inner.name == .rowid and inner.name.rowid == table;
 }
 
 /// What one condition says about the rowid. A `BETWEEN` has one of these for each of its two ends.
@@ -70,10 +71,10 @@ pub const Search = struct {
     };
 };
 
-/// Adds what `condition` says about the rowid to `searches`, if it says something. It has to be one that can be
-/// prepared, with the same `definition` and `variables`. `index` is its place among the conditions.
-pub fn addSearches(arena: Allocator, definition: ?*const Definition, variables: []const Value, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
-    const finder: Finder = .{ .arena = arena, .definition = definition, .variables = variables };
+/// Adds what `condition` says about the rowid of the table with the index `table` to `searches`, if it says something. It has to
+/// be one that can be prepared, with the same `definitions` and `variables`. `index` is its place among the conditions.
+pub fn addSearches(arena: Allocator, definitions: []const *const Definition, variables: []const Value, table: usize, searches: *std.ArrayList(Search), condition: *const Resolved, index: usize) Allocator.Error!void {
+    const finder: Finder = .{ .arena = arena, .definitions = definitions, .variables = variables, .table = table };
     const inner = resolve.withoutCollate(condition);
     if (inner.* != .between) {
         const found = try finder.find(inner) orelse return;
@@ -85,7 +86,7 @@ pub fn addSearches(arena: Allocator, definition: ?*const Definition, variables: 
     };
 }
 
-/// Sets the `timing` of all searches of a statement. If `is_backward`, the table is read from its last row.
+/// Sets the `timing` of all searches of a table. If `is_backward`, the table is read from its last row.
 ///
 /// If there is a `rowid = 1`, sqlite3 puts the 1 in the place of the rowid in the other conditions. Then no column is
 /// left in them, so it computes them before the first row, in order, until one is false. If there are several, it takes
@@ -329,8 +330,10 @@ pub fn intersect(gpa: Allocator, a: []const Range, b: []const Range) Allocator.E
 
 const Finder = struct {
     arena: Allocator,
-    definition: ?*const Definition,
+    definitions: []const *const Definition,
     variables: []const Value,
+    /// The index of the table whose rowid is looked for.
+    table: usize,
 
     const Found = struct {
         /// Has every rowid for which the condition can be true.
@@ -403,8 +406,8 @@ const Finder = struct {
             .greater_equal => .greater_equal,
             else => return null,
         };
-        if (isRowid(binary.left)) return self.compareWith(operator, binary.right);
-        if (isRowid(binary.right)) return self.compareWith(switch (operator) {
+        if (isRowid(binary.left, self.table)) return self.compareWith(operator, binary.right);
+        if (isRowid(binary.right, self.table)) return self.compareWith(switch (operator) {
             .less => .greater,
             .less_equal => .greater_equal,
             .greater => .less,
@@ -420,12 +423,12 @@ const Finder = struct {
 
     /// The sets for the lower and the upper end.
     fn ends(self: Finder, between: *const Resolved.Between) Allocator.Error![2]?Set {
-        if (!isRowid(between.value)) return .{ null, null };
+        if (!isRowid(between.value, self.table)) return .{ null, null };
         return .{ try self.compareWith(.greater_equal, between.lower), try self.compareWith(.less_equal, between.upper) };
     }
 
     fn list(self: Finder, in: *const Resolved.In) Allocator.Error!?Set {
-        if (!isRowid(in.value)) return null;
+        if (!isRowid(in.value, self.table)) return null;
         const items = try self.arena.alloc(Expression, in.items.len);
         for (items, in.items) |*item, *resolved| item.* = try self.constant(resolved) orelse return null;
         return .{ .in = items };
@@ -433,7 +436,7 @@ const Finder = struct {
 
     /// Returns null if the expression needs a value of the row.
     fn constant(self: Finder, resolved: *const Resolved) Allocator.Error!?Expression {
-        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definition = self.definition, .variables = self.variables };
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables };
         const expression = preparer.prepare(resolved) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // The whole condition was not refused, so this is in a part of it whose value does not matter.

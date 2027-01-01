@@ -251,6 +251,9 @@ pub const Query = struct {
     /// Conditions that are written in an `ON`, but count as part of the `WHERE`, even with a `LEFT JOIN`. As in sqlite3, these are the
     /// ones between the outer `AND`s that are only the name of a column of the result, with or without a `COLLATE`.
     moved: []const *const Expression,
+    /// Every `ON` as it is written, in the order of the tables. If there is no `LEFT`, `RIGHT`, or `FULL JOIN`, sqlite3 takes the
+    /// `WHERE` and then these for one long condition with `AND`s in between.
+    ons: []const *const Expression,
     /// Empty if there is no `GROUP BY`. A number of a column is replaced by its expression. A number
     /// that is still here is only a constant.
     group_by: []const Expression,
@@ -291,7 +294,7 @@ pub const Query = struct {
             none,
             /// Those for which all of these are true. They are what is between the outer `AND`s of the `ON`, without those in
             /// `Query.moved`. Where no `LEFT`, `RIGHT`, or `FULL JOIN` is in the way, they can use tables that come later, and then
-            /// they count as part of the `WHERE`.
+            /// they count as part of the `WHERE`. Without any such join, `Query.ons` is simpler to use.
             on: []const *const Expression,
             /// Those for which all of these are equal, from a `USING` or a `NATURAL JOIN`.
             equal: []const Pair,
@@ -366,10 +369,12 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
     const where = if (select.where) |*where| try resolver.expression(where) else null;
     const has_right_join = resolver.lastRightJoin() != null;
     var moved: std.ArrayList(*const Expression) = .empty;
+    var ons: std.ArrayList(*const Expression) = .empty;
     var uses_later_table = false;
     for (tables, select.from, 0..) |*table, *written, i| if (written.condition == .on) {
         resolver.last_table = 0;
         const condition = try resolver.node(&written.condition.on);
+        try ons.append(arena, condition);
         var kept: std.ArrayList(*const Expression) = .empty;
         try splitOn(arena, condition, &kept, &moved);
         table.condition = .{ .on = kept.items };
@@ -412,6 +417,7 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
         .tables = tables,
         .where = where,
         .moved = moved.items,
+        .ons = ons.items,
         .group_by = group_by,
         .group_columns = group_columns,
         .having = having,
@@ -1039,7 +1045,7 @@ test "resolve: a table in parentheses is answered, and more than one table is no
         .{ "rowid, c1, c2, c1", "SELECT *, x.a FROM ((main.t AS u) AS x)" },
     }) |case| try expectResolved(case[0], case[1]);
     try expectRefused(error.UnknownTable, &.{ "SELECT 1 FROM (nope)", "SELECT u.* FROM (t AS u) AS x" });
-    // Several tables are only joined here. `query` does not answer them.
+    // Several tables are joined, but not those in parentheses.
     try expectResolved("1", "SELECT 1 FROM t, u");
     try expectResolved("c1; t1 on (rowid = t1.c2)", "SELECT t.a FROM t JOIN u ON t.i = u.v");
     try expectRefused(error.UnknownJoinColumn, &.{"SELECT 1 FROM t LEFT JOIN u USING (v)"});

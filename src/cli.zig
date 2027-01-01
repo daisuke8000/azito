@@ -54,17 +54,18 @@ const help =
     \\
     \\query
     \\  One row per line, with the values in the same form as dump without
-    \\  --canonical. The SQL is one SELECT statement on one table, or on none:
+    \\  --canonical. The SQL is one SELECT statement:
     \\    azito query my.db "SELECT name, age + 1 FROM people WHERE age > 18"
     \\  count, sum, total, avg, min, max and group_concat make one row from all the
-    \\  rows, or one from each group of a GROUP BY. Joins and subqueries are not
-    \\  supported yet.
+    \\  rows, or one from each group of a GROUP BY. Several tables can be
+    \\  joined with a comma, JOIN and CROSS JOIN, with or without ON. LEFT, RIGHT,
+    \\  FULL and NATURAL JOIN, USING, and subqueries are not supported yet.
     \\  Neither are some other functions, the tables that dump cannot read, and
     \\  files whose text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY sorts the rows in memory before the first one is printed,
-    \\  unless its first term is the rowid. DISTINCT keeps every different row in
+    \\  unless it has the order of the rowids. DISTINCT keeps every different row in
     \\  memory, and gives the first of those that are the same. GROUP BY keeps what
     \\  is known of each group in memory.
     \\

@@ -167,7 +167,7 @@ fn compute(
     const select = (reader.next() catch |err| std.debug.panic("cannot read {s}: {t}", .{ sql, err })).?;
     const query = azito.resolve.resolve(arena, &select, &.{entry}) catch |err| std.debug.panic("cannot resolve {s}: {t}", .{ sql, err });
 
-    var preparer: evaluate.Preparer = .{ .arena = arena, .definition = definition, .variables = case.variables };
+    var preparer: evaluate.Preparer = .{ .arena = arena, .definitions = &.{definition}, .variables = case.variables };
     const expression = try preparer.prepare(&query.columns[0].expression);
     kind.* = expression;
     const results = try arena.alloc(Outcome.Row, rows.len);
@@ -181,7 +181,7 @@ fn compute(
         for (needed, preparer.columns.items) |*value, source| value.* = row[
             switch (source) {
                 .rowid => 0,
-                .column => |index| index,
+                .column => |column| column.index,
                 .aggregate, .key => unreachable, // Only a statement with groups has these.
             }
         ];

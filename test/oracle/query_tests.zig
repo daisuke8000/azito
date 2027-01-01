@@ -363,7 +363,7 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             defer opened.deinit();
             const sources = [_][]const u8{
                 "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t", "SELECT 1 ORDER BY string_agg(1, 2)",
-                "SELECT 1 FROM t, k",                           "SELECT 1 FROM t JOIN k",                            "SELECT 1 FROM t LEFT JOIN k ON 1",  "SELECT 1 FROM t NATURAL JOIN k",
+                "SELECT 1 FROM t FULL JOIN k ON 1",             "SELECT 1 FROM t, computed",                         "SELECT 1 FROM t LEFT JOIN k ON 1",  "SELECT 1 FROM t NATURAL JOIN k",
                 "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION SELECT 2",           "SELECT 1 WHERE EXISTS (SELECT 1)",
                 "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",       "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
                 "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a", "SELECT count(s ORDER BY s) FROM t",
@@ -397,9 +397,9 @@ test "query: a table in parentheses is answered, joins are unsupported, and mist
             _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{ "SELECT c.y FROM (b AS c) d", "SELECT 1 FROM (nope)", "SELECT 1 FROM (a, b" }, .same);
 
             const joins = [_][]const u8{
-                "SELECT 1 FROM a, b",                      "SELECT 1 FROM a, b ON a.k = b.k",                                "SELECT 1 FROM a, b USING(k)",
-                "SELECT 1 FROM a CROSS JOIN b",            "SELECT 1 FROM a LEFT OUTER JOIN b USING (k)",                    "SELECT 1 FROM a NATURAL JOIN b",
-                "SELECT 1 FROM (a JOIN b USING (k)) AS c", "SELECT 1 FROM a JOIN (b JOIN a c ON c.id = b.k) ON a.id = b.id",
+                "SELECT 1 FROM a RIGHT JOIN b ON a.k = b.k", "SELECT 1 FROM a, b LEFT JOIN a c ON c.k = b.k",                  "SELECT 1 FROM a, b USING(k)",
+                "SELECT 1 FROM a FULL JOIN b ON 0",          "SELECT 1 FROM a LEFT OUTER JOIN b USING (k)",                    "SELECT 1 FROM a NATURAL JOIN b",
+                "SELECT 1 FROM (a JOIN b USING (k)) AS c",   "SELECT 1 FROM a JOIN (b JOIN a c ON c.id = b.k) ON a.id = b.id",
             };
             // sqlite3 answers all of these.
             for (joins) |sql| try testing.expectError(error.Unsupported, opened.db.query(sql));
@@ -445,9 +445,132 @@ test "query: a mistake in the names of joined tables is refused for the reason o
                 if (i < 8 or !is_old) _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{sql}, .same);
             }
             // Without a mistake, they are only not supported.
-            for ([_][]const u8{ "SELECT * FROM a p, a q", "SELECT k FROM a JOIN b USING (k)", "SELECT 1 FROM a JOIN b ON c.k = b.k JOIN a c" }) |sql| {
+            for ([_][]const u8{ "SELECT * FROM a p LEFT JOIN a q", "SELECT k FROM a JOIN b USING (k)", "SELECT 1 FROM a NATURAL JOIN b JOIN a c ON c.k = b.k" }) |sql| {
                 try testing.expectError(error.Unsupported, opened.db.query(sql));
             }
+        }
+    }.run);
+}
+
+const joined_tables =
+    \\CREATE TABLE a(id INTEGER PRIMARY KEY, k, x TEXT COLLATE NOCASE);
+    \\INSERT INTO a VALUES (1, 1, 'P'), (2, 2, 'q'), (3, NULL, 'r');
+    \\CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, y TEXT);
+    \\INSERT INTO b VALUES (1, 1, 'p'), (2, 1, 'pp'), (3, 3, 'Q'), (4, NULL, 'n');
+    \\CREATE TABLE w(v TEXT, n REAL, PRIMARY KEY(v)) WITHOUT ROWID;
+    \\INSERT INTO w VALUES ('1', 1), ('2', 2.5), ('Q', NULL);
+    \\CREATE TABLE empty(a);
+;
+
+test "query: joins have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            // Where the left side of `=` decides the collation, and where NULL is equal to nothing, other rules would give another number of rows.
+            for ([_]struct { usize, []const u8 }{
+                .{ 12, "SELECT * FROM a, b" },
+                .{ 12, "SELECT * FROM a JOIN b" },
+                .{ 12, "SELECT b.*, a.x FROM a CROSS JOIN b" },
+                .{ 2, "SELECT x, y FROM a JOIN b ON x = y" },
+                .{ 0, "SELECT x, y FROM a JOIN b ON y = x" },
+                .{ 0, "SELECT x, y FROM b, a WHERE y = x" },
+                .{ 2, "SELECT x, y FROM b, a WHERE y = x COLLATE nocase" },
+                .{ 0, "SELECT x, y FROM a JOIN b ON x COLLATE binary = y" },
+                .{ 2, "SELECT x, y FROM a JOIN b ON x BETWEEN y AND y" },
+                .{ 2, "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k" },
+                .{ 3, "SELECT a.id, b.id FROM a JOIN b ON a.k IS b.k" },
+                .{ 0, "SELECT 1 FROM a JOIN b ON 0" },
+                .{ 1, "SELECT count(*) FROM a JOIN b ON 0" },
+                .{ 0, "SELECT 1 FROM a JOIN b ON NULL WHERE a.id" },
+                .{ 12, "SELECT 1 FROM a JOIN b ON 1" },
+                .{ 0, "SELECT * FROM a, empty" },
+                .{ 1, "SELECT count(*), max(a), x FROM empty, a" },
+                // With and without a type, and in a table without a rowid.
+                .{ 0, "SELECT v, a.id FROM w JOIN a ON v = k" },
+                .{ 0, "SELECT v, a.id FROM w JOIN a ON k = v" },
+                .{ 1, "SELECT v, n FROM w, b WHERE v = y" },
+                .{ 1, "SELECT n, a.k FROM a CROSS JOIN w ON n = a.k" },
+                .{ 2, "SELECT x AS z, y FROM a JOIN b ON z = y" },
+                .{ 1, "SELECT a.k = b.k AS same, y FROM a JOIN b ON same AND y LIKE '%p%' WHERE length(y) = 2" },
+                // Three tables, one of them with itself, and a condition on a table that comes later.
+                .{ 2, "SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k JOIN a c ON c.id = b.id" },
+                .{ 6, "SELECT 1 FROM a JOIN b ON c.k = b.k JOIN a c" },
+                .{ 4, "SELECT p.id, q.id, r.id FROM a p, a q, a r WHERE p.id < q.id AND q.id <= r.id" },
+                .{ 1, "SELECT * FROM a, b, w WHERE a.id = b.id AND b.y = v AND a.id = 3" },
+                // Conditions on the rowids of both.
+                .{ 1, "SELECT x, y FROM a, b WHERE a.id = 2 AND b.id = 3" },
+                .{ 4, "SELECT x, y FROM a, b WHERE a.id IN (1, 3, 9) AND b.rowid BETWEEN 2 AND 3" },
+                .{ 3, "SELECT x, y FROM a, b WHERE a.id = b.id" },
+                .{ 6, "SELECT x, y FROM a, b WHERE a.id = 1 OR b.id = 3" },
+                // The groups, and what is counted in them.
+                .{ 1, "SELECT count(*), count(a.k), sum(b.k), min(x), max(y) FROM a, b" },
+                .{ 1, "SELECT a.k, count(*), group_concat(DISTINCT x) FROM a JOIN b ON a.k = b.k GROUP BY a.k" },
+                .{ 3, "SELECT x, count(y) FROM a, b GROUP BY x" },
+                .{ 3, "SELECT a.id, count(*) FROM a, b GROUP BY a.id" },
+                .{ 2, "SELECT x, sum(b.id) AS s FROM a, b WHERE b.id > a.id GROUP BY x HAVING s > 5 AND x <> 'z'" },
+                .{ 1, "SELECT max(a.id) FROM a, b WHERE a.k = b.k" },
+                .{ 3, "SELECT DISTINCT b.k FROM a, b" },
+                .{ 9, "SELECT DISTINCT b.k, a.k FROM a, b" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined.db", opened.db, &.{case[1]}, .any));
+            }
+            // These leave only one possible order.
+            for ([_]struct { usize, []const u8 }{
+                .{ 12, "SELECT a.id, b.id FROM a, b ORDER BY a.id, b.id" },
+                .{ 12, "SELECT a.id, b.id FROM a, b ORDER BY a.id DESC, b.id" },
+                .{ 12, "SELECT a.id, b.id FROM a, b ORDER BY b.id, a.id DESC" },
+                .{ 5, "SELECT a.id, b.id FROM a, b ORDER BY a.id DESC, b.rowid DESC LIMIT 5 OFFSET 2" },
+                .{ 12, "SELECT x AS y, b.y, a.id, b.id FROM a, b ORDER BY y, b.id" },
+                .{ 12, "SELECT x AS y, b.y, a.id, b.id FROM a, b ORDER BY b.y, y COLLATE binary DESC" },
+                .{ 3, "SELECT x, y FROM a, b WHERE a.k IS NOT NULL ORDER BY y COLLATE nocase DESC, x LIMIT 3" },
+                .{ 2, "SELECT DISTINCT b.k, a.k FROM a, b ORDER BY b.k DESC, 2 DESC LIMIT 2 OFFSET 1" },
+                .{ 2, "SELECT x, count(*) FROM a JOIN b ON a.id <= b.id GROUP BY x ORDER BY count(*) DESC LIMIT 2" },
+                .{ 1, "SELECT group_concat(y, x) FROM a CROSS JOIN b NOT INDEXED WHERE +(a.id < 3)" },
+                .{ 0, "SELECT x FROM a, b ORDER BY x LIMIT 0" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined.db", opened.db, &.{case[1]}, .same));
+            }
+        }
+    }.run);
+}
+
+test "query: a join is refused for the reason of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const failing = "abs(-9223372036854775808)";
+            const sources = [_][]const u8{
+                "SELECT k FROM a, b",                                  "SELECT 1 FROM a JOIN b ON k = 1",                           "SELECT nope FROM a, b",                                                                 "SELECT 1 FROM a JOIN b ON nope(y)",
+                "SELECT 1 FROM a JOIN b ON x = y COLLATE nope",        "SELECT 1 FROM a JOIN b ON count(*)",                        "SELECT count(*) FROM a JOIN b ON sum(a.k) > 1",                                         "SELECT 1 FROM a, b WHERE b.k = 0x10000000000000000",
+                "SELECT count(*) AS n FROM a JOIN b ON n",             "SELECT 1 FROM a, b GROUP BY 2",                             "SELECT 1 FROM a, b ORDER BY a.nope",                                                    "SELECT 1 FROM a, b HAVING a.k",
+                "SELECT 1 FROM a, b LIMIT 'x'",                        "SELECT 1 FROM a, b LIMIT a.id",                             "SELECT 1 FROM a, nope",                                                                 "SELECT z.x FROM a, b",
+                // Conditions without a column are computed in the order of the `WHERE` and then each `ON`, before any table is read.
+                "SELECT 1 FROM a JOIN b ON " ++ failing,               "SELECT 1 FROM empty JOIN b ON " ++ failing,                 "SELECT 1 FROM a JOIN b ON " ++ failing ++ " WHERE NULL",                                "SELECT 1 FROM a JOIN b ON NULL WHERE " ++ failing,
+                "SELECT 1 FROM a JOIN b ON 0.0 JOIN w ON " ++ failing, "SELECT 1 FROM a JOIN b ON " ++ failing ++ " JOIN w ON 0.0",
+                    // What is computed for the rows.
+                "SELECT abs(-9223372036854775808 + 0 * b.id) FROM a, b",                                 "SELECT abs(-9223372036854775808 + 0 * b.id) FROM a, b WHERE a.id > 5",
+                "SELECT sum(9223372036854775807) FROM a, b",           "SELECT x LIKE y ESCAPE 'ab' FROM a, b",                     "SELECT 1 FROM a CROSS JOIN b WHERE +a.id > 5 AND abs(-9223372036854775808 + 0 * b.id)", "SELECT 1 FROM a CROSS JOIN b WHERE +a.id > 2 AND abs(-9223372036854775808 + 0 * b.id)",
+            };
+            _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &sources, .any);
+            for (sources) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                if ((try answer(arena, opened.db, sql)).refusal) |err| try testing.expect(err != error.Unsupported);
+            }
+            // The most tables that there can be.
+            const names = try arena.alloc([]const u8, azito.resolve.max_tables - 1);
+            for (names, 0..) |*name, i| name.* = try std.fmt.allocPrint(arena, ", a t{d}", .{i});
+            const most = try std.mem.concat(arena, u8, &.{ "SELECT count(*) FROM a", try std.mem.concat(arena, u8, names), " WHERE a.id > 5" });
+            _ = try compare(arena, space, sqlite3, "joined.db", opened.db, &.{most}, .same);
         }
     }.run);
 }
@@ -1699,6 +1822,38 @@ test "query: the statements of every seed have the answers of sqlite3" {
     }.run);
 }
 
+test "query: the joins of every seed have the answers of sqlite3" {
+    try forEach(struct {
+        fn run(_: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions are lazy in other places, and read some numbers in another way.
+            if (is_old) return;
+            var seen: SeenAnswers = .{};
+            for (0..seeds.count) |seed| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var log: Io.Writer.Allocating = .init(arena);
+                errdefer std.debug.print("{s}", .{log.written()});
+                try compareScript(arena, space, sqlite3, seed, try query_gen.generateJoins(arena, seed), &seen, &log.writer);
+            }
+            errdefer std.debug.print("{any}\n", .{seen});
+            try testing.expectEqual(query_gen.join_count * seeds.count, seen.with_rows + seen.without_rows + seen.refused_at_start + seen.refused_later);
+            // The comparison means little if some kinds of results never come up.
+            try testing.expect(seen.with_rows > 15 * seeds.count);
+            try testing.expect(seen.without_rows > 5 * seeds.count);
+            try testing.expect(seen.refused_at_start > 2 * seeds.count);
+            try testing.expect(seen.refused_later > seeds.count / 2);
+            try testing.expect(seen.of_three_tables > 5 * seeds.count);
+            try testing.expect(seen.limited_with_rows > seeds.count);
+            try testing.expect(seen.ordered_with_rows > 5 * seeds.count);
+            try testing.expect(seen.distinct_with_rows > seeds.count);
+            try testing.expect(seen.distinct_shorter > seeds.count);
+            try testing.expect(seen.aggregated > seeds.count);
+            try testing.expect(seen.grouped_with_rows > seeds.count);
+        }
+    }.run);
+}
+
 /// How many statements had each kind of answer.
 const SeenAnswers = struct {
     with_rows: usize = 0,
@@ -1739,6 +1894,8 @@ const SeenAnswers = struct {
     joined: usize = 0,
     /// How many of `joined` have one with a `DISTINCT`.
     joined_distinct: usize = 0,
+    /// How many of `with_rows` join three tables.
+    of_three_tables: usize = 0,
 };
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
@@ -1788,6 +1945,7 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         else
             &seen.without_rows;
         kind.* += 1;
+        if (query.table_count == 3 and outcome.rows.len > 0 and outcome.refusal == null) seen.of_three_tables += 1;
         if (query.has_limit and outcome.rows.len > 0 and outcome.refusal == null) seen.limited_with_rows += 1;
         if (query.is_ordered and outcome.rows.len > 1 and outcome.refusal == null) {
             seen.ordered_with_rows += 1;

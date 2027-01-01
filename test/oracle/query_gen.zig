@@ -26,6 +26,10 @@
 //! each name in a `GROUP BY` has a `+` before it. An `ORDER BY` ends with the terms of the `GROUP BY`, because no two groups are equal in all of them.
 //!
 //! Some statements have one more condition, which lets only one rowid, some, or a range of them through.
+//!
+//! The statements on two or three tables are made on their own, by `generateJoins`. Their tables are small, because the number of rows grows with each
+//! table. sqlite3 chooses which table it reads first. Where the answer depends on the order of the rows, as in the cases above, the statement has only
+//! `CROSS JOIN`s, which sqlite3 keeps in the order in which they are written, besides the `NOT INDEXED` and the `+` before each condition.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -38,6 +42,9 @@ const writeValue = @import("compare_tests.zig").writeValue;
 
 /// How many statements each seed has.
 pub const query_count = 60;
+
+/// How many statements on several tables each seed has.
+pub const join_count = 60;
 
 pub const Query = struct {
     /// Has no `;` at the end.
@@ -57,6 +64,8 @@ pub const Query = struct {
     is_misused: bool = false,
     /// The condition that sqlite3 can use to look for the rows by their rowids.
     rowid_condition: ?[]const u8 = null,
+    /// How many tables it joins.
+    table_count: usize = 1,
 };
 
 pub const Script = struct {
@@ -81,6 +90,28 @@ pub fn generate(arena: Allocator, seed: u64) !Script {
 
     const queries = try arena.alloc(Query, query_count);
     for (queries) |*query| query.* = try builder.query(tables);
+    return .{ .setup = setup.written(), .queries = queries };
+}
+
+/// Like `generate`, but all statements join two or three tables.
+pub fn generateJoins(arena: Allocator, seed: u64) !Script {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var builder: Builder = .{
+        .arena = arena,
+        .random = prng.random(),
+        .expressions = .{ .arena = arena, .random = prng.random() },
+        .max_rows = 8,
+        // So that the keys of two tables are often the same.
+        .max_rowid = 12,
+    };
+    var setup: Io.Writer.Allocating = .init(arena);
+    try setup.writer.writeAll("BEGIN;\n");
+    var tables: [3]Table = undefined;
+    for (&tables, 1..) |*table, number| table.* = try builder.table(&setup.writer, number);
+    try setup.writer.writeAll("COMMIT;\n");
+
+    const queries = try arena.alloc(Query, join_count);
+    for (queries) |*query| query.* = try builder.join(&tables);
     return .{ .setup = setup.written(), .queries = queries };
 }
 
@@ -142,6 +173,15 @@ const more_cells = [_]Value{
     .{ .blob = "ABC" ++ @as([1500]u8, @splat('~')) },
 };
 
+/// sqlite3 refuses these in a column or a condition of a join whose first two tables are `x` and `y`.
+const bad_join_parts = [_][]const u8{
+    "k",          "a = 1",     "x.nope", "q.a", "main.q.a", "nope(1)", "abs(nope(x.a))", "length()", "coalesce(y.b)", "x.a = 'a' COLLATE nope", "y.k COLLATE nope = x.k", "0x10000000000000000",
+    "x.b = nope", "y.\"b c\"",
+};
+/// What `Expressions.overflows` and `Expressions.bad_escapes` are, but with names that only one table has.
+const join_overflows = [_][]const u8{ "abs(-9223372036854775808)", "abs(-9223372036854775808 + 0 * length(x.k))", "abs(-9223372036854775808 + 0 * coalesce(length(y.a), 1))" };
+const join_bad_escapes = [_][]const u8{ "'a' LIKE 'a' ESCAPE 'ab'", "x.a LIKE y.b ESCAPE ''" };
+
 /// The one kind of mistake that a statement can have.
 const Mistake = union(enum) {
     /// None, or one in an expression.
@@ -158,6 +198,10 @@ const Builder = struct {
     arena: Allocator,
     random: std.Random,
     expressions: Expressions,
+    /// The most rows of a table.
+    max_rows: usize = 30,
+    /// Most rowids are not larger.
+    max_rowid: i64 = 40,
 
     /// Writes the SQL that makes one table with its rows and indexes.
     fn table(self: *Builder, out: *Io.Writer, number: usize) !Table {
@@ -191,7 +235,7 @@ const Builder = struct {
 
         var literals: std.ArrayList([]const u8) = .empty;
         try literals.append(self.arena, "1");
-        const row_count = if (self.chance(1, 10)) 0 else 1 + self.below(30);
+        const row_count = if (self.chance(1, 10)) 0 else 1 + self.below(self.max_rows);
         for (0..row_count + 1) |n| {
             // The columns are added after some of the rows, or after all of them.
             const is_last = n == row_count;
@@ -231,7 +275,7 @@ const Builder = struct {
 
     fn rowid(self: *Builder) Value {
         const edges = [_]i64{ std.math.minInt(i64), -1, 0, 9007199254740993, std.math.maxInt(i64) };
-        return .{ .integer = if (self.chance(1, 8)) edges[self.below(edges.len)] else self.random.intRangeAtMost(i64, 1, 40) };
+        return .{ .integer = if (self.chance(1, 8)) edges[self.below(edges.len)] else self.random.intRangeAtMost(i64, 1, self.max_rowid) };
     }
 
     /// Writes `value` in a way that azito can read, unlike `writeValue`.
@@ -697,6 +741,176 @@ const Builder = struct {
         return out.written();
     }
 
+    /// Makes a statement on two or three tables.
+    fn join(self: *Builder, tables: []const Table) !Query {
+        const kind: enum { rows, distinct, all_rows, groups } = switch (self.below(8)) {
+            0...3 => .rows,
+            4 => .distinct,
+            5 => .all_rows,
+            else => .groups,
+        };
+        const mistake: enum { none, computed, column, condition } = switch (self.below(20)) {
+            0, 1 => .computed,
+            2 => .column,
+            3 => .condition,
+            else => .none,
+        };
+        const has_aggregate = kind == .all_rows or kind == .groups;
+        const is_ordered = kind != .all_rows and self.chance(1, 2);
+        // sqlite3 does not compute every row if there is a `LIMIT`.
+        const has_limit = mistake != .computed and (if (kind == .groups) is_ordered else kind != .all_rows) and self.chance(1, 3);
+        const is_pinned = kind != .rows or (has_limit and !is_ordered);
+
+        const Joined = struct { table: *const Table, name: []const u8 };
+        const joined = try self.arena.alloc(Joined, 2 + self.below(2));
+        var names: std.ArrayList([]const u8) = .empty;
+        var literals: std.ArrayList([]const u8) = .empty;
+        // A term of a `GROUP BY` and an argument have a `+`, so that sqlite3 does not change the order in which it reads a table for them.
+        const sign = if (has_aggregate) "+" else "";
+        for (joined, 0..) |*one, i| {
+            one.* = .{ .table = &tables[self.below(tables.len)], .name = ([_][]const u8{ "x", "y", "\"z z\"" })[i] };
+            for (one.table.columns) |column| try names.append(self.arena, try self.format("{s}{s}.{s}", .{ sign, one.name, column }));
+            if (one.table.has_rowid) try names.append(self.arena, try self.format("{s}{s}.{s}", .{ sign, one.name, self.pick(&.{ "rowid", "oid", "_ROWID_" }) }));
+            try literals.appendSlice(self.arena, one.table.literals);
+        }
+        self.expressions.columns = names.items;
+        self.expressions.trouble = if (mistake == .computed) .computed else .none;
+        const has_overflows = self.chance(1, 2);
+        self.expressions.failures = if (has_overflows) &join_overflows else &join_bad_escapes;
+        self.expressions.can_fail = mistake == .computed and has_overflows;
+
+        const calls = try self.arena.alloc([]const u8, 1 + self.below(3));
+        if (has_aggregate) for (calls) |*call| {
+            // More than one table has the column.
+            call.* = try std.mem.replaceOwned(u8, self.arena, try self.aggregateCall(false, names.items), "length(k)", "length(x.k)");
+        };
+        const terms = try self.arena.alloc([]const u8, 1 + self.below(2));
+        for (terms) |*term| term.* = self.pick(names.items);
+
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        try out.writeAll(if (kind == .distinct) "SELECT DISTINCT " else "SELECT ");
+        var column_count: usize = 0;
+        // The names of columns of the result. An `ON` can use them too, even alone.
+        var aliases: std.ArrayList([]const u8) = .empty;
+        for (0..1 + self.below(if (kind == .distinct) 2 else 4)) |i| {
+            if (i > 0) try out.writeAll(", ");
+            column_count += 1;
+            switch (self.below(if (has_aggregate) 8 else 10)) {
+                0...2 => try out.writeAll(self.pick(names.items)),
+                3...5 => try out.writeAll(if (i == 0 and kind == .all_rows) calls[0] else switch (kind) {
+                    .rows, .distinct => self.pick(names.items),
+                    .all_rows => self.pick(calls),
+                    .groups => if (self.chance(1, 2)) self.pick(calls) else self.pick(terms),
+                }),
+                6, 7 => {
+                    try out.print("({s})", .{try self.expressions.source()});
+                    if (!has_aggregate and self.chance(1, 2)) {
+                        const alias = try self.format("z{d}", .{i});
+                        try out.print("{s} AS {s}", .{ if (mistake == .computed) "" else self.pick(&order_collations), alias });
+                        // From the conditions on, nothing is refused for the values of a row.
+                        if (mistake != .computed) try aliases.append(self.arena, alias);
+                    }
+                },
+                8 => {
+                    try out.writeAll("*");
+                    column_count -= 1;
+                    for (joined) |one| column_count += one.table.columns.len;
+                },
+                else => {
+                    const one = joined[self.below(joined.len)];
+                    try out.print("{s}.*", .{one.name});
+                    column_count += one.table.columns.len - 1;
+                },
+            }
+        }
+        // Without a function in the result, there would be a row for each row of the tables.
+        if (kind == .all_rows) {
+            try out.print(", {s}", .{calls[0]});
+            column_count += 1;
+        }
+        if (mistake == .column) {
+            try out.print(", {s}", .{self.pick(&bad_join_parts)});
+            column_count += 1;
+        }
+
+        self.expressions.trouble = .none;
+        self.expressions.can_fail = false;
+        try names.appendSlice(self.arena, aliases.items);
+        self.expressions.columns = names.items;
+        const bad_place = if (mistake == .condition) self.below(joined.len) else null;
+        try out.writeAll(" FROM ");
+        for (joined, 0..) |one, i| {
+            if (i > 0) try out.writeAll(if (is_pinned) " CROSS JOIN " else self.pick(&.{ ", ", " JOIN ", " INNER JOIN ", " CROSS JOIN " }));
+            try out.print("{s}{s}{s}", .{ one.table.name, self.pick(&.{ " ", " AS " }), one.name });
+            if (is_pinned or self.chance(1, 8)) try out.writeAll(" NOT INDEXED");
+            // What an `ON` names can be joined later.
+            if (i > 0 and (i == bad_place or self.chance(1, 2))) {
+                try out.writeAll(" ON ");
+                for (0..if (self.chance(1, 5)) 2 else 1) |j| {
+                    if (j > 0) try out.writeAll(" AND ");
+                    if (i == bad_place and j == 0) try out.print("({s}) AND ", .{self.pick(&bad_join_parts)});
+                    try self.joinCondition(out, names.items, aliases.items, literals.items, is_pinned);
+                }
+            }
+        }
+        // With many conditions, hardly any row is left.
+        for (0..self.below(2) + @intFromBool(bad_place == 0)) |i| {
+            try out.writeAll(if (i == 0) " WHERE " else " AND ");
+            if (bad_place == 0 and i == 0) try out.print("({s}) AND ", .{self.pick(&bad_join_parts)});
+            try self.joinCondition(out, names.items, aliases.items, literals.items, is_pinned);
+        }
+
+        if (kind == .groups) {
+            for (terms, 0..) |term, i| try out.print("{s}{s}", .{ if (i == 0) " GROUP BY " else ", ", term });
+            if (self.chance(1, 4)) try out.print(" HAVING {s}", .{self.pick(&.{ "count(*) > 1", "count(*) < 3", calls[0], terms[0] })});
+        }
+        if (is_ordered) {
+            try out.writeAll(" ORDER BY ");
+            // No table is stored in this order, so sqlite3 has to sort the rows and reads each table from its start.
+            if (kind != .rows) try out.print("typeof({s}), ", .{if (kind == .groups) terms[0] else names.items[0]});
+            for (0..self.below(3)) |_| {
+                const value = if (kind == .groups) self.pick(if (self.chance(1, 2)) calls else terms) else if (self.chance(1, 3)) try self.format("{d}", .{1 + self.below(column_count)}) else self.pick(names.items);
+                try out.print("{s}{s}{s}, ", .{ value, self.pick(&order_collations), self.pick(&directions) });
+            }
+            // No two rows are equal in the keys of all tables, and no two groups in all terms.
+            if (kind == .groups) {
+                for (terms, 0..) |term, i| try out.print("{s}{s}{s}", .{ if (i == 0) "" else ", ", term, self.pick(&directions) });
+            } else for (joined, 0..) |one, i| for (one.table.key, 0..) |column, j| {
+                try out.print("{s}{s}.{s}{s}", .{ if (i + j == 0) "" else ", ", one.name, column, self.pick(&directions) });
+            };
+        }
+        if (has_limit) try self.limit(out, false);
+        return .{
+            .sql = sql.written(),
+            .column_count = column_count,
+            .has_limit = has_limit,
+            .is_ordered = is_ordered,
+            .is_distinct = kind == .distinct,
+            .has_aggregate = kind == .all_rows,
+            .is_grouped = kind == .groups,
+            .table_count = joined.len,
+        };
+    }
+
+    /// Writes a condition on the tables of a join. Most compare two columns, often of two tables.
+    fn joinCondition(self: *Builder, out: *Io.Writer, names: []const []const u8, aliases: []const []const u8, literals: []const []const u8, is_pinned: bool) !void {
+        if (is_pinned) try out.writeAll("+(");
+        switch (self.below(8)) {
+            0, 1 => try out.print("{s} = {s}{s}", .{ self.pick(names), self.pick(names), self.pick(&.{ "", "", "", "", " COLLATE nocase", " COLLATE binary" }) }),
+            2, 3 => try out.print("{s}{s}{s}", .{ self.pick(names), self.pick(&.{ " <> ", " < ", " >= ", " IS NOT " }), self.pick(names) }),
+            4 => try out.writeAll(if (aliases.len > 0) self.pick(aliases) else self.pick(names)),
+            // A range or a list, in the forms that limit the rowid.
+            5 => if (self.chance(1, 2)) {
+                try out.print("{s}{s}{d}", .{ self.pick(names), self.pick(&.{ " < ", " <= ", " > ", " >= ", " = " }), 1 + self.below(12) });
+            } else {
+                try out.print("{s} IN ({d}, {d}, {s})", .{ self.pick(names), 1 + self.below(12), 1 + self.below(12), self.pick(literals) });
+            },
+            else => try self.condition(out, names, literals),
+        }
+        if (is_pinned) try out.writeAll(")");
+    }
+
     /// Makes a call of an aggregate function with the right number of arguments.
     fn aggregateCall(self: *Builder, has_rowid: bool, names: []const []const u8) ![]const u8 {
         if (self.chance(1, 5)) return self.pick(&.{ "count(*)", "count(*)", "count()" });
@@ -767,4 +981,16 @@ test "query_gen: a seed always makes the same script, and another seed makes ano
     const other = try generate(arena, 2);
     try testing.expect(!std.mem.eql(u8, first.setup, other.setup));
     try testing.expect(!std.mem.eql(u8, first.queries[0].sql, other.queries[0].sql));
+}
+
+test "query_gen: a seed always makes the same joins, and they have two or three tables" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generateJoins(arena, 1);
+    try testing.expectEqualDeep(first, try generateJoins(arena, 1));
+    try testing.expectEqual(join_count, first.queries.len);
+    var counts: [2]usize = @splat(0);
+    for (first.queries) |query| counts[query.table_count - 2] += 1;
+    for (counts) |count| try testing.expect(count > join_count / 5);
 }

@@ -2,7 +2,7 @@
 //!
 //! This has two steps. `Preparer` turns the tree of `resolve` into an `Expression` once, and `evaluate`
 //! computes that for each row. An `Expression` knows a column only by its place in the row, so nothing
-//! here knows where a row comes from.
+//! here knows where a row comes from. The values of one row can come from several tables.
 //!
 //! All text is UTF-8, and so are the bytes of blobs that are read as text.
 //!
@@ -56,7 +56,7 @@ pub const PrepareError = Allocator.Error || functions.FindError || error{
     TooManyAggregates,
     /// There is an aggregate function where there can be none.
     MisusedAggregate,
-    /// There is a function that only sqlite3 has, `->`, `->>`, or a column of another table than the first.
+    /// There is a function that only sqlite3 has, `->`, `->>`, or a name for the columns of several tables of a `FULL JOIN`.
     Unsupported,
 };
 
@@ -69,13 +69,22 @@ pub const Error = functions.CallError || like.Error;
 
 /// What a value of a row is.
 pub const Source = union(enum) {
-    /// The index of the column in `Definition.columns`.
-    column: usize,
-    rowid,
+    column: resolve.Reference.Column,
+    /// The rowid of the table with this index in `Query.tables`.
+    rowid: usize,
     /// The result of an aggregate function, by its index in `Aggregates.calls`.
     aggregate: usize,
     /// The value of a term of the `GROUP BY`, by its index in there.
     key: usize,
+
+    /// The index in `Query.tables` of the table that the value is read from. null if it is computed.
+    pub fn table(self: Source) ?usize {
+        return switch (self) {
+            .column => |column| column.table,
+            .rowid => |index| index,
+            .aggregate, .key => null,
+        };
+    }
 };
 
 /// A call of an aggregate function, which is computed from many rows.
@@ -755,13 +764,15 @@ pub fn writtenTruth(resolved: *const Resolved) ?bool {
 pub const Preparer = struct {
     /// Owns the expressions. They also point into the trees that they were made from.
     arena: Allocator,
-    /// The table that the names were found in. null if there is no `FROM`.
-    definition: ?*const Definition = null,
+    /// The tables that the names were found in, in the order of `Query.tables`. Empty if there is no `FROM`.
+    definitions: []const *const Definition = &.{},
     /// The value of each variable, in the order of the numbers. The expressions point to these. There have to be as
     /// many as the highest number of a variable.
     variables: []const Value = &.{},
     /// What a row has to hold for `evaluate`, in order. Each `prepare` adds what it needs.
     columns: std.ArrayList(Source) = .empty,
+    /// If given, the place of each value that an expression needs is added here, also if it is in `columns` already.
+    uses: ?*std.ArrayList(usize) = null,
     /// Where to add the calls of aggregate functions. null if there can be none.
     aggregates: ?*Aggregates = null,
     /// sqlite3 looks for all functions first, and the message is about the last one that it did not find.
@@ -817,7 +828,7 @@ pub const Preparer = struct {
         // The error is compared without its optional. Zig 0.17.1 can take two different optional errors for the same one in a debug
         // build for x86_64.
         const is_misused = if (refusal) |err| err == error.MisusedAggregate else false;
-        const is_noticed = is_misused and prepared.is_constant and self.definition != null;
+        const is_noticed = is_misused and prepared.is_constant and self.definitions.len > 0;
         if (refusal) |err| if (is_computed or is_noticed) return err;
         return .{ .expression = prepared.expression, .collation = collation };
     }
@@ -963,8 +974,8 @@ pub const Preparer = struct {
     fn referencePart(self: *Preparer, reference: resolve.Reference) PrepareError!*Part {
         const source: Source = switch (reference) {
             .boolean => |value| return self.known(value, &.{}),
-            .column => |column| if (column.table == 0) .{ .column = column.index } else return error.Unsupported,
-            .rowid => |table| if (table == 0) .rowid else return error.Unsupported,
+            .column => |column| .{ .column = column },
+            .rowid => |table| .{ .rowid = table },
             .merged => return error.Unsupported,
             .alias => |expression| {
                 const result = try self.part(expression);
@@ -976,7 +987,7 @@ pub const Preparer = struct {
         result.is_constant = false;
         result.affinity = .integer;
         if (source == .column) {
-            const column = &self.definition.?.columns[source.column];
+            const column = &self.definitions[source.column.table].columns[source.column.index];
             result.affinity = column.affinity;
             result.collations.column = column.collation;
         }
@@ -985,9 +996,12 @@ pub const Preparer = struct {
 
     /// The place of the value in the row. Adds it if it is not there yet.
     pub fn placeOf(self: *Preparer, source: Source) Allocator.Error!usize {
-        for (self.columns.items, 0..) |other, i| if (std.meta.eql(source, other)) return i;
-        try self.columns.append(self.arena, source);
-        return self.columns.items.len - 1;
+        const place = for (self.columns.items, 0..) |other, i| {
+            if (std.meta.eql(source, other)) break i;
+        } else self.columns.items.len;
+        if (place == self.columns.items.len) try self.columns.append(self.arena, source);
+        if (self.uses) |uses| try uses.append(self.arena, place);
+        return place;
     }
 
     fn collated(self: *Preparer, operand: *const Part, collation: []const u8) PrepareError!*Part {
@@ -1278,7 +1292,7 @@ const test_table = "CREATE TABLE t(k INTEGER PRIMARY KEY, i INT, s TEXT, x, c TE
 fn testValue(source: Source) Value {
     return switch (source) {
         .rowid => .{ .integer = 7 },
-        .column => |index| ([_]Value{ .null, .{ .integer = 1 }, .{ .text = "1" }, .{ .integer = 1 }, .{ .text = "abc" }, .{ .real = 1 }, .null })[index],
+        .column => |column| ([_]Value{ .null, .{ .integer = 1 }, .{ .text = "1" }, .{ .integer = 1 }, .{ .text = "abc" }, .{ .real = 1 }, .null })[column.index],
         .aggregate, .key => unreachable, // Only a statement with groups has these.
     };
 }
@@ -1297,7 +1311,7 @@ fn evaluateSource(arena: Allocator, source: []const u8, purpose: Purpose) !Value
     var reader: @import("sql_select.zig").Reader = .init(arena, try std.mem.concat(arena, u8, &.{ "SELECT ", source, " FROM t" }));
     const select = (try reader.next()).?;
     const query = try resolve.resolve(arena, &select, &.{entry});
-    var preparer: Preparer = .{ .arena = arena, .definition = query.tables[0].definition };
+    var preparer: Preparer = .{ .arena = arena, .definitions = &.{query.tables[0].definition} };
     const expression = try preparer.prepare(&query.columns[0].expression);
     const row = try arena.alloc(Value, preparer.columns.items.len);
     for (row, preparer.columns.items) |*value, column| value.* = testValue(column);
@@ -1513,7 +1527,7 @@ test "evaluate: a term of ORDER BY has the collation of its column, unless one i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
-    var preparer: Preparer = .{ .arena = arena, .definition = &definition };
+    var preparer: Preparer = .{ .arena = arena, .definitions = &.{&definition} };
     const rowid: Resolved = .{ .name = .{ .rowid = 0 } };
     const c: Resolved = .{ .name = .{ .column = .{ .index = 4 } } };
     const e: Resolved = .{ .name = .{ .column = .{ .index = 6 } } };
@@ -1540,12 +1554,12 @@ test "evaluate: each column is read once, at its place in the row" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const definition = (try @import("create_table.zig").parse(arena, test_table)).?;
-    var preparer: Preparer = .{ .arena = arena, .definition = &definition };
+    var preparer: Preparer = .{ .arena = arena, .definitions = &.{&definition} };
     const column: Resolved = .{ .name = .{ .column = .{ .index = 2 } } };
     const rowid: Resolved = .{ .name = .{ .rowid = 0 } };
     const first = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &column, .right = &rowid } });
     const second = try preparer.prepare(&.{ .binary = .{ .operator = .concat, .left = &rowid, .right = &column } });
-    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = 2 }, .rowid }), preparer.columns.items);
+    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .column = .{ .index = 2 } }, .{ .rowid = 0 } }), preparer.columns.items);
     const row = [_]Value{ .{ .text = "a" }, .{ .integer = 5 } };
     var budget: Budget = .{ .gpa = testing.allocator };
     var memory: Memory = .init(&budget);
@@ -1566,17 +1580,17 @@ test "evaluate: calls of aggregate functions are collected, and each of them onl
     const min: Resolved = .{ .call = .{ .name = .{ .text = "MIN" }, .arguments = &.{written} } };
     const same_max: Resolved = .{ .call = .{ .name = .{ .text = "Max" }, .arguments = &.{.{ .name = .{ .alias = &c } }} } };
 
-    var rows: Preparer = .{ .arena = arena, .definition = &definition };
+    var rows: Preparer = .{ .arena = arena, .definitions = &.{&definition} };
     var aggregates: Aggregates = .{ .arguments = &rows };
-    var results: Preparer = .{ .arena = arena, .definition = &definition, .aggregates = &aggregates };
+    var results: Preparer = .{ .arena = arena, .definitions = &.{&definition}, .aggregates = &aggregates };
     _ = try results.prepare(&.{ .binary = .{ .operator = .concat, .left = &max, .right = &c } });
     _ = try results.prepare(&.{ .binary = .{ .operator = .concat, .left = &count, .right = &same_max } });
     // Around a function, only a written collation counts, and not that of the column.
     try testing.expectEqual(.binary, (try results.prepareTerm(&max, true)).collation);
     try testing.expectEqual(.rtrim, (try results.prepareTerm(&min, true)).collation);
 
-    try testing.expectEqualDeep(@as([]const Source, &.{.{ .column = 4 }}), rows.columns.items);
-    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .aggregate = 0 }, .{ .column = 4 }, .{ .aggregate = 1 }, .{ .aggregate = 2 } }), results.columns.items);
+    try testing.expectEqualDeep(@as([]const Source, &.{.{ .column = .{ .index = 4 } }}), rows.columns.items);
+    try testing.expectEqualDeep(@as([]const Source, &.{ .{ .aggregate = 0 }, .{ .column = .{ .index = 4 } }, .{ .aggregate = 1 }, .{ .aggregate = 2 } }), results.columns.items);
     for ([_]struct { aggregate.Function, Collation }{ .{ .max, .nocase }, .{ .count, .binary }, .{ .min, .rtrim } }, aggregates.calls.items) |expected, call| {
         try testing.expectEqual(expected, .{ call.function, call.collation });
     }
