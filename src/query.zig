@@ -18,6 +18,10 @@
 //! answer is the same as without the index. If there is no room for the pages of the index, or for what the statement holds, it runs again without it.
 //! A rowid in the index that the table does not have gives `error.Corrupt`.
 //!
+//! If that index has every column that the statement needs, in any part of it, no page of the table is read. The rowid is in every index. The values come from the
+//! items of the index, and the rows still come in the order of the table. Then nobody notices damage in the table, or a row that is missing there, as in sqlite3. An index that the
+//! conditions are not looked for in is never read in the place of the table.
+//!
 //! All of this is the same for a `WITHOUT ROWID` table, with the primary key in the place of the rowid. Its rows are in the order of the primary key, so conditions on
 //! the first columns of that are looked for in the table itself, also with `NOT INDEXED`.
 //!
@@ -332,12 +336,13 @@ pub const Plan = struct {
         };
 
         const sources = preparer.columns.items;
+        const source: scan.Plan = try .init(arena, source_tables, prepared_conditions, &.{ sources, results.columns.items }, sources.len);
         const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
         const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end, .columns);
         return .{
             .arena = arena_state,
-            .source = .init(source_tables, prepared_conditions, sources.len),
+            .source = source,
             .keys = if (is_sorted) keys else &.{},
             .key_terms = if (is_sorted) key_terms else &.{},
             .columns = columns,

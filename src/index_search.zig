@@ -22,6 +22,9 @@
 //! nothing is collected. If the conditions settle the whole primary key, there is at most one row for each value, so no other index is
 //! used. If they only limit its first column, another index is used only for an `=`, `IS`, or `IN`.
 //!
+//! If the items have every column that the statement needs, the table is not read at all. Then it is collected where the items are, and they are read again in the order
+//! that their rows have in the table. So the answer is the same, and a long value is read only if it is needed. Of several indexes that are as good, one like that is used.
+//!
 //! If that would be no gain or is in doubt, the answer is that any row can meet the conditions. This is so if one of the values is refused when it is computed, and
 //! if there are about as many items to read as the file has pages, or if their primary keys are too long to collect.
 
@@ -150,6 +153,16 @@ pub const Search = struct {
     /// What the conditions say about the column after those of `keys`. null if that is nothing.
     limits: ?Limits = null,
     target: Target = .rowid,
+    /// How to read the rows from the items alone. null if something is needed that they do not have, or if `target` is `row`.
+    cover: ?Cover = null,
+
+    /// Where the columns of the table are in an item.
+    pub const Cover = struct {
+        /// For each of `Definition.record_columns`, which value of the item it is. null if it has none.
+        positions: []const ?usize,
+        /// How many values an item has.
+        value_count: usize,
+    };
 
     /// What the items tell about the rows that they belong to.
     pub const Target = union(enum) {
@@ -242,17 +255,56 @@ pub const Search = struct {
         errdefer found.deinit();
         var held: usize = 0;
         while (try items.next(&cursor)) {
-            held +|= @sizeOf([]const Value) + column_count * @sizeOf(Value) +| try cursor.contentLen();
+            held +|= @sizeOf(FoundKeys.Found) + column_count * @sizeOf(Value) +| try cursor.contentLen();
             if (!try items.takeStep(&cursor) or held > items.step_limit * max_key_len) {
                 found.deinit();
                 return null;
             }
             const values = try found.arena.allocator().alloc(Value, column_count);
             try cursor.readValues(found.arena.allocator(), primary_key.places, values);
-            try found.keys.append(gpa, values);
+            try found.keys.append(gpa, .{ .values = values, .place = cursor.itemPlace() });
         }
         found.sort();
         return found;
+    }
+
+    /// Like `find` or `findKeys`, but tells where the items are, in the order that their rows have in the table. `gpa` owns the result. Can be called only
+    /// if there is a `cover`.
+    pub fn findItems(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?[]const FoundItem {
+        switch (self.target) {
+            .row => unreachable, // The items are the table.
+            .primary_key => {
+                var found = try self.findKeys(gpa, memory, pager, usable_size) orelse return null;
+                defer found.deinit();
+                const list = try gpa.alloc(FoundItem, found.keys.items.len);
+                for (list, found.keys.items) |*item, key| item.* = .{ .rowid = 0, .place = key.place };
+                return list;
+            },
+            .rowid => {},
+        }
+        var items = try self.start(memory, pager) orelse return null;
+        var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
+        defer cursor.deinit();
+        var found: std.ArrayList(FoundItem) = .empty;
+        defer found.deinit(gpa);
+        while (try items.next(&cursor)) {
+            if (!try items.takeStep(&cursor)) return null;
+            try found.append(gpa, .{ .rowid = try cursor.readRowid(self.key_len), .place = cursor.itemPlace() });
+        }
+        std.mem.sortUnstable(FoundItem, found.items, {}, struct {
+            fn isBefore(_: void, a: FoundItem, b: FoundItem) bool {
+                return a.rowid < b.rowid;
+            }
+        }.isBefore);
+        // Only in a broken index, a row has two items.
+        var len: usize = 0;
+        for (found.items) |item| {
+            if (len > 0 and found.items[len - 1].rowid == item.rowid) continue;
+            found.items[len] = item;
+            len += 1;
+        }
+        found.shrinkRetainingCapacity(len);
+        return try found.toOwnedSlice(gpa);
     }
 
     /// Which items are read for one value from every list. They follow each other in the index.
@@ -369,15 +421,28 @@ pub const Items = struct {
     }
 };
 
+/// An item that stands for its row, because nothing else of the row is needed.
+pub const FoundItem = struct {
+    /// 0 if the table has no rowids.
+    rowid: i64,
+    place: index_cursor.ItemPlace,
+};
+
 /// Primary keys of rows of a `WITHOUT ROWID` table, in the order of the table.
 pub const FoundKeys = struct {
     /// Owns the values.
     arena: std.heap.ArenaAllocator,
     /// How the table is sorted by each value of a key.
     terms: []const Term,
-    keys: std.ArrayList([]const Value) = .empty,
+    keys: std.ArrayList(Found) = .empty,
     /// How many of `keys` were looked for.
     used_count: usize = 0,
+
+    const Found = struct {
+        values: []const Value,
+        /// Where the item is that the key comes from.
+        place: index_cursor.ItemPlace,
+    };
 
     /// Frees all memory.
     pub fn deinit(self: *FoundKeys) void {
@@ -389,14 +454,14 @@ pub const FoundKeys = struct {
     /// Also leaves out keys that are there more than once.
     fn sort(self: *FoundKeys) void {
         const keys = self.keys.items;
-        std.mem.sortUnstable([]const Value, keys, self.terms, struct {
-            fn isBefore(terms: []const Term, a: []const Value, b: []const Value) bool {
-                return orderKeys(terms, a, b) == .lt;
+        std.mem.sortUnstable(FoundKeys.Found, keys, self.terms, struct {
+            fn isBefore(terms: []const Term, a: FoundKeys.Found, b: FoundKeys.Found) bool {
+                return orderKeys(terms, a.values, b.values) == .lt;
             }
         }.isBefore);
         var len: usize = 0;
         for (keys) |key| {
-            if (len > 0 and orderKeys(self.terms, keys[len - 1], key) == .eq) continue;
+            if (len > 0 and orderKeys(self.terms, keys[len - 1].values, key.values) == .eq) continue;
             keys[len] = key;
             len += 1;
         }
@@ -415,7 +480,7 @@ pub const FoundKeys = struct {
     /// such row, the file is corrupt.
     pub fn next(self: *FoundKeys, cursor: *IndexCursor) index_cursor.Error!bool {
         if (self.used_count == self.keys.items.len) return false;
-        const key = self.keys.items[self.used_count];
+        const key = self.keys.items[self.used_count].values;
         self.used_count += 1;
         if (!try cursor.seek(self.terms, key, .first) or !try cursor.startsWith(self.terms, key)) return error.Corrupt;
         return true;
@@ -563,8 +628,9 @@ pub const Finder = struct {
         };
     }
 
-    /// Returns null if no index helps with the conditions that were added.
-    pub fn choose(self: *const Finder) Allocator.Error!?Search {
+    /// Returns null if no index helps with the conditions that were added. `needed` has the index in `Definition.columns` of every column that the statement
+    /// needs, besides the rowid.
+    pub fn choose(self: *const Finder, needed: []const usize) Allocator.Error!?Search {
         if (self.columns.len == 0) return null;
         var best: ?Search = null;
         var best_index: *const Index = undefined;
@@ -575,11 +641,12 @@ pub const Finder = struct {
                 found.target = .row;
                 // There is at most one row for each way to take the values.
                 if (found.keys.len == index.key.len) return found;
-            }
+            } else found.cover = try self.coverOf(index, needed);
             if (best) |*other| {
                 // The primary key needs no other tree than that of the table, so it comes before a range in an index.
                 if (other.target == .row and found.keys.len == 0) continue;
-                if (!isBetter(&found, other)) continue;
+                const needs_no_table = found.cover != null and other.cover == null and other.target != .row and !isBetter(other, &found);
+                if (!isBetter(&found, other) and !needs_no_table) continue;
             }
             best = found;
             best_index = index;
@@ -588,6 +655,24 @@ pub const Finder = struct {
             search.target = .{ .primary_key = try self.primaryKeyIn(best_index) };
         };
         return best;
+    }
+
+    /// Returns null if the items of `index` do not have all of these columns.
+    fn coverOf(self: *const Finder, index: *const Index, needed: []const usize) Allocator.Error!?Search.Cover {
+        const columns = try index.columns(self.arena);
+        const positions = try self.arena.alloc(?usize, self.definition.record_columns.len);
+        for (positions, self.definition.record_columns) |*position, wanted| {
+            // Whatever its collation is, the value is stored as it is.
+            position.* = for (columns, 0..) |column, i| {
+                if (column.source == .column and column.source.column == wanted) break i;
+            } else null;
+        }
+        for (needed) |wanted| {
+            // Like `scan.TableNeeds`, this takes the first place if the primary key has a column twice.
+            const at = std.mem.findScalar(usize, self.definition.record_columns, wanted) orelse return null;
+            if (positions[at] == null) return null;
+        }
+        return .{ .positions = positions, .value_count = columns.len };
     }
 
     /// Where the items of `index` have the primary key of the table, which has no rowids.
@@ -695,7 +780,7 @@ fn chosen(arena: Allocator, table: []const u8, indexes: []const []const u8, cond
         prepared.* = (try preparer.prepareCondition(one.expression)).expression;
         try finder.add(one.expression, prepared, uses.items);
     }
-    const search = try finder.choose() orelse return "none";
+    const search = try finder.choose(&.{}) orelse return "none";
     var out: std.Io.Writer.Allocating = .init(arena);
     // The root pages count from 1 too, and page 1 is never one of an index.
     if (search.target == .row) try out.writer.writeAll("key:") else try out.writer.print("i{d}:", .{search.root_page});
@@ -1130,7 +1215,8 @@ test "index_search: the primary keys of an index are given once, in the order of
     defer found.deinit();
     try testing.expectEqual(0, fixture.borrowed());
     const expected = [_][]const Value{ &.{ .{ .integer = 3 }, .{ .text = "B" } }, &.{ .{ .integer = 2 }, .{ .text = "a" } }, &.{ .{ .integer = 2 }, .{ .text = "b" } }, &.{ .{ .integer = 1 }, .{ .text = "A" } } };
-    try testing.expectEqualDeep(@as([]const []const Value, &expected), found.keys.items);
+    try testing.expectEqual(expected.len, found.keys.items.len);
+    for (expected, found.keys.items) |values, key| try testing.expectEqualDeep(values, key.values);
 
     // The table has the first two rows, but not the third.
     {

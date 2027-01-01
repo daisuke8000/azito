@@ -39,6 +39,7 @@ carol	1	25
   - [ ] Window, date, JSON, and most math functions
   - [ ] Files whose text is UTF-16
   - [x] Finding rows with an index, or the primary key of a `WITHOUT ROWID` table, for `=`, `IS`, `IN`, and ranges on one table
+  - [x] Reading only the index if it has every column that is needed
   - [ ] Finding rows with an index, for joins
 - [ ] Writes
 - [ ] Crash safety

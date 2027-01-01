@@ -615,7 +615,7 @@ const Builder = struct {
         self.random.shuffle([]const u8, conditions.items);
         const where = try std.mem.join(self.arena, " AND ", conditions.items);
 
-        if (from.primary_key) |primary_key| return self.keyedQuery(from, primary_key, where);
+        if (from.primary_key) |primary_key| return self.keyedQuery(from, primary_key, key, where);
         const column = self.pick(from.columns);
         const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
             0, 1, 2 => .rows,
@@ -624,7 +624,8 @@ const Builder = struct {
             else => .groups,
         };
         const result = switch (kind) {
-            .rows, .ordered => self.pick(&.{ "rowid, *", "rowid, a, pad", "rowid, typeof(b), c", "rowid, a || b", "rowid" }),
+            // An index can have all that is needed for the first of these.
+            .rows, .ordered => if (self.chance(1, 3)) try self.format("rowid, {s}", .{try std.mem.join(self.arena, ", ", key)}) else self.pick(&.{ "rowid, *", "rowid, a, pad", "rowid, typeof(b), c", "rowid, a || b", "rowid" }),
             // Without other functions, the last two need only one row.
             .all_rows => self.pick(&.{ "count(*), min(rowid), max(rowid)", "count(a), count(DISTINCT typeof(b))", "max(rowid), a, b, pad", "min(rowid)", "max(rowid)" }),
             .groups => try self.format("typeof({s}), count(*), max(rowid)", .{column}),
@@ -654,11 +655,11 @@ const Builder = struct {
     }
 
     /// Makes a statement with the condition `where` on a `WITHOUT ROWID` table. Nothing in it depends on the order of the rows, or on which of several equal
-    /// values is given.
-    fn keyedQuery(self: *Builder, from: *const IndexedTable, primary_key: []const []const u8, where: []const u8) !Query {
+    /// values is given. `key` has the columns of an index, which can have all that is needed.
+    fn keyedQuery(self: *Builder, from: *const IndexedTable, primary_key: []const []const u8, key: []const []const u8, where: []const u8) !Query {
         const column = self.pick(from.columns);
         const result, const rest: []const u8, const kind: enum { rows, ordered, all_rows, groups } = switch (self.below(8)) {
-            0, 1, 2 => .{ self.pick(&.{ "*", "a, pad", "typeof(b), c", "a || b", "pad, a, b, c" }), "", .rows },
+            0, 1, 2 => .{ if (self.chance(1, 3)) try std.mem.join(self.arena, ", ", key) else self.pick(&.{ "*", "a, pad", "typeof(b), c", "a || b", "pad, a, b, c" }), "", .rows },
             3, 4, 5 => ordered: {
                 var order: Io.Writer.Allocating = .init(self.arena);
                 try order.writer.writeAll(" ORDER BY ");

@@ -45,6 +45,13 @@ pub const Bound = enum {
     after,
 };
 
+/// Where an item is in the file. It stays there as long as the file does not change.
+pub const ItemPlace = struct {
+    page: u32,
+    /// Which cell of the page it is, counting from 0.
+    cell: u32,
+};
+
 /// Points to one item of an index. A new cursor points to no item.
 ///
 /// Only the page of the current item and the pages from the root to it are kept borrowed. Nothing
@@ -170,6 +177,25 @@ pub const IndexCursor = struct {
             values[at] = try field.decode(bytes);
         }
         if (try fields.next() != null) return error.Corrupt;
+    }
+
+    /// Where the current item is, for `goTo`. Can be called only while the cursor points to an item.
+    pub fn itemPlace(self: *const IndexCursor) ItemPlace {
+        const level = &self.path.levels[self.path.depth - 1];
+        return .{ .page = level.page.number, .cell = @intCast(level.index) };
+    }
+
+    /// Moves to the item at a place that `itemPlace` gave, and borrows only its page. The pages above that are not known then, so the cursor can read
+    /// the item, but not move to the next or previous one.
+    pub fn goTo(self: *IndexCursor, wanted: ItemPlace) Error!void {
+        self.restart(.forward);
+        _ = try self.path.settle(self.cellAt(wanted));
+    }
+
+    fn cellAt(self: *IndexCursor, wanted: ItemPlace) Error!?Cell {
+        try self.path.push(wanted.page);
+        self.path.top().index = wanted.cell;
+        return try self.path.readCell();
     }
 
     /// The length of the whole content of the current item, which fits in the file. Can be called only while the cursor points to
@@ -452,6 +478,28 @@ test "index cursor: items of leaves and interior pages are read in tree order" {
     // Past the end, the cursor does not move and borrows nothing.
     try testing.expect(!try cursor.next());
     try testing.expectEqual(0, fixture.borrowed());
+}
+
+test "index cursor: an item is found again by its place" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&sound_nodes, .{ .capacity = 3 });
+    defer fixture.deinit();
+    var cursor = fixture.indexCursor(2);
+    defer cursor.deinit();
+    var places: [sound_items.len]ItemPlace = undefined;
+    for (&places, 0..) |*place, i| {
+        try testing.expect(try if (i == 0) cursor.first() else cursor.next());
+        place.* = cursor.itemPlace();
+    }
+    // Twice, which is more often than the leaves of the tree can be read in one walk.
+    for (0..2) |_| for (0..places.len) |i| {
+        const at = (i * 5 + 3) % places.len;
+        try cursor.goTo(places[at]);
+        const content = try cursor.readContent(testing.failing_allocator);
+        defer content.deinit(testing.failing_allocator);
+        try testing.expectEqualStrings(sound_items[at], content.bytes);
+        try testing.expectEqual(1, fixture.borrowed());
+    };
 }
 
 test "index cursor: an empty index is one empty leaf" {
