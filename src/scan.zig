@@ -90,8 +90,8 @@ pub const Conditions = struct {
             of_table.* = .{
                 .by_row = one.by_row.items,
                 .searches = one.searches.items,
-                .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items),
-                .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items),
+                .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
+                .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
             };
         }
         return .{ .constant = constant.items, .by_table = by_table };
@@ -154,16 +154,21 @@ pub const Scan = struct {
         walk: ?Walk = null,
         /// Whether the cursor is at a row.
         is_at_row: bool = false,
-        /// Whether all rows were read before.
-        was_read: bool = false,
-        /// Whether what is read from the current row adds to what the statement can hold. A row adds to it only the first time. If it did so
-        /// for each row of the other tables, a few small tables would be enough to use up the memory.
-        is_counted: bool = false,
+        /// Which row of `ranges` the current one is, counting from 0. The file does not change while it is read, so each row has the same
+        /// number every time.
+        row_number: usize = 0,
+        /// For each row, by its number, what it added to what the statement can hold already. It does so only once for each purpose, whenever
+        /// that is. If it did so for each row of the other tables, a few small tables would be enough to use up the memory. The first table is
+        /// read only once, so there this has only the current row. Rows at the end that added nothing yet can be missing.
+        counted: std.ArrayList(Counted) = .empty,
         /// Owns what was read from the current row while the tables after it are read. The last table does not need it for that.
         memory: evaluate.Memory,
         /// Those of this table and of the ones before it that the conditions need.
         values: []const record.Value = &.{},
     };
+
+    /// What a row was needed for. This takes one byte for each row of a table.
+    const Counted = std.EnumSet(Needs.Purpose);
 
     /// Reads and computes nothing.
     pub fn init(gpa: Allocator, plan: *const Plan, keeps_rows: bool) Allocator.Error!Scan {
@@ -181,7 +186,10 @@ pub const Scan = struct {
     /// Frees the memory and the cursors.
     pub fn deinit(self: *Scan) void {
         for (self.cursors.items) |*cursor| cursor.deinit();
-        for (self.levels) |*level| level.memory.deinit();
+        for (self.levels) |*level| {
+            level.counted.deinit(level.memory.budget.gpa);
+            level.memory.deinit();
+        }
         self.arena.deinit();
         self.* = undefined;
     }
@@ -209,10 +217,8 @@ pub const Scan = struct {
         else
             return null;
         if (self.keeps_rows) {
-            const is_counted = for (self.levels) |*level| {
-                if (level.is_counted) break true;
-            } else self.levels.len == 0;
-            if (is_counted) memory.budget.allow(allowance_per_row);
+            if (self.levels.len == 0) memory.budget.allow(allowance_per_row);
+            for (0..self.levels.len) |table| if (try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
         }
         return values;
     }
@@ -225,12 +231,23 @@ pub const Scan = struct {
     pub fn read(self: *Scan, memory: *evaluate.Memory, needs: *const Needs, values: []record.Value) Cursor.Error!void {
         for (needs.by_table) |*of_table| {
             try of_table.read(memory.uncounted(), &self.cursors.items[of_table.table], values);
-            if (!self.keeps_rows or !self.levels[of_table.table].is_counted) continue;
+            if (!self.keeps_rows or !try self.countOnce(of_table.table, needs.purpose)) continue;
             for (of_table.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
                 .text, .blob => |content| allowed_copies *| content.len,
                 .null, .integer, .real => 0,
             });
         }
+    }
+
+    /// Whether the current row of the table with this index did not add to what the statement can hold for this purpose yet. From now on, it did.
+    fn countOnce(self: *Scan, table: usize, purpose: Needs.Purpose) Allocator.Error!bool {
+        const level = &self.levels[table];
+        const index = if (table == 0) 0 else level.row_number;
+        const counted = &level.counted;
+        if (index >= counted.items.len) try counted.appendNTimes(level.memory.budget.gpa, .empty, index + 1 - counted.items.len);
+        if (counted.items[index].contains(purpose)) return false;
+        counted.items[index].insert(purpose);
+        return true;
     }
 
     /// Computes which rowids the conditions let through in the table with this index, if they limit them.
@@ -294,7 +311,6 @@ pub const Scan = struct {
     /// Moves the last table to its next row for which the conditions are true. When it has no more, moves the one before it and starts again with
     /// the last one, and so on.
     fn nextJoined(self: *Scan, memory: *evaluate.Memory, is_first: bool) Error!?[]record.Value {
-        for (self.levels) |*level| level.is_counted = false;
         const last = self.levels.len - 1;
         var table = if (is_first) 0 else last;
         while (true) {
@@ -326,11 +342,9 @@ pub const Scan = struct {
             try if (is_first) cursor.last() else cursor.previous()
         else
             try if (is_first) cursor.first() else cursor.next();
-        if (!level.is_at_row) {
-            level.was_read = true;
-            return false;
-        }
-        level.is_counted = !level.was_read;
+        if (!level.is_at_row) return false;
+        level.row_number = if (is_first) 0 else level.row_number + 1;
+        if (table == 0) level.counted.clearRetainingCapacity();
         return level.first_row_error orelse true;
     }
 
@@ -366,25 +380,41 @@ pub const Scan = struct {
 pub const Needs = struct {
     /// Only the tables that something has to be read from.
     by_table: []const TableNeeds,
+    purpose: Purpose,
 
     /// Nothing has to be read.
-    pub const none: Needs = .{ .by_table = &.{} };
+    pub const none: Needs = .{ .by_table = &.{}, .purpose = .row };
+
+    /// What the values are needed for. Each part of a statement that reads values of its own has another one, because a row can be needed for
+    /// one of them long before it is for the next.
+    pub const Purpose = enum {
+        /// Not for its values, but because the conditions keep it.
+        row,
+        conditions,
+        later_conditions,
+        keys,
+        columns,
+        group_terms,
+        arguments,
+        /// What is beside the aggregate functions.
+        group_values,
+    };
 
     /// For the places from `start` to `end`. `sources` are those of all places.
-    pub fn init(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, start: usize, end: usize) Allocator.Error!Needs {
+    pub fn init(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, start: usize, end: usize, purpose: Purpose) Allocator.Error!Needs {
         const places = try arena.alloc(usize, end - start);
         for (places, start..) |*place, number| place.* = number;
-        return ofPlaces(arena, definitions, sources, places);
+        return ofPlaces(arena, definitions, sources, places, purpose);
     }
 
     /// For some of the places.
-    fn ofPlaces(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, places: []const usize) Allocator.Error!Needs {
+    fn ofPlaces(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, places: []const usize, purpose: Purpose) Allocator.Error!Needs {
         var by_table: std.ArrayList(TableNeeds) = .empty;
         for (definitions, 0..) |definition, table| {
             const found: TableNeeds = try .init(arena, table, definition, sources, places);
             if (found.stored.len > 0 or found.rowid_place != null) try by_table.append(arena, found);
         }
-        return .{ .by_table = by_table.items };
+        return .{ .by_table = by_table.items, .purpose = purpose };
     }
 };
 

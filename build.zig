@@ -223,10 +223,18 @@ pub fn build(b: *std.Build) void {
         "damage-rounds",
         "How many broken copies of each fixture the crash tests try (default 20)",
     ) orelse 20);
+    const has_crash_traces = b.option(
+        bool,
+        "crash-traces",
+        "Show where a crash test failed. Needs much more time and memory, so use it with -Dtest-filter (default false)",
+    ) orelse false;
     const damage_module = b.createModule(.{
         .root_source_file = b.path("test/damage_tests.zig"),
         .target = target,
         .optimize = optimize,
+        // With debug information, the allocator of the tests records where each allocation came from, and zig 0.17.1 never frees some of what
+        // it needs for that. These tests make so many allocations that this can take more than 1 GB. Every check still runs without it.
+        .strip = if (has_crash_traces) null else true,
         .imports = &.{
             .{ .name = "azito", .module = azito },
             .{ .name = "cli", .module = b.createModule(.{

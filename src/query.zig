@@ -68,8 +68,8 @@
 //! the aggregate functions are the ones that sqlite3 has by default. If the values that are computed for one row and
 //! everything that is kept in memory from one row to the next take more than `Database.Options.max_held` together, the statement is
 //! refused with `error.TooBig`, where sqlite3 has a limit only for each value alone. What is read from the table adds to that limit,
-//! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it only once, and not again for each row of another
-//! table that it is joined with, so a few small tables cannot use up the memory either.
+//! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
+//! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
 //! No index is used, and sqlite3 can choose other rows to read. This can be seen in seven ways:
 //!
@@ -306,9 +306,9 @@ pub const Plan = struct {
         };
 
         const sources = preparer.columns.items;
-        const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count);
+        const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
-        const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end);
+        const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end, .columns);
         return .{
             .arena = arena_state,
             .source = .init(source_tables, prepared_conditions, sources.len),
@@ -417,7 +417,7 @@ const Grouping = struct {
         const is_ordered = has_same_terms and (!has_rowid or rowid_range.isRowid(&query.group_by[0], 0));
         return .{
             .keys = keys,
-            .needs = try .init(arena, rows.definitions, rows.columns.items, first_place, rows.columns.items.len),
+            .needs = try .init(arena, rows.definitions, rows.columns.items, first_place, rows.columns.items.len, .group_terms),
             .collations = collations,
             .terms = terms,
             .has_rowid = has_rowid,
@@ -464,9 +464,9 @@ const Aggregation = struct {
         return .{
             .grouping = grouping,
             .calls = calls,
-            .argument_needs = try .init(arena, rows.definitions, rows.columns.items, argument_start, rows.columns.items.len),
+            .argument_needs = try .init(arena, rows.definitions, rows.columns.items, argument_start, rows.columns.items.len, .arguments),
             .sources = results.columns.items,
-            .row_needs = try .init(arena, rows.definitions, results.columns.items, 0, results.columns.items.len),
+            .row_needs = try .init(arena, rows.definitions, results.columns.items, 0, results.columns.items.len, .group_values),
             .having = having,
             .is_backward = if (grouping) |*one| one.is_backward else is_extreme_rowid and calls[0].function == .max,
             .needs_one_row = is_extreme_rowid and !rowid_range.areListed(searches),

@@ -575,6 +575,62 @@ test "query: a join is refused for the reason of sqlite3" {
     }.run);
 }
 
+test "query: the rows of a large table can be kept whichever row of another table they are joined with" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            // Only 2 of the 300 notes belong to the first row of `c`. The first 100 are short, and the others are 200,000 bytes together.
+            try create(arena, space, sqlite3, "notes.db",
+                \\CREATE TABLE c(id INTEGER PRIMARY KEY, name);
+                \\INSERT INTO c VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');
+                \\CREATE TABLE o(id INTEGER PRIMARY KEY, cid INT, note TEXT, body TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                \\INSERT INTO o SELECT i, CASE WHEN i IN (7, 150) THEN 1 ELSE 2 + i % 4 END,
+                \\  printf('%d-%.*c', i * 7919 % 1009, CASE WHEN i <= 100 THEN 1 ELSE 1000 END, 'x'),
+                \\  printf('%.*c%d', CASE WHEN i <= 100 THEN 1 ELSE 1000 END, 'y', i) FROM n;
+                \\CREATE TABLE w(k TEXT PRIMARY KEY, cid INT) WITHOUT ROWID;
+                \\INSERT INTO w SELECT note, cid FROM o;
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "notes.db");
+            defer opened.deinit();
+            const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = 16 * 1024 });
+            defer db.close();
+            for ([_]struct { usize, []const u8 }{
+                // The sort keys, the columns, or both.
+                .{ 300, "SELECT c.name, o.note FROM c JOIN o ON o.cid = c.id ORDER BY o.note" },
+                .{ 300, "SELECT c.name, o.note FROM o JOIN c ON o.cid = c.id ORDER BY o.note" },
+                .{ 300, "SELECT o.body FROM c JOIN o ON o.cid = c.id ORDER BY o.note" },
+                .{ 300, "SELECT o.body FROM c JOIN o ON o.cid = c.id ORDER BY o.cid, o.id" },
+                .{ 300, "SELECT k FROM c JOIN w ON w.cid = c.id ORDER BY k DESC" },
+                .{ 298, "SELECT o.body FROM c JOIN o ON o.cid = c.id WHERE c.id > 1 ORDER BY -o.id" },
+                // The conditions need the long text too.
+                .{ 300, "SELECT o.note FROM c JOIN o ON o.cid = c.id AND o.note <> c.name ORDER BY o.id + 1" },
+                // The long rows of `o` are found with the first row of `c`, but they are not among the first 100. So their columns are read only later.
+                .{ 100, "SELECT o.body FROM c, o WHERE c.id < 3 ORDER BY CASE c.id WHEN 1 THEN o.id ELSE -o.id END LIMIT 100" },
+                // The table in the middle, and the last one of three.
+                .{ 300, "SELECT o.body FROM c JOIN o ON o.cid = c.id JOIN c d ON d.id = 6 - c.id ORDER BY o.note" },
+                .{ 300, "SELECT o.body FROM c JOIN c d ON d.id = 6 - c.id JOIN o ON o.cid = d.id ORDER BY o.note" },
+                // The terms and the arguments.
+                .{ 300, "SELECT o.note, count(*) FROM c JOIN o ON o.cid = c.id GROUP BY o.note ORDER BY o.note" },
+                .{ 300, "SELECT o.id, max(o.note), o.body FROM c JOIN o ON o.cid = c.id GROUP BY o.id ORDER BY o.id" },
+                .{ 5, "SELECT c.id, count(DISTINCT o.note), max(o.body) FROM c JOIN o ON o.cid = c.id GROUP BY c.id ORDER BY c.id" },
+                .{ 1, "SELECT count(DISTINCT o.body) FROM c JOIN o ON o.cid = c.id" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "notes.db", db, &.{case[1]}, .same));
+            }
+            for ([_][]const u8{ "SELECT DISTINCT o.note FROM c JOIN o ON o.cid = c.id", "SELECT DISTINCT o.note FROM o JOIN c ON o.cid = c.id" }) |sql| {
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(300, try compare(arena, space, sqlite3, "notes.db", db, &.{sql}, .any));
+            }
+            // A row does not add to the limit again for each row that it is joined with.
+            for ([_][]const u8{ "SELECT c.id FROM c, c d, o, o p ORDER BY o.id + p.id", "SELECT o.body FROM c, c d, c e, o ORDER BY o.note" }) |sql| {
+                try testing.expectEqual(error.TooBig, (try answer(arena, db, sql)).refusal.?);
+            }
+        }
+    }.run);
+}
+
 const limited_tables = known_tables ++
     \\CREATE TABLE third(id INTEGER PRIMARY KEY, a);
     \\INSERT INTO third VALUES (1, 1), (2, 2), (3, -9223372036854775808), (4, 4), (5, 5);
