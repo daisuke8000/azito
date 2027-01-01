@@ -221,8 +221,10 @@ fn collect(arena: Allocator, source: []const u8) !Conditions {
     const entry: @import("schema.zig").Entry = .{ .object = .{ .table = .{ .definition = definition } }, .name = "t", .table_name = "t", .root_page = 2, .sql = sql };
     var reader: @import("sql_select.zig").Reader = .init(arena, source);
     const select = (try reader.next()).?;
-    const query = try resolve.resolve(arena, &select, &.{entry});
-    return .init(arena, &query);
+    // In the arena, because the conditions point into it.
+    const query = try arena.create(resolve.Query);
+    query.* = try resolve.resolve(arena, &select, &.{entry});
+    return .init(arena, query);
 }
 
 test "conditions: the WHERE comes first, and then the conditions of each join" {
