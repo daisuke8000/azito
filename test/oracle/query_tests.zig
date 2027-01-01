@@ -2173,7 +2173,8 @@ test "query: a range of an index is never the reason to refuse a statement" {
                 try testing.expect(try countPages(&opened, sql) < all_pages);
                 for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
                     errdefer std.debug.print("max_held: {d}\n", .{max_held});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, .{ .max_held = max_held });
                     defer db.close();
                     const expected = try answer(arena, db, without);
                     const outcome = try answer(arena, db, sql);
@@ -2305,7 +2306,8 @@ test "query: an index is never the reason to refuse a statement" {
                 errdefer std.debug.print("sql: {s}\n", .{sql});
                 for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
                     errdefer std.debug.print("max_held: {d}\n", .{max_held});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, .{ .max_held = max_held });
                     defer db.close();
                     const without = try std.mem.replaceOwned(u8, arena, sql, " g WHERE", " g NOT INDEXED WHERE");
                     const expected = try answer(arena, db, without);
@@ -2727,7 +2729,8 @@ test "query: the primary key or an index of a WITHOUT ROWID table is never the r
                 try testing.expect(try countPages(&opened, sql) < all_pages);
                 for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
                     errdefer std.debug.print("max_held: {d}\n", .{max_held});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, .{ .max_held = max_held });
                     defer db.close();
                     const expected = try answer(arena, db, without);
                     const outcome = try answer(arena, db, sql);
@@ -3230,7 +3233,8 @@ test "query: an index is never the reason to refuse a join" {
                 errdefer std.debug.print("sql: {s}\n", .{form});
                 for ([_]usize{ 1024, 16 * 1024, 48 * 1024, 1024 * 1024 }) |max_held| {
                     errdefer std.debug.print("max_held: {d}\n", .{max_held});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, .{ .max_held = max_held });
                     defer db.close();
                     const expected = try answer(arena, db, without);
                     const outcome = try answer(arena, db, sql);
@@ -3315,7 +3319,8 @@ test "query: an index is never the reason to refuse a join" {
                     .{ .cache_pages = 7 },    .{ .cache_pages = 8 }, .{ .cache_pages = 9 },     .{ .cache_pages = 10 },
                 }) |options| {
                     errdefer std.debug.print("{any}\n", .{options});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, options);
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, options);
                     defer db.close();
                     const expected = try answer(arena, db, in_written_order);
                     const statement = try db.prepare(sql);
@@ -3337,9 +3342,7 @@ test "query: an index is never the reason to refuse a join" {
                             try testing.expectEqualDeep(try sorted(arena, expected.rows), try sorted(arena, outcome.rows));
                         } else {
                             refused += 1;
-                            // How much fits also depends on where the allocator finds room to grow, which differs each time.
-                            const count = if (outcome.refusal.? == error.TooBig) @min(expected.rows.len, outcome.rows.len) else expected.rows.len;
-                            try testing.expectEqualDeep(expected.rows[0..count], outcome.rows[0..@min(count, outcome.rows.len)]);
+                            try testing.expectEqualDeep(expected.rows, outcome.rows);
                             continue;
                         }
                         if (std.mem.find(u8, form, "ORDER BY") != null) try testing.expectEqualDeep(expected.rows, outcome.rows);
@@ -3768,7 +3771,8 @@ test "query: the order of an index is never the reason to refuse a statement or 
                 try testing.expect(few_pages < try countPages(&opened, without));
                 for ([_]usize{ 1024, 4096, 16 * 1024, 32 * 1024, 64 * 1024, 1024 * 1024 }) |max_held| {
                     errdefer std.debug.print("max_held: {d}\n", .{max_held});
-                    const db: *azito.Database = try .open(testing.allocator, opened.file, .{ .max_held = max_held });
+                    var steady = steadyAllocator();
+                    const db: *azito.Database = try .open(steady.allocator(), opened.file, .{ .max_held = max_held });
                     defer db.close();
                     const expected = try answer(arena, db, without);
                     const outcome = try answer(arena, db, sql);
@@ -4217,11 +4221,17 @@ test "query: a statement with an ORDER BY is refused only for what sqlite3 compu
     }.run);
 }
 
-/// Counts the bytes that are allocated at the same time.
+/// Counts the bytes that are allocated at the same time, and can have too little memory.
 const PeakAllocator = struct {
     child: Allocator,
     live: usize = 0,
     peak: usize = 0,
+    /// The most bytes that there can be at the same time.
+    limit: usize = std.math.maxInt(usize),
+    /// How many allocations there were, with those that failed.
+    count: usize = 0,
+    /// The only allocation that fails whatever the limit is, counting from 0.
+    failing: ?usize = null,
 
     fn allocator(self: *PeakAllocator) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -4234,6 +4244,8 @@ const PeakAllocator = struct {
 
     fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
         const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        defer self.count += 1;
+        if (self.count == self.failing or len > self.limit - self.live) return null;
         const memory = self.child.rawAlloc(len, alignment, address) orelse return null;
         self.change(0, len);
         return memory;
@@ -4241,6 +4253,7 @@ const PeakAllocator = struct {
 
     fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
         const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        if (len -| memory.len > self.limit - self.live) return false;
         if (!self.child.rawResize(memory, alignment, len, address)) return false;
         self.change(memory.len, len);
         return true;
@@ -4248,6 +4261,7 @@ const PeakAllocator = struct {
 
     fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
         const self: *PeakAllocator = @ptrCast(@alignCast(context));
+        if (len -| memory.len > self.limit - self.live) return null;
         const moved = self.child.rawRemap(memory, alignment, len, address) orelse return null;
         self.change(memory.len, len);
         return moved;
@@ -4295,6 +4309,107 @@ test "query: sorting with a LIMIT needs memory for the rows that it gives, not f
                     try testing.expect(counted.peak >= held * body_len);
                     try testing.expect(counted.peak <= 2 * held * body_len + other_size);
                     _ = try compare(arena, space, sqlite3, database, opened.db, &.{sql}, .same);
+                }
+            }
+        }
+    }.run);
+}
+
+test "query: a join that could be read in another order is not refused for a lack of memory if the written one has enough" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            for ([_]usize{ 60, 4_000 }) |row_count| {
+                const database = try std.fmt.allocPrint(arena, "held-{d}.db", .{row_count});
+                try create(arena, space, sqlite3, database, try std.fmt.allocPrint(arena,
+                    \\CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, body TEXT);
+                    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {d}) INSERT INTO g SELECT i, i * 7 % 20, printf('%0500d', i) FROM n;
+                    \\CREATE INDEX gk ON g(k);
+                    \\CREATE TABLE h(id INTEGER PRIMARY KEY, k INT);
+                    \\INSERT INTO h SELECT id, id - 1 FROM g WHERE id <= 20;
+                , .{row_count}));
+                var opened: Opened = undefined;
+                try opened.init(space, database);
+                defer opened.deinit();
+                for ([_]struct { []const u8, bool }{
+                    // Whether the written order can do without holding most of the rows.
+                    .{ "SELECT g.id, g.body FROM g {J} h ON h.k = g.k", true },
+                    .{ "SELECT g.id, g.body FROM g {J} h ON h.k = g.k LIMIT 3900", true },
+                    .{ "SELECT g.id, g.body FROM g {J} h ON h.k = g.k ORDER BY g.id", true },
+                    .{ "SELECT g.id, g.body FROM g {J} h ON h.k = g.k ORDER BY g.body", false },
+                    .{ "SELECT DISTINCT g.body FROM g {J} h ON h.k = g.k", false },
+                    .{ "SELECT g.body, count(*) FROM g {J} h ON h.k = g.k GROUP BY g.body", false },
+                    .{ "SELECT max(g.body), count(*) FROM g {J} h ON h.k = g.k", true },
+                }) |case| {
+                    const form, const needs_little = case;
+                    errdefer std.debug.print("{d} rows: {s}\n", .{ row_count, form });
+                    const sql = try std.mem.replaceOwned(u8, arena, form, "{J}", "JOIN");
+                    const in_written_order = try std.mem.replaceOwned(u8, arena, form, "{J}", "CROSS JOIN");
+                    var limited: PeakAllocator = .{ .child = testing.allocator };
+                    const db: *azito.Database = try .open(limited.allocator(), opened.file, .{ .cache_pages = 8 });
+                    defer db.close();
+                    const expected = try answer(arena, db, in_written_order);
+                    try testing.expectEqual(null, expected.refusal);
+                    const statement = try db.prepare(sql);
+                    defer statement.deinit();
+                    try testing.expect(statement.plan.reordered != null);
+
+                    if (row_count > 60) {
+                        // The rows take 2 MB.
+                        limited.limit = 512 * 1024;
+                        const written = try answer(arena, db, in_written_order);
+                        const outcome = try answer(arena, db, sql);
+                        try testing.expectEqual(@as(?Error, if (needs_little) null else error.OutOfMemory), written.refusal);
+                        try testing.expectEqual(written.refusal, outcome.refusal);
+                        // They come in the written order, because there is no room to hold them in the other one. If both are refused, how many came before that is not always the same.
+                        const shared = if (needs_little) written.rows.len else @min(written.rows.len, outcome.rows.len);
+                        try testing.expectEqualDeep(written.rows[0..shared], outcome.rows[0..if (needs_little) outcome.rows.len else shared]);
+                        // With enough memory again, the prepared statement uses the other order again.
+                        _ = try collect(arena, try statement.query());
+                        limited.limit = std.math.maxInt(usize);
+                        const again = try collect(arena, try statement.query());
+                        try testing.expect(statement.plan.reordered != null);
+                        try testing.expectEqual(null, again.refusal);
+                        try testing.expectEqual(expected.rows.len, again.rows.len);
+                        continue;
+                    }
+
+                    // Once the statement has started, no single allocation is the reason to refuse it, in whatever part of it that is.
+                    const rows_text = try sorted(arena, expected.rows);
+                    const before = limited.count;
+                    _ = try collect(arena, try statement.query());
+                    const count = limited.count - before;
+                    try testing.expect(count > 10);
+                    for (0..count) |index| {
+                        errdefer std.debug.print("allocation {d} of {d}\n", .{ index, count });
+                        const rows = try statement.query();
+                        try testing.expect(statement.plan.reordered != null);
+                        limited.failing = limited.count + index;
+                        defer limited.failing = null;
+                        const outcome = try collect(arena, rows);
+                        try testing.expectEqual(null, outcome.refusal);
+                        try testing.expectEqualDeep(rows_text, try sorted(arena, outcome.rows));
+                    }
+                    // Nor is one that only the other order needs before that. The statement can be prepared without it, and uses that order the next time.
+                    const before_prepare = limited.count;
+                    (try db.prepare(sql)).deinit();
+                    var without_order: usize = 0;
+                    for (0..limited.count - before_prepare) |index| {
+                        limited.failing = limited.count + index;
+                        const prepared = db.prepare(sql);
+                        limited.failing = null;
+                        const one = prepared catch |err| {
+                            try testing.expectEqual(error.OutOfMemory, err);
+                            continue;
+                        };
+                        defer one.deinit();
+                        try testing.expectEqual(one.plan.reordered == null, one.plan.lacks_memory);
+                        without_order += @intFromBool(one.plan.lacks_memory);
+                        const outcome = try collect(arena, try one.query());
+                        try testing.expect(one.plan.reordered != null);
+                        try testing.expectEqual(null, outcome.refusal);
+                        try testing.expectEqualDeep(rows_text, try sorted(arena, outcome.rows));
+                    }
+                    try testing.expect(without_order > 0);
                 }
             }
         }
@@ -5066,6 +5181,11 @@ fn countWholeTables(plan: *const azito.query.Plan) usize {
     return count;
 }
 
+/// Never grows memory in place. Whether that works depends on what is beside it, and then another number of rows fits in the same budget each time.
+fn steadyAllocator() testing.FailingAllocator {
+    return .init(testing.allocator, .{ .resize_fail_index = 0 });
+}
+
 /// How many pages azito reads for `sql` if none of them is in its cache, besides those that it reads to open the file.
 fn countPages(opened: *Opened, sql: []const u8) !u64 {
     return countPagesOf(opened, sql, .{});
@@ -5075,7 +5195,8 @@ fn countPagesOf(opened: *Opened, sql: []const u8, options: azito.Database.Option
     var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
     const file = try counted.wrap(try opened.files.openReadOnly());
     defer file.close();
-    const db: *azito.Database = try .open(testing.allocator, file, options);
+    var steady = steadyAllocator();
+    const db: *azito.Database = try .open(steady.allocator(), file, options);
     defer db.close();
     const before = counted.count;
     var rows = try db.query(sql);

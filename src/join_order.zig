@@ -31,8 +31,8 @@ const testing = std.testing;
 const Set = std.bit_set.IntegerBitSet(max_tables);
 
 /// Returns the order, as `resolve.resolveInOrder` takes it, or null if that is the written one. `query` has the tables in the written order, and `definitions` are theirs. `conditions` are all that decide
-/// about its rows, and they have been prepared before with the same `definitions` and `variables`, so none is refused. `indexes` has those of each table that can be used, as for `Finder.init`. `arena` owns the result.
-pub fn choose(gpa: Allocator, arena: Allocator, query: *const resolve.Query, conditions: *const Conditions, definitions: []const *const Definition, variables: []const Value, indexes: []const []const Index) evaluate.PrepareError!?[]const usize {
+/// about its rows, and they have been prepared before with the same `definitions` and `variables`, so none is refused. `indexes` has those of each table that can be used, as for `Finder.init`. The caller frees the result with `gpa`.
+pub fn choose(gpa: Allocator, query: *const resolve.Query, conditions: *const Conditions, definitions: []const *const Definition, variables: []const Value, indexes: []const []const Index) evaluate.PrepareError!?[]const usize {
     if (query.tables.len < 2) return null;
     for (query.tables) |*table| if (table.join != .inner) return null;
     for (conditions.list.items) |condition| if (dependsOnRows(condition.expression)) return null;
@@ -67,7 +67,7 @@ pub fn choose(gpa: Allocator, arena: Allocator, query: *const resolve.Query, con
                 try finders[table].finds(condition.expression, &prepared.expression, sources, uses.items)) try tables[table].add(scratch, others);
         }
     }
-    return orderOf(arena, tables);
+    return orderOf(gpa, tables);
 }
 
 /// Whether the expression can be refused for the values of some rows. What else can be refused needs more memory than there may be, and then the statement runs again in the written order.
@@ -122,8 +122,8 @@ const Access = struct {
     }
 };
 
-/// `tables` are in the written order. Returns null if that is as good as any other, or else the indexes of all tables in the chosen order, which `arena` owns.
-fn orderOf(arena: Allocator, tables: []const Access) Allocator.Error!?[]const usize {
+/// `tables` are in the written order. Returns null if that is as good as any other, or else the indexes of all tables in the chosen order, which the caller frees with `gpa`.
+fn orderOf(gpa: Allocator, tables: []const Access) Allocator.Error!?[]const usize {
     var before: Set = .empty;
     var written_count: usize = 0;
     for (tables, 0..) |*table, i| {
@@ -134,7 +134,7 @@ fn orderOf(arena: Allocator, tables: []const Access) Allocator.Error!?[]const us
     fewest.search(.empty, fewest.all);
     const read_whole = fewest.found orelse return null;
 
-    const order = try arena.alloc(usize, tables.len);
+    const order = try gpa.alloc(usize, tables.len);
     var placed: Set = .empty;
     for (order) |*next| {
         next.* = for (tables, 0..) |*table, i| {

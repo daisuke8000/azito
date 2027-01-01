@@ -302,7 +302,7 @@ pub const Scan = struct {
     levels: []Level = &.{},
     /// Whether something of a row is still needed after the next one was read. Then what is read adds to what the statement can hold.
     keeps_rows: bool,
-    /// Owns `cursors`, `levels`, and what they point to.
+    /// Owns `levels` and what they point to. Its own allocator has `cursors`, which stay when that is freed.
     arena: std.heap.ArenaAllocator,
     /// Whether the first row was asked for.
     is_started: bool = false,
@@ -416,10 +416,8 @@ pub const Scan = struct {
 
     /// Reads and computes nothing.
     pub fn init(gpa: Allocator, plan: *const Plan, keeps_rows: bool) Allocator.Error!Scan {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer arena.deinit();
-        const cursors: std.ArrayList(Cursor) = try .initCapacity(arena.allocator(), plan.tables.len);
-        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = arena };
+        const cursors: std.ArrayList(Cursor) = try .initCapacity(gpa, plan.tables.len);
+        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = .init(gpa) };
     }
 
     /// Takes `cursor`, which has not been moved yet and is on the next one of `Plan.tables`.
@@ -432,6 +430,7 @@ pub const Scan = struct {
         // These can have pages too, and the last cursor releases the lock.
         self.freeLevels();
         for (self.cursors.items) |*cursor| cursor.deinit();
+        self.cursors.deinit(self.arena.child_allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -491,6 +490,8 @@ pub const Scan = struct {
             level.memory.deinit();
         }
         self.levels = &.{};
+        // With many tables, these take so much that the next ones may not fit beside them.
+        _ = self.arena.reset(.free_all);
     }
 
     /// Computes what does not depend on a row. No row is read. `wanted` is how many rows are needed if they come in the order that `Plan.init` was asked for, or null if that is all of

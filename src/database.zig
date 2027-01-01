@@ -410,6 +410,17 @@ pub const Statement = struct {
         try self.database.acquire();
         // This does nothing once there is a cursor.
         defer self.database.release();
+        // There can be more memory than the last time. If the schema has changed, `start` makes another plan anyway.
+        if (self.plan.lacks_memory and self.schema_count == self.database.schemas.items.len) {
+            if (Plan.init(self.database.gpa, &self.select, self.database.currentEntries(), self.values)) |plan| {
+                self.plan.deinit();
+                self.plan = plan;
+            } else |err| switch (err) {
+                // The plan that is there still gives the same rows.
+                error.OutOfMemory => {},
+                else => |e| return e,
+            }
+        }
         return self.start();
     }
 

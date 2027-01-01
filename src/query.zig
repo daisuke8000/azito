@@ -59,7 +59,8 @@
 //! only for what it would be without the index.
 //!
 //! If the tables are read in another order than the written one, all rows are found before the first one is given too, or as many as a `LIMIT` lets through. They take no more memory than what a statement can hold.
-//! If the statement is refused, for whatever reason but damage, it starts again with the written order, and only what that one refuses counts. The same is done if a `sum` of integers could be too large
+//! If the statement is refused, for whatever reason but damage or a failed read, it starts again with the written order, and only what that one refuses counts. That is so for a lack of memory too, because
+//! the written order does not have to hold these rows. The same is done if a `sum` of integers could be too large
 //! in one order but not in another one. Starting again after some rows were given would not do, because the other order does not tell which ones these were.
 //!
 //! For any other `ORDER BY`, all rows are read before the first one is given, and sorted in memory. With a
@@ -253,6 +254,8 @@ pub const Plan = struct {
     order: ?[]const usize,
     /// For the plan with the written order, the one for the same statement with another order, if fewer tables are read from first to last with that.
     reordered: ?*Plan = null,
+    /// Whether there was too little memory to find out if there is such an order, or for `reordered`. Then that is null, and another `init` can give a better plan.
+    lacks_memory: bool = false,
 
     /// Neither of these needs a value of a row.
     const Limit = struct {
@@ -270,18 +273,46 @@ pub const Plan = struct {
         var plan: Plan = try .initInOrder(gpa, select, entries, variables, null, &better_order);
         errdefer plan.deinit();
         const order = better_order orelse return plan;
-        const reordered = try plan.arena.allocator().create(Plan);
-        reordered.* = try .initInOrder(gpa, select, entries, variables, order, null);
-        plan.reordered = reordered;
+        defer gpa.free(order);
+        plan.reordered = reorder(gpa, select, entries, variables, order) catch |err| switch (err) {
+            // The statement can run without it. If there is too little memory for that too, it is refused then.
+            error.OutOfMemory => {
+                plan.lacks_memory = true;
+                return plan;
+            },
+            else => |e| return e,
+        };
         return plan;
     }
 
-    /// Like `init`, for one order of the tables. `order` is as for `resolve.resolveInOrder`, and the result points to it. `better` can be given only with the written order. It is set to the one that
-    /// `join_order.choose` finds, which the result owns.
+    /// Frees `reordered`, so that there is more memory for the written order.
+    fn dropReordered(self: *Plan) void {
+        self.freeReordered();
+        self.lacks_memory = true;
+    }
+
+    fn freeReordered(self: *Plan) void {
+        const reordered = self.reordered orelse return;
+        reordered.deinit();
+        self.arena.child_allocator.destroy(reordered);
+        self.reordered = null;
+    }
+
+    /// Makes `reordered`. The arguments are those of `initInOrder`.
+    fn reorder(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value, order: []const usize) PlanError!*Plan {
+        const reordered = try gpa.create(Plan);
+        errdefer gpa.destroy(reordered);
+        reordered.* = try .initInOrder(gpa, select, entries, variables, order, null);
+        return reordered;
+    }
+
+    /// Like `init`, for one order of the tables. `order` is as for `resolve.resolveInOrder`. `better` can be given only with the written order. It is set to the one that
+    /// `join_order.choose` finds, and the caller frees that with `gpa`. Nothing of it is in the result, so that this needs no more memory than without it.
     fn initInOrder(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value, order: ?[]const usize, better: ?*?[]const usize) PlanError!Plan {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
+        const own_order = if (order) |given| try arena.dupe(usize, given) else null;
 
         // In the arena, because the calls of aggregate functions point into it.
         const query = try arena.create(resolve.Query);
@@ -387,7 +418,16 @@ pub const Plan = struct {
             try wantedOrder(arena, query, key_terms)
         else
             null;
-        if (better) |found| found.* = try join_order.choose(gpa, arena, query, &conditions, definitions, variables, indexes);
+        var lacks_memory = false;
+        if (better) |found| found.* = join_order.choose(gpa, query, &conditions, definitions, variables, indexes) catch |err| switch (err) {
+            // As in `init`, the written order needs none of this.
+            error.OutOfMemory => none: {
+                lacks_memory = true;
+                break :none null;
+            },
+            else => |e| return e,
+        };
+        errdefer if (better) |found| if (found.*) |list| gpa.free(list);
         const source: scan.Plan = try .init(arena, source_tables, prepared_conditions, &.{ sources, results.columns.items }, sources.len, wanted_order);
         const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
@@ -403,13 +443,14 @@ pub const Plan = struct {
             .column_needs = column_needs,
             .aggregation = aggregation,
             .limit = limit,
-            .order = order,
+            .order = own_order,
+            .lacks_memory = lacks_memory,
         };
     }
 
     /// Frees all memory.
     pub fn deinit(self: *Plan) void {
-        if (self.reordered) |reordered| reordered.deinit();
+        self.freeReordered();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -785,6 +826,8 @@ pub const Rows = struct {
     memory: evaluate.Memory,
     /// Holds the rows if they are sorted, if they come in the order of an index, or if the tables are not read in the written order. It is there from the first `next` on.
     sorter: ?sort.Sorter = null,
+    /// Room for a row of `sorter`, which `memory` owns. It is there once all rows are found, so that no memory is needed to give them.
+    given_row: []Value = &.{},
     /// Holds the different rows if there is a `DISTINCT`. It is there from the first `next` on, until all rows are sorted.
     seen: ?distinct.Set = null,
     /// Holds the groups if there is a `GROUP BY` or an aggregate function. It is there from the first `next` on, until all rows are
@@ -864,12 +907,14 @@ pub const Rows = struct {
     /// were returned already. Otherwise this returns `reason`.
     fn findAgain(self: *Rows, reason: FindError) Error!?[]const Value {
         if (self.plan.order) |order| {
-            if (!canDependOnOrder(reason)) return withoutOrder(reason);
-            // The rows come in another order now, so it could not be told which ones were given. But all are found before the first one is given.
+            // The written order can need less memory, because it does not have to hold the rows. If it runs out too, that is the reason.
+            if (reason != error.OutOfMemory and !canDependOnOrder(reason)) return withoutOrder(reason);
+            // The rows come in another order now, so it could not be told which ones were given. But all are found before the first one is given, and nothing can fail after that.
             std.debug.assert(self.given_count == 0);
             self.startAgain(.nothing);
             self.plan = &self.statement.plan;
             self.source.changePlan(&self.plan.source, order, self.plan.keepsRows());
+            if (reason == error.OutOfMemory) self.statement.plan.dropReordered();
             return self.findRow() catch |err| self.findAgain(self.memory.budget.explain(err));
         }
         if (!self.source.isOrdered()) return self.findWithoutIndex(withoutOrder(reason));
@@ -956,9 +1001,7 @@ pub const Rows = struct {
 
     fn takeRow(self: *Rows) FindError!?[]const Value {
         if (self.sorter) |*sorter| {
-            const columns = sorter.next() orelse return null;
-            self.forgetRow();
-            return try toValues(self.memory.uncounted(), columns);
+            return putValues(self.given_row, sorter.next() orelse return null);
         }
         while (try self.nextValues()) |values| {
             // A row that is there twice counts only once for the `OFFSET`.
@@ -1083,6 +1126,7 @@ pub const Rows = struct {
         // Nothing of the rows that were read is needed any more.
         self.source.finish();
         self.memory.reset(.free_all);
+        self.given_row = try self.memory.uncounted().alloc(Value, plan.columns.len);
         sorter.finish();
         while (self.to_skip > 0) : (self.to_skip -= 1) if (sorter.next() == null) break;
     }
@@ -1129,7 +1173,10 @@ pub const Rows = struct {
     }
 
     fn toValues(arena: Allocator, columns: []const record.Value) Allocator.Error![]const Value {
-        const row = try arena.alloc(Value, columns.len);
+        return putValues(try arena.alloc(Value, columns.len), columns);
+    }
+
+    fn putValues(row: []Value, columns: []const record.Value) []const Value {
         for (row, columns) |*value, column| value.* = .fromRecord(column, .utf8);
         return row;
     }
