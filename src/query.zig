@@ -12,9 +12,9 @@
 //! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
-//! If there is one table and the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)` or `a IS NULL`, an index that starts with these columns
-//! tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`, for one `WITHOUT ROWID`, and if the
-//! conditions list the rowids. The rowids are all found before the first row is read, and the rows are read in the order of the table, so the
+//! If there is one table and the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)`, `a IS NULL`, or `a = 1 AND b > 5`, an index that starts
+//! with these columns tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`, for one `WITHOUT ROWID`,
+//! and if the conditions list the rowids. If they give a range of rowids, an index is used only for an `=`, `IS`, or `IN`, and not for a range alone. The rowids are all found before the first row is read, and the rows are read in the order of the table, so the
 //! answer is the same as without the index. If there is no room for the pages of the index, or for what the statement holds, it runs again without it.
 //! A rowid in the index that the table does not have gives `error.Corrupt`.
 //!
@@ -111,7 +111,7 @@
 //!   one that uses the index is computed for those rows too, and can be refused. sqlite3 also computes the value that it looks for in the
 //!   index before the first row, and refuses it even if there are no rows. Here the index is not used then, and the value is computed only for a row that needs
 //!   it. The other way round, sqlite3
-//!   uses only one condition for each end of a range of rowids, and here all of them count. So of
+//!   uses only one condition for each end of a range, of rowids or in an index, and here all of them count. So of
 //!   `rowid < 5 AND rowid < 3`, only sqlite3 computes the other conditions for the row 3. For an `OR` that has
 //!   more than `rowid = value` in it, sqlite3 can read the whole table, or look for the rows of one side after the
 //!   other. Then it computes the values of each side, even if no row needs them, and those of the conditions beside

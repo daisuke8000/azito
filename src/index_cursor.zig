@@ -126,6 +126,14 @@ pub const IndexCursor = struct {
         return try self.orderItem(reader.payload, terms[0..values.len], values) == .eq;
     }
 
+    /// Whether the current item comes before the place that `seek` moves to with the same arguments. Can be called
+    /// only while the cursor points to an item.
+    pub fn isBefore(self: *const IndexCursor, terms: []const Term, values: []const Value, bound: Bound) Error!bool {
+        std.debug.assert(values.len <= terms.len);
+        const reader = try self.path.contentReader();
+        return isBeforeBound(try self.orderItem(reader.payload, terms[0..values.len], values), bound);
+    }
+
     /// The rowid at the end of the current item, which comes after `key_len` other values. Can be called only
     /// while the cursor points to an item, and only for an index of a table with rowids. An item in another
     /// form gives `error.Corrupt`.
@@ -263,14 +271,19 @@ pub const IndexCursor = struct {
                 inline .index_interior, .index_leaf => |cell| cell.payload,
                 .table_interior, .table_leaf => unreachable, // Refused by `Path.push`.
             };
-            const is_before = switch (try self.orderItem(payload, target.terms, target.values)) {
-                .lt => true,
-                .eq => target.bound == .after,
-                .gt => false,
-            };
-            if (is_before) low = middle + 1 else high = middle;
+            const by_values = try self.orderItem(payload, target.terms, target.values);
+            if (isBeforeBound(by_values, target.bound)) low = middle + 1 else high = middle;
         }
         return low;
+    }
+
+    /// Whether an item comes before `bound`, if `by_values` is what `orderItem` gives for it and the same values.
+    fn isBeforeBound(by_values: Order, bound: Bound) bool {
+        return switch (by_values) {
+            .lt => true,
+            .eq => bound == .after,
+            .gt => false,
+        };
     }
 
     /// Whether an item comes before the items that start with `values`, after them, or is one of
@@ -695,6 +708,27 @@ test "index cursor: an item with fewer values than searched for is corrupt" {
     try testing.expectEqual(0, fixture.borrowed());
     // If the first value decides, the item is not read any further.
     try testing.expect(try cursor.seek(terms, &.{ .{ .integer = 0 }, .null }, .first));
+}
+
+test "index cursor: an item is before a bound if seek moves past it" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&ordered_nodes, .{});
+    defer fixture.deinit();
+    var cursor = fixture.indexCursor(2);
+    defer cursor.deinit();
+    for ([_]bool{ false, true }) |is_descending| for (0..11) |integer| for (std.enums.values(Bound)) |bound| {
+        const terms: []const Term = &.{ .{ .is_descending = is_descending }, .{} };
+        const wanted: Value = .{ .integer = @intCast(integer) };
+        try testing.expect(try cursor.first());
+        for (ordered_integers) |candidate| {
+            errdefer std.debug.print("{d} and {t} of {d}\n", .{ candidate, bound, integer });
+            const is_before = if (is_descending) candidate > integer else candidate < integer;
+            try testing.expectEqual(is_before or (candidate == integer and bound == .after), try cursor.isBefore(terms, &.{wanted}, bound));
+            // Without values, all items are equal.
+            try testing.expectEqual(bound == .after, try cursor.isBefore(terms, &.{}, bound));
+            _ = try cursor.next();
+        }
+    };
 }
 
 test "index cursor: turning back and forth between pages is not taken for a loop" {
