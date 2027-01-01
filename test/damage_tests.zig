@@ -181,6 +181,7 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT \"{z}\" FROM \"{t}\" WHERE rowid IN (1, 7, 40) OR rowid > 300",
             "SELECT rowid FROM \"{t}\" WHERE rowid BETWEEN 2 AND 300 ORDER BY rowid DESC",
             "SELECT x.\"{z}\", y.\"{a}\" FROM \"{t}\" x JOIN \"{t}\" y ON x.\"{a}\" IS NOT y.\"{z}\" LIMIT 5",
+            "SELECT x.\"{a}\", y.\"{z}\" FROM \"{t}\" x LEFT JOIN \"{t}\" y ON y.rowid = x.rowid + 1 LIMIT 5",
         }) |form| {
             if (table.definition.without_rowid and std.mem.find(u8, form, "rowid") != null) continue;
             var sql: []const u8 = try gpa.dupe(u8, form);
@@ -1525,6 +1526,8 @@ fn runLongJoins() !void {
         .{ 20_000, two ++ "a.name IN (", "b.name || 'x', ", "1", "", ")" },
         .{ 900, two ++ "(a.age = 1", " OR b.age = a.age + 1", "", "", ")" },
         .{ 20_000, two ++ "b.rowid IN (", "1, ", "2", "", ")" },
+        .{ 900, two ++ "b.rowid = a.rowid", " AND b.rowid = a.rowid + 0", "", "", "" },
+        .{ 900, two ++ "b.rowid = 1", " AND b.rowid = a.rowid + 0", "", "", "" },
         .{ 20_000, "SELECT a.name FROM people a LEFT JOIN people b ON b.rowid IN (", "1, ", "2", "", ")" },
         // Whether the `WHERE` leaves out the row of NULLs depends on every part of it.
         .{ 900, "SELECT a.name FROM people a LEFT JOIN people b ON 1 WHERE (b.age = 1", " OR b.age = a.age + 1", "", "", ")" },

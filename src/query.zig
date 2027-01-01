@@ -12,6 +12,9 @@
 //! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
+//! If a condition compares the rowid of a table with a value of the tables before it, as in `a JOIN b ON a.k = b.rowid`, only the row with that rowid
+//! is looked for. This is so with `=` and `IS`, and also in the `ON` of a `LEFT JOIN`.
+//!
 //! With several tables, each row is made of one row of each table. All rows of the second table are read for each row of the first one, and so
 //! on. The conditions of an `ON` count as part of the `WHERE`, after those that are written there, and each one is computed as soon as all the
 //! tables that it needs are at a row. So nothing of a later table is read if the conditions leave out every row of the earlier ones.
@@ -81,7 +84,7 @@
 //! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
 //! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! No index is used, and sqlite3 can choose other rows to read. This can be seen in nine ways:
+//! No index is used, and sqlite3 can choose other rows to read. This can be seen in ten ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -113,8 +116,11 @@
 //! * Beside a `RIGHT` or `FULL JOIN`, sqlite3 looks for rowids too. Then it computes the value that the rowid is compared with before it reads the
 //!   table, and can refuse it even if the table has no rows. Here it is computed for each row, like any other condition.
 //!
+//! * If a range or a list of rowids, as in `b.rowid > a.k` or `b.rowid IN (a.k, 1)`, needs a value of a table before, sqlite3 looks for these rows too. Then it
+//!   computes that value even if the table has no rows. Here all rows are read, and it is computed for each of them.
+//!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
-//! of `a` in the other conditions, and it knows that the rowid is never NULL. If no column is left in a
+//! of `a` in the other conditions, and it knows that the rowid is never NULL. After `a.rowid = b.rowid`, it can use what limits one of them for the other. If no column is left in a
 //! condition, it computes that one before the first row. Here it is computed in its place, so it can be
 //! refused in a statement that sqlite3 answers, or the other way round. The rows are the same.
 //!
@@ -2104,6 +2110,7 @@ fn readLeftJoined(gpa: Allocator, file: Storage) !void {
     defer testing.expectEqual(.none, WatchedLock.level) catch @panic("a lock is left");
     for ([_]struct { []const u8, []const ?[]const u8 }{
         .{ "SELECT t.s || u.s FROM t LEFT JOIN u ON t.s || '' < u.s COLLATE nocase AND u.rowid IN (1, 2) WHERE u.s IS NOT 'b'", &.{ "AC", null } },
+        .{ "SELECT t.s || u.s FROM t LEFT JOIN u ON u.rowid = (t.rowid * 2) || '' AND u.s || t.s <> 'x' ORDER BY u.s || t.s", &.{ null, "AC" } },
         .{ "SELECT u.s FROM t LEFT JOIN u USING (s) LEFT JOIN u y ON y.s = 'b' ORDER BY y.s || t.s", &.{ null, null } },
     }) |case| {
         var rows = try db.query(case[0]);
@@ -2131,6 +2138,61 @@ test "query: failed reads and running out of memory in a LEFT JOIN are reported 
         defer file.close();
         try testing.expectError(error.InputOutput, readLeftJoined(testing.allocator, WatchedLock.wrap(file)));
     }
+}
+
+test "query: a row whose rowid comes from an earlier table is found without reading the others" {
+    var fixture: Fixture = undefined;
+    // 1, 3, NULL, and 'x'. Then 1, a row that is damaged, 3, and 4.
+    try fixture.init(&.{
+        .{ .sql = "CREATE TABLE t(a)", .node = .{ .rows = &.{ "\x02\x09", "\x02\x01\x03", "\x02\x00", "\x02\x0fx" } } },
+        .{ .sql = "CREATE TABLE u(a)", .node = .{ .rows = &.{ "\x02\x09", "\x7f", "\x02\x01\x03", "\x02\x01\x04" } } },
+        .{ .sql = "CREATE TABLE v(a)" },
+        .{ .sql = "CREATE TABLE w(a)", .node = .index_leaf },
+    });
+    defer fixture.deinit();
+    const db: *Database = try .open(testing.allocator, fixture.file, .{});
+    defer db.close();
+    const one: Value = .{ .integer = 1 };
+    const two: Value = .{ .integer = 2 };
+    const three: Value = .{ .integer = 3 };
+    const four: Value = .{ .integer = 4 };
+    const matched = [_][]const Value{ &.{ one, one }, &.{ two, three } };
+    const all = matched ++ [_][]const Value{ &.{ three, .null }, &.{ four, .null } };
+    for ([_][]const u8{ "t.a = u.rowid", "u.rowid = t.a", "u.rowid IS t.a", "u.rowid = t.a || ''", "u.a = t.a AND u.rowid = t.a", "u.rowid > 0 AND u.rowid = t.a AND u.a > 0", "u.rowid COLLATE nocase = t.a", "u.rowid = t.rowid * 2 - 1 AND t.rowid < 3" }) |condition| {
+        for ([_][]const u8{ "JOIN", "LEFT JOIN" }, [_][]const []const Value{ &matched, &all }) |join, expected| {
+            var sql: [160]u8 = undefined;
+            errdefer std.debug.print("{s} ON {s}\n", .{ join, condition });
+            try expectRows(expected, db, try std.fmt.bufPrint(&sql, "SELECT t.rowid, u.a FROM t {s} u ON {s}", .{ join, condition }));
+        }
+    }
+    try expectRows(&.{ &.{ two, three }, &.{ one, one } }, db, "SELECT t.rowid, u.a FROM t, u WHERE u.rowid = t.a ORDER BY t.rowid DESC, u.rowid DESC");
+    // Without a value that can be a rowid, no page of the table is read.
+    try expectRows(&.{}, db, "SELECT 1 FROM t JOIN w ON w.rowid = t.a || 'x'");
+    try expectRows(&.{&.{.null}}, db, "SELECT w.a FROM t LEFT JOIN w ON w.rowid = t.a + 0.5 LIMIT 1");
+    try expectFailure(error.Corrupt, db, "SELECT 1 FROM t JOIN w ON w.rowid = t.a");
+    // Here every row is read, because the value is not known before, or is not for the rowid alone.
+    for ([_][]const u8{ "u.rowid = t.a + 0 * u.a", "+u.rowid = t.a AND u.a", "u.a = t.a", "u.rowid = t.a OR u.a = 1", "u.rowid IS NOT t.a AND u.a" }) |condition| {
+        var sql: [128]u8 = undefined;
+        errdefer std.debug.print("condition: {s}\n", .{condition});
+        var rows = try db.query(try std.fmt.bufPrint(&sql, "SELECT u.a FROM t JOIN u ON {s}", .{condition}));
+        defer rows.deinit();
+        const result = while (rows.next()) |row| {
+            if (row == null) break {};
+        } else |err| err;
+        try testing.expectError(error.Corrupt, result);
+    }
+    // The value is computed for each row before it, even if the table has no rows.
+    const refused = "abs(-9223372036854775808 + 0 * t.a)";
+    for ([_][]const u8{ "JOIN", "LEFT JOIN" }) |join| {
+        var sql: [160]u8 = undefined;
+        try expectFailure(error.IntegerOverflow, db, try std.fmt.bufPrint(&sql, "SELECT v.a FROM t {s} v ON v.rowid = {s}", .{ join, refused }));
+    }
+    try expectRows(&.{}, db, "SELECT 1 FROM v JOIN t ON t.rowid = abs(-9223372036854775808 + 0 * v.a)");
+    // With a third table that is empty, sqlite3 reads nothing.
+    try expectRows(&.{}, db, "SELECT 1 FROM t CROSS JOIN t y CROSS JOIN v ON v.rowid = " ++ refused);
+    try expectFailure(error.IntegerOverflow, db, "SELECT 1 FROM t CROSS JOIN t y LEFT JOIN v ON v.rowid = " ++ refused);
+    // A failure while it is looked up whether that table is empty is not hidden.
+    try expectFailure(error.Corrupt, db, "SELECT 1 FROM t CROSS JOIN t y ON y.rowid = " ++ refused ++ " CROSS JOIN w");
 }
 
 test "query: a RIGHT JOIN gives the rows that never matched after all others" {

@@ -689,6 +689,217 @@ test "query: a LEFT JOIN, USING, or NATURAL is refused only for what sqlite3 com
     }.run);
 }
 
+test "query: a join on the rowid of a table has the answers of sqlite3" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "joined.db", joined_tables);
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            // The rows with a `JOIN`, and with a `LEFT JOIN`.
+            for ([_]struct { usize, usize, []const u8 }{
+                .{ 2, 3, "a {J} b ON a.k = b.rowid" },
+                .{ 2, 3, "a {J} b ON b.id = a.id + 2" },
+                .{ 3, 3, "a {J} b ON b.id IS a.id" },
+                .{ 2, 3, "a {J} b ON a.k IS b.id" },
+                .{ 2, 3, "a {J} b ON b.id COLLATE nocase = a.k COLLATE binary" },
+                // None of these texts is a number.
+                .{ 0, 3, "a {J} b ON b.id = a.x" },
+                .{ 0, 3, "a {J} b ON a.x = b.id" },
+                .{ 0, 3, "a {J} b ON b.id IS a.x" },
+                .{ 0, 3, "a {J} b ON b.id = a.x || a.id" },
+                .{ 2, 3, "a {J} b ON b.id = a.k || ''" },
+                .{ 2, 3, "a {J} b ON b.id = ' ' || a.k || '.0 '" },
+                .{ 1, 3, "a {J} b ON b.id = a.k / 2.0" },
+                .{ 0, 3, "a {J} b ON b.id = CAST(a.k AS BLOB)" },
+                .{ 1, 3, "a {J} b ON b.id = a.k AND b.y = 'pp'" },
+                .{ 1, 3, "a {J} b ON b.id = a.id AND a.k = 1" },
+                .{ 1, 3, "a {J} b ON b.id = a.id AND b.id = a.id * a.id" },
+                .{ 2, 3, "a {J} b ON b.id = a.id AND b.id > 1" },
+                .{ 1, 3, "a {J} b ON b.id = 2 AND b.id = a.id" },
+                .{ 1, 3, "a {J} b ON b.id = a.id AND b.id IS 2" },
+                .{ 0, 3, "a {J} b ON b.id = 2.5 AND b.id = a.id" },
+                .{ 1, 3, "a {J} b ON b.id = a.id AND b.id IN (3, 4, 9)" },
+                .{ 2, 3, "a {J} b USING (id) WHERE a.id IS NOT 2" },
+                // The side with the rowid has other values of its own table, so all rows are read.
+                .{ 3, 4, "a {J} b ON b.id = a.id + b.k - 1" },
+                .{ 5, 5, "a {J} b ON b.id = a.id OR b.id = a.id + 2" },
+                // From a table without rowids, and to tables that are joined later. A row of NULLs has no rowid that matches.
+                .{ 2, 3, "w {J} b ON b.id = v" },
+                .{ 2, 3, "a {J} b ON b.id = a.k {J} a c ON c.id = b.k" },
+                .{ 0, 3, "a {J} b ON b.id = a.x {J} a c ON c.id = b.id" },
+                .{ 1, 3, "a {J} b ON b.id = a.id + 2 {J} a c ON c.id = b.id AND c.id = a.id + 2" },
+                .{ 0, 3, "a {J} empty ON empty.rowid = a.id" },
+            }) |case| for ([_]usize{ case[0], case[1] }, [_][]const u8{ "CROSS JOIN", "LEFT JOIN" }) |expected, join| {
+                // The `WHERE` of this one leaves out a row of `a`.
+                const is_filtered = std.mem.find(u8, case[2], "WHERE") != null;
+                const sql = try std.fmt.allocPrint(arena, "SELECT * FROM {s}", .{try std.mem.replaceOwned(u8, arena, case[2], "{J}", join)});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(if (is_filtered) 2 else expected, try compare(arena, space, sqlite3, "joined.db", opened.db, &.{sql}, .any));
+            };
+            for ([_]struct { usize, []const u8 }{
+                .{ 2, "SELECT a.id, b.id, y FROM a, b WHERE a.k = b.id ORDER BY a.id DESC" },
+                .{ 3, "SELECT a.id, b.id, y FROM a LEFT JOIN b ON b.id = a.id + 2 ORDER BY a.id DESC, b.id DESC" },
+                .{ 1, "SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id + 2 ORDER BY b.id, a.id LIMIT 1 OFFSET 1" },
+                .{ 1, "SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.x WHERE b.id IS NULL ORDER BY a.id LIMIT 1" },
+                .{ 1, "SELECT count(*), count(b.id), max(y) FROM a LEFT JOIN b ON b.id = a.k" },
+                .{ 2, "SELECT y IS NULL AS n, count(*) FROM a LEFT JOIN b ON b.id = a.k GROUP BY n ORDER BY n" },
+            }) |case| {
+                errdefer std.debug.print("sql: {s}\n", .{case[1]});
+                try testing.expectEqual(case[0], try compare(arena, space, sqlite3, "joined.db", opened.db, &.{case[1]}, .same));
+            }
+
+            // The rowids at both ends, those that a real number cannot hold, and what is and is not a number.
+            try create(arena, space, sqlite3, "edges.db", rowid_tables ++
+                \\CREATE TABLE wanted(v, t TEXT, r REAL, n INT);
+                \\INSERT INTO wanted(v) VALUES (-9223372036854775808), (9223372036854775807), (-9223372036854775808.0), (9223372036854775807.0), (9007199254740992.0),
+                \\  (9007199254740993), ('9007199254740993'), ('-9223372036854775808'), ('-9223372036854775808.0'), ('9223372036854775808'), (0.0), (-0.0), ('-0'), (-1.5),
+                \\  (-9e999), (9e999), (''), ('0x0'), ('0x'), (' 0 '), ('-1e0'), (x''), (x'30'), ('1 0'), (NULL);
+                \\UPDATE wanted SET t = v, r = v, n = v;
+            );
+            var edges: Opened = undefined;
+            try edges.init(space, "edges.db");
+            defer edges.deinit();
+            var found: usize = 0;
+            for ([_][]const u8{ "v", "t", "r", "n", "+v", "v || ''", "CAST(v AS TEXT)", "-v" }) |value| for ([_][]const u8{ "CROSS", "LEFT" }) |join| for ([_][]const u8{ "=", "IS" }) |operator| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT w.rowid, e.rowid, a FROM wanted w {s} JOIN edges e ON e.rowid {s} w.{s}", .{ join, operator, value });
+                const qualified = if (std.mem.findAny(u8, value, "+(-") == null) sql else try std.mem.replaceOwned(u8, arena, sql, "w.", "");
+                const names = if (qualified.ptr == sql.ptr) sql else try std.mem.replaceOwned(u8, arena, qualified, "SELECT rowid", "SELECT w.rowid");
+                found += try compare(arena, space, sqlite3, "edges.db", edges.db, &.{names}, .any);
+            };
+            try testing.expect(found > 16 * 25);
+        }
+    }.run);
+}
+
+test "query: a join on the rowid of a table is refused only for what sqlite3 computes" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
+            // Older versions compute some parts at other times.
+            if (is_old) return;
+            try create(arena, space, sqlite3, "joined.db", joined_tables ++ "\nCREATE TABLE none(id INTEGER PRIMARY KEY, k);");
+            var opened: Opened = undefined;
+            try opened.init(space, "joined.db");
+            defer opened.deinit();
+            const overflow = "abs(-9223372036854775808 + 0 * ";
+            // `{F}` is refused for each row of `a`, `{S}` only for the second one, and `{T}` for each row of the table that is looked up.
+            const conditions = [_][]const u8{
+                "t.rowid = {F}", "{F} = t.rowid",            "t.rowid IS {F}", "t.rowid = {S}",                       "t.rowid = a.k", "a.k = t.rowid",              "t.rowid = a.id + 9",
+                "t.rowid = a.x", "t.rowid = {F} + {T}",      "t.rowid = 2",    "t.rowid = 9",                         "t.rowid = 'x'", "t.rowid IS 9",               "2 IS t.rowid",
+                "{T}",           "t.rowid = CAST(9 AS INT)", "t.rowid > {T}",  "t.rowid < abs(-9223372036854775808)", "a.id > 1",      "t.rowid COLLATE nocase = 9",
+            };
+            var list: std.ArrayList(statements.Statement) = .empty;
+            for ([_][]const u8{ "CROSS", "LEFT" }) |join| for ([_][]const u8{ "b", "none" }) |table| {
+                for (conditions, 0..) |first, i| for (conditions, 0..) |second, j| {
+                    // What constants alone do is compared elsewhere.
+                    const has_value = for ([_][]const u8{ first, second }) |one| {
+                        if (std.mem.find(u8, one, "{F}") != null or std.mem.find(u8, one, "{S}") != null or std.mem.find(u8, one, "a.") != null) break true;
+                    } else false;
+                    if (!has_value) continue;
+                    const on = if (i == j) first else try std.fmt.allocPrint(arena, "{s} AND {s}", .{ first, second });
+                    var sql: []const u8 = try std.fmt.allocPrint(arena, "SELECT a.id, t.rowid FROM a {s} JOIN {s} t ON {s}", .{ join, table, on });
+                    for ([_][2][]const u8{ .{ "{F}", overflow ++ "a.id)" }, .{ "{S}", "CASE a.id WHEN 2 THEN " ++ overflow ++ "a.id) ELSE a.id END" }, .{ "{T}", overflow ++ "t.k)" } }) |pair| {
+                        sql = try std.mem.replaceOwned(u8, arena, sql, pair[0], pair[1]);
+                    }
+                    try list.append(arena, .{ .sql = sql, .columns = 2 });
+                };
+            };
+            // sqlite3 knows that there are no rows if the third or a later table is empty, but not from a `LEFT JOIN` on.
+            for ([_][]const u8{
+                "a CROSS JOIN c CROSS JOIN b t ON t.rowid = {F}",     "a CROSS JOIN c CROSS JOIN empty t ON t.rowid = {F}",              "a CROSS JOIN c LEFT JOIN empty t ON t.rowid = {F}",
+                "a CROSS JOIN b t ON t.rowid = {F} CROSS JOIN empty", "a CROSS JOIN b t ON t.rowid = {F} CROSS JOIN c CROSS JOIN empty", "a LEFT JOIN b t ON t.rowid = {F} CROSS JOIN empty",
+                "a CROSS JOIN b t ON t.rowid = {F} LEFT JOIN empty",  "a CROSS JOIN empty t ON t.rowid = {F} CROSS JOIN c",              "a CROSS JOIN c CROSS JOIN empty t ON t.rowid = 1 AND t.rowid = {F}",
+                "empty CROSS JOIN a CROSS JOIN b t ON t.rowid = {F}", "a CROSS JOIN b t ON t.rowid = {F} CROSS JOIN w",
+            }) |from| {
+                const sql = try std.mem.replaceOwned(u8, arena, from, "{F}", overflow ++ "a.id)");
+                try list.append(arena, .{ .sql = try std.fmt.allocPrint(arena, "SELECT a.id, t.rowid FROM {s}", .{sql}), .columns = 2 });
+            }
+            var log: Io.Writer.Allocating = .init(arena);
+            errdefer std.debug.print("{s}", .{log.written()});
+            const answers = try statements.run(arena, space, sqlite3, "joined.db", list.items, &log.writer);
+            var refused: usize = 0;
+            var different: usize = 0;
+            for (list.items, answers) |statement, expected| {
+                const outcome = try answer(arena, opened.db, statement.sql);
+                // The tables are read in the written order, so the rows before the one that is refused are the same too.
+                const is_same = if (expectSameOrder(arena, expected.rows, expected.refusal, outcome)) true else |_| false;
+                if (!is_same or expected.rows.len != outcome.rows.len) {
+                    std.debug.print("sql: {s}\nsqlite3: {any} {?s}\nazito: {any}\n", .{ statement.sql, expected.rows, expected.refusal, outcome });
+                    different += 1;
+                }
+                refused += @intFromBool(outcome.refusal != null);
+            }
+            try testing.expectEqual(0, different);
+            // The comparison means little if all are refused, or none.
+            try testing.expect(refused > 300);
+            try testing.expect(list.items.len - refused > 300);
+        }
+    }.run);
+}
+
+test "query: a join on the rowid reads only as many pages as the rows of the first table need" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            for ([_]usize{ 1_000, 100_000 }) |row_count| {
+                const database = try std.fmt.allocPrint(arena, "looked-up-{d}.db", .{row_count});
+                // All rows of `a` and `few` are on one page each. The rowids in `k` are far from each other, and every fourth one is missing or no number.
+                try create(arena, space, sqlite3, database, try std.fmt.allocPrint(arena,
+                    \\PRAGMA page_size = 1024;
+                    \\CREATE TABLE a(id INTEGER PRIMARY KEY, k);
+                    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+                    \\  INSERT INTO a SELECT i, CASE WHEN i % 8 = 0 THEN 'x' WHEN i % 4 = 0 THEN -i ELSE i * ({d} / 40) END FROM n;
+                    \\CREATE TABLE few(id INTEGER PRIMARY KEY, k);
+                    \\INSERT INTO few SELECT id, k FROM a WHERE id < 4;
+                    \\CREATE TABLE b(id INTEGER PRIMARY KEY, body);
+                    \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {d}) INSERT INTO b SELECT i, zeroblob(100) FROM n;
+                , .{ row_count, row_count }));
+                var opened: Opened = undefined;
+                try opened.init(space, database);
+                defer opened.deinit();
+                const depth = depth: {
+                    var cursor = try (try opened.db.table("b")).cursor();
+                    defer cursor.deinit();
+                    try testing.expect(try cursor.first());
+                    break :depth cursor.tree.rows.path.depth;
+                };
+                for ([_]struct { usize, usize, []const u8 }{
+                    // How many rows of `b` are looked for, and how many rows there are.
+                    .{ 30, 30, "a CROSS JOIN b ON a.k = b.rowid" },
+                    .{ 30, 40, "a LEFT JOIN b ON a.k = b.rowid" },
+                    .{ 30, 30, "a CROSS JOIN b ON b.id IS a.k AND length(body) = 100 AND b.id > 0" },
+                    .{ 40, 40, "a CROSS JOIN b ON b.id = a.id + 2" },
+                    .{ 40, 40, "a LEFT JOIN b ON b.id = a.id + 2 ORDER BY a.id DESC, b.id DESC" },
+                    .{ 3, 3, "few CROSS JOIN b ON b.id = few.k" },
+                    .{ 3, 3, "few LEFT JOIN b ON few.k = b.id ORDER BY body, b.id" },
+                    .{ 0, 0, "few CROSS JOIN b ON b.id = few.k || 'x'" },
+                    .{ 0, 3, "few LEFT JOIN b ON b.id = few.k || 'x'" },
+                    .{ 6, 3, "few LEFT JOIN b ON b.id = few.k LEFT JOIN b c ON c.id = b.id - 1" },
+                    .{ 1, 1, "few CROSS JOIN b ON b.id = 1 AND b.id = few.id" },
+                }) |case| {
+                    const looked_up, const expected_rows, const from = case;
+                    const sql = try std.fmt.allocPrint(arena, "SELECT b.id, length(b.body) FROM {s}", .{from});
+                    errdefer std.debug.print("sql: {s}\n", .{sql});
+                    var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
+                    const file = try counted.wrap(try opened.files.openReadOnly());
+                    defer file.close();
+                    const db: *azito.Database = try .open(testing.allocator, file, .{});
+                    defer db.close();
+                    const before = counted.count;
+                    const outcome = try answer(arena, db, sql);
+                    // One more for the header of the file.
+                    const pages = counted.count - before - 1;
+                    errdefer std.debug.print("{d} rows, depth {d}: {d} pages\n", .{ row_count, depth, pages });
+                    try testing.expectEqual(null, outcome.refusal);
+                    try testing.expectEqual(expected_rows, outcome.rows.len);
+                    // The other table has one page. A rowid that is missing adds the pages on the way to its place, and those are the same for all here.
+                    try testing.expect(pages <= 1 + depth * (looked_up + 1));
+                    _ = try compare(arena, space, sqlite3, database, opened.db, &.{sql}, .any);
+                }
+            }
+        }
+    }.run);
+}
+
 test "query: RIGHT JOIN and FULL JOIN have the answers of sqlite3" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, is_old: bool) !void {
@@ -991,6 +1202,37 @@ const limited_tables = known_tables ++
     \\CREATE TABLE third(id INTEGER PRIMARY KEY, a);
     \\INSERT INTO third VALUES (1, 1), (2, 2), (3, -9223372036854775808), (4, 4), (5, 5);
 ;
+
+test "query: the rows of a large table can be kept if each is looked up by its rowid" {
+    try forEach(struct {
+        fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, _: bool) !void {
+            try create(arena, space, sqlite3, "kept.db",
+                \\CREATE TABLE a(k);
+                \\CREATE TABLE b(id INTEGER PRIMARY KEY, body TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO b SELECT i, printf('%05d', i * 7 % 300) || printf('%.*c', 2000, 'x') FROM n;
+                \\INSERT INTO a SELECT 301 - id FROM b;
+            );
+            var opened: Opened = undefined;
+            try opened.init(space, "kept.db");
+            defer opened.deinit();
+            const file = try opened.files.openReadOnly();
+            defer file.close();
+            const db: *azito.Database = try .open(testing.allocator, file, .{ .max_held = 16 * 1024 });
+            defer db.close();
+            for ([_][]const u8{ "a CROSS JOIN b ON b.id = k", "a LEFT JOIN b ON k = b.id", "a CROSS JOIN b ON +b.id = k" }) |from| {
+                const sql = try std.fmt.allocPrint(arena, "SELECT b.id, body FROM {s} ORDER BY body", .{from});
+                errdefer std.debug.print("sql: {s}\n", .{sql});
+                try testing.expectEqual(300, try compare(arena, space, sqlite3, "kept.db", db, &.{sql}, .same));
+            }
+            // The same row again adds nothing.
+            try testing.expectError(error.TooBig, expectNoRefusal(arena, db, "SELECT b.body || a.k FROM a CROSS JOIN b ON b.id = a.k - a.k + 1 ORDER BY 1"));
+        }
+    }.run);
+}
+
+fn expectNoRefusal(arena: Allocator, db: *azito.Database, sql: []const u8) !void {
+    if ((try answer(arena, db, sql)).refusal) |err| return err;
+}
 
 test "query: LIMIT and OFFSET have the answers of sqlite3" {
     try forEach(struct {

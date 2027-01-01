@@ -66,7 +66,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it, so put the one first of which the conditions keep the fewest rows.
+`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it, so put the one first of which the conditions keep the fewest rows. If a condition compares the rowid of a later table with a value of an earlier one, as in `ON orders.customer = customers.id` with an `INTEGER PRIMARY KEY`, only that one row is read.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");
