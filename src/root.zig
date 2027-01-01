@@ -48,6 +48,8 @@ pub const functions = @import("functions.zig");
 pub const header = @import("header.zig");
 /// A cursor that walks the trees of indexes and `WITHOUT ROWID` tables.
 pub const index_cursor = @import("index_cursor.zig");
+/// Finds the rows that a `WHERE` lets through with an index.
+pub const index_search = @import("index_search.zig");
 /// Matches text against the patterns of `LIKE` and `GLOB`.
 pub const like = @import("like.zig");
 /// Reads and writes the numbers that appear in the file.
@@ -110,6 +112,7 @@ test {
     _ = @import("having.zig");
     _ = @import("header.zig");
     _ = @import("index_cursor.zig");
+    _ = @import("index_search.zig");
     _ = @import("like.zig");
     _ = @import("number.zig");
     _ = @import("overflow.zig");

@@ -205,8 +205,35 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             defer rows.deinit();
             try countRows(&rows, steps);
         }
-        if (!table.definition.without_rowid) try runPrepared(gpa, db, entry.name, steps);
+        if (table.definition.without_rowid) continue;
+        try runPrepared(gpa, db, entry.name, steps);
+        for (entry.indexes) |index| if (index.is_usable) try runIndexed(gpa, db, entry.name, columns[index.key[0].source.column].name, steps);
     }
+}
+
+/// Looks for the rows of `table` that have the same value in `column` as the first one. The column is the first one of an index.
+fn runIndexed(gpa: Allocator, db: *azito.Database, table: []const u8, column: []const u8, steps: *Steps) WorkError!void {
+    const first_sql = try std.fmt.allocPrint(gpa, "SELECT \"{s}\" FROM \"{s}\" LIMIT 1", .{ column, table });
+    defer gpa.free(first_sql);
+    const sql = try std.fmt.allocPrint(gpa, "SELECT * FROM \"{s}\" WHERE \"{s}\" IN (?1, 7, 'bob') AND \"{s}\" IS ?1", .{ table, column, column });
+    defer gpa.free(sql);
+    steps.begin();
+    // The text of the statement was refused above too, if it cannot be read.
+    const statement = db.prepare(sql) catch |err| switch (err) {
+        error.OutOfMemory, error.InputOutput => |e| return e,
+        else => return,
+    };
+    defer statement.deinit();
+    {
+        var rows = db.query(first_sql) catch |err| return refuse(steps, err);
+        defer rows.deinit();
+        const row = (rows.next() catch |err| return refuse(steps, err)) orelse return;
+        statement.bind(1, row[0]) catch |err| return refuse(steps, err);
+    }
+    steps.begin();
+    var rows = statement.query() catch |err| return refuse(steps, err);
+    defer rows.deinit();
+    try countRows(&rows, steps);
 }
 
 /// Runs one statement on `table`, which has rowids, with several values.

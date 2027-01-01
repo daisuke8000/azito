@@ -118,6 +118,39 @@ pub const IndexCursor = struct {
         return self.path.readContent(gpa);
     }
 
+    /// Whether the current item is one of those that `seek` looks for with the same `terms` and `values`. Can
+    /// be called only while the cursor points to an item.
+    pub fn startsWith(self: *const IndexCursor, terms: []const Term, values: []const Value) Error!bool {
+        std.debug.assert(values.len <= terms.len);
+        const reader = try self.path.contentReader();
+        return try self.orderItem(reader.payload, terms[0..values.len], values) == .eq;
+    }
+
+    /// The rowid at the end of the current item, which comes after `key_len` other values. Can be called only
+    /// while the cursor points to an item, and only for an index of a table with rowids. An item in another
+    /// form gives `error.Corrupt`.
+    pub fn readRowid(self: *const IndexCursor, key_len: usize) Error!i64 {
+        const reader = try self.path.contentReader();
+        var fields: ItemFields = undefined;
+        try fields.init(reader);
+        for (0..key_len) |_| _ = try fields.next() orelse return error.Corrupt;
+        const field = try fields.next() orelse return error.Corrupt;
+        if (try fields.next() != null) return error.Corrupt;
+        var buffer: [8]u8 = undefined;
+        if (field.len > buffer.len) return error.Corrupt;
+        const bytes = buffer[0..field.len];
+        try reader.readRange(bytes, @intCast(field.offset));
+        return switch (try field.decode(bytes)) {
+            .integer => |integer| integer,
+            .null, .real, .text, .blob => error.Corrupt,
+        };
+    }
+
+    /// How many overflow pages the current item has. Can be called only while the cursor points to an item.
+    pub fn overflowPageCount(self: *const IndexCursor) Error!usize {
+        return (try self.path.contentReader()).page_count;
+    }
+
     fn step(self: *IndexCursor, direction: Direction) Error!bool {
         if (!try self.path.isPlaced()) return false;
         if (self.direction != direction) {
@@ -242,32 +275,13 @@ pub const IndexCursor = struct {
 
     /// Whether an item comes before the items that start with `values`, after them, or is one of
     /// them. Reads the item only as far as it takes to tell.
-    fn orderItem(self: *IndexCursor, payload: Payload, terms: []const Term, values: []const Value) Error!Order {
+    fn orderItem(self: *const IndexCursor, payload: Payload, terms: []const Term, values: []const Value) Error!Order {
         const reader: overflow.PayloadReader = try .init(self.path.pager, self.path.usable_size, payload);
+        var fields: ItemFields = undefined;
+        try fields.init(reader);
         // The serial types and the values are in different places, and each are read in order.
-        var types = reader.forward();
         var contents = reader.forward();
-
-        // Holds a part of the header. With many columns, the header can overflow too.
-        var buffer: [64]u8 = undefined;
-        const head = buffer[0..@min(buffer.len, payload.len)];
-        try types.read(head, 0);
-        const header_len = try Fields.headerLen(head, payload.len);
-        var read_len = @min(head.len, header_len);
-        var fields: Fields = try .init(head[0..read_len], payload.len);
-        fields.offset = header_len;
-
         for (terms, values) |term, value| {
-            // `Fields.next` takes the end of `types` for the end of the header, so one serial type
-            // must not use up all of them before that.
-            if (fields.types.len <= max_varint_len and read_len < header_len) {
-                const kept_len = fields.types.len;
-                @memmove(buffer[0..kept_len], fields.types);
-                const more = buffer[kept_len..][0..@min(buffer.len - kept_len, header_len - read_len)];
-                try types.read(more, @intCast(read_len));
-                read_len += more.len;
-                fields.types = buffer[0 .. kept_len + more.len];
-            }
             const field = try fields.next() orelse return error.Corrupt;
             const by_value = try orderField(&contents, field, value, term.collation);
             if (by_value != .eq) return if (term.is_descending) by_value.invert() else by_value;
@@ -298,6 +312,46 @@ pub const IndexCursor = struct {
             if (pieces.add(piece)) |found| return found;
         }
         return pieces.end();
+    }
+};
+
+/// Finds the values of an item one by one, and reads its header only as far as that takes. Nothing is
+/// allocated.
+const ItemFields = struct {
+    types: overflow.RangeReader,
+    /// Holds a part of the header. With many columns, the header can overflow too.
+    buffer: [64]u8,
+    header_len: usize,
+    /// How much of the header was read.
+    read_len: usize,
+    /// Points into `buffer`.
+    fields: Fields,
+
+    /// `self` must not be moved while in use.
+    fn init(self: *ItemFields, reader: overflow.PayloadReader) Error!void {
+        const payload_len = reader.payload.len;
+        self.types = reader.forward();
+        const head = self.buffer[0..@min(self.buffer.len, payload_len)];
+        try self.types.read(head, 0);
+        self.header_len = try Fields.headerLen(head, payload_len);
+        self.read_len = @min(head.len, self.header_len);
+        self.fields = try .init(head[0..self.read_len], payload_len);
+        self.fields.offset = self.header_len;
+    }
+
+    /// The same as `Fields.next`.
+    fn next(self: *ItemFields) Error!?Field {
+        // `Fields.next` takes the end of `types` for the end of the header, so one serial type
+        // must not use up all of them before that.
+        if (self.fields.types.len <= max_varint_len and self.read_len < self.header_len) {
+            const kept_len = self.fields.types.len;
+            @memmove(self.buffer[0..kept_len], self.fields.types);
+            const more = self.buffer[kept_len..][0..@min(self.buffer.len - kept_len, self.header_len - self.read_len)];
+            try self.types.read(more, @intCast(self.read_len));
+            self.read_len += more.len;
+            self.fields.types = self.buffer[0 .. kept_len + more.len];
+        }
+        return self.fields.next();
     }
 };
 
@@ -778,4 +832,33 @@ test "index cursor: too small a cache is reported while searching and walking ba
     try testing.expectError(error.CacheFull, cursor.last());
     try testing.expectError(error.CacheFull, seekInteger(&cursor, 5, .first));
     try testing.expectEqual(0, fixture.borrowed());
+}
+
+test "index cursor: the rowid is the last value of an item, and anything else there is corrupt" {
+    // The text `a`, and then a rowid in each form that an integer can have.
+    for ([_]struct { Error!i64, []const u8 }{
+        .{ 7, "\x03\x0f\x01a\x07" },
+        .{ 0, "\x03\x0f\x08a" },
+        .{ 1, "\x03\x0f\x09a" },
+        .{ -2, "\x03\x0f\x06a\xff\xff\xff\xff\xff\xff\xff\xfe" },
+        // NULL, a real number, a text, a long text, no value, and one value too many.
+        .{ error.Corrupt, "\x03\x0f\x00a" },
+        .{ error.Corrupt, "\x03\x0f\x07a\x3f\xf0\x00\x00\x00\x00\x00\x00" },
+        .{ error.Corrupt, "\x03\x0f\x0faa" },
+        .{ error.Corrupt, "\x03\x0f\x1faaaaaaaaaa" },
+        .{ error.Corrupt, "\x02\x0fa" },
+        .{ error.Corrupt, "\x04\x0f\x09\x09a" },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var fixture: Fixture = undefined;
+        try fixture.init(&.{.{ .index_items = &.{case[1]} }}, .{});
+        defer fixture.deinit();
+        var cursor = fixture.indexCursor(2);
+        defer cursor.deinit();
+        try testing.expect(try cursor.seek(&.{.{}}, &.{.{ .text = "a" }}, .first));
+        try testing.expect(try cursor.startsWith(&.{ .{}, .{} }, &.{.{ .text = "a" }}));
+        try testing.expect(!try cursor.startsWith(&.{.{}}, &.{.{ .text = "b" }}));
+        try testing.expectEqual(0, try cursor.overflowPageCount());
+        try testing.expectEqual(case[0], cursor.readRowid(1));
+    }
 }
