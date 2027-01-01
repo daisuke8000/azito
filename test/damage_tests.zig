@@ -212,6 +212,10 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             try runIndexed("SELECT * FROM \"{s}\" WHERE \"{s}\" >= coalesce(?1, 7) AND \"{s}\" < x'00'", gpa, db, entry.name, column, steps);
             // The index has all that is needed.
             try runIndexed("SELECT \"{1s}\" FROM \"{0s}\" WHERE \"{2s}\" >= coalesce(?1, 7)", gpa, db, entry.name, column, steps);
+            // The index gives the rows in order, from both ends.
+            try runIndexed("SELECT *, ?1 FROM \"{s}\" WHERE \"{s}\" IS NOT 7 ORDER BY \"{s}\" DESC LIMIT 9 OFFSET 1", gpa, db, entry.name, column, steps);
+            try runIndexed("SELECT \"{1s}\" FROM \"{0s}\" WHERE \"{2s}\" >= coalesce(?1, 7) ORDER BY 1 LIMIT 20", gpa, db, entry.name, column, steps);
+            try runIndexed("SELECT min(\"{1s}\"), * FROM \"{0s}\" WHERE \"{2s}\" IS NOT ?1", gpa, db, entry.name, column, steps);
         };
     }
 }
@@ -1076,6 +1080,12 @@ fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
         // The table is needed too.
         "SELECT b FROM t WHERE a = 1",
         "SELECT b FROM w WHERE a = 1",
+        // The index gives the rows in order.
+        "SELECT id, a FROM t ORDER BY a, id LIMIT 20",
+        "SELECT b FROM t ORDER BY a DESC LIMIT 9",
+        "SELECT b FROM w ORDER BY a LIMIT 9",
+        "SELECT id, b FROM w ORDER BY id DESC LIMIT 9",
+        "SELECT min(a), b FROM w WHERE b > 9",
     }) |sql| try failEveryAllocation(&target, sql);
 }
 

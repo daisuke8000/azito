@@ -25,6 +25,11 @@
 //! If the items have every column that the statement needs, the table is not read at all. Then it is collected where the items are, and they are read again in the order
 //! that their rows have in the table. So the answer is the same, and a long value is read only if it is needed. Of several indexes that are as good, one like that is used.
 //!
+//! An index can also give the rows in the order that an `ORDER BY` asks for, or the one with the smallest or largest value of a column first. Then its items are read one by one,
+//! from either end, and not collected. That is so if each term is a column of the index, with the same collation and without a gap, and all directions are those of
+//! the index or all are the other way round. A column that the conditions settle to one value can be anywhere in between, because it changes no order.
+//! If the conditions are looked for in an index, only that one or one that is as good for them is used.
+//!
 //! If that would be no gain or is in doubt, the answer is that any row can meet the conditions. This is so if one of the values is refused when it is computed, and
 //! if there are about as many items to read as the file has pages, or if their primary keys are too long to collect.
 
@@ -98,8 +103,11 @@ fn computeValue(memory: *evaluate.Memory, expression: *const Expression, convers
 pub const Limits = struct {
     /// What the column is greater than, or equal to. All of these count.
     lower: []const Limit,
-    /// What the column is less than, or equal to. If this is empty, `lower` is not.
+    /// What the column is less than, or equal to.
     upper: []const Limit,
+
+    /// Every value but NULL.
+    const not_null: Limits = .{ .lower = &.{}, .upper = &.{} };
 
     /// One side of a comparison.
     pub const Limit = struct {
@@ -150,7 +158,7 @@ pub const Search = struct {
     terms: []const Term,
     /// There is at least one, unless there are `limits`.
     keys: []const Key,
-    /// What the conditions say about the column after those of `keys`. null if that is nothing.
+    /// What the conditions say about the column after those of `keys`. null if that is nothing. If neither end has a limit, only NULL is left out.
     limits: ?Limits = null,
     target: Target = .rowid,
     /// How to read the rows from the items alone. null if something is needed that they do not have, or if `target` is `row`.
@@ -162,6 +170,16 @@ pub const Search = struct {
         positions: []const ?usize,
         /// How many values an item has.
         value_count: usize,
+
+        /// Whether an item has all of these, which are indexes in `Definition.columns`.
+        fn hasAll(self: *const Cover, definition: *const Definition, columns: []const usize) bool {
+            for (columns) |wanted| {
+                // Like `scan.TableNeeds`, this takes the first place if the primary key has a column twice.
+                const at = std.mem.findScalar(usize, definition.record_columns, wanted) orelse return false;
+                if (self.positions[at] == null) return false;
+            }
+            return true;
+        }
     };
 
     /// What the items tell about the rows that they belong to.
@@ -190,8 +208,8 @@ pub const Search = struct {
     const max_key_len = 256;
 
     /// Computes the values to look for. Returns null if the index should not be used. They stay in `memory`, and the result points to them, so it can be used
-    /// until that is reset.
-    pub fn start(self: *const Search, memory: *evaluate.Memory, pager: *const Pager) Allocator.Error!?Items {
+    /// until that is reset. If `is_backward`, the items come from the last one to the first.
+    pub fn start(self: *const Search, memory: *evaluate.Memory, pager: *const Pager, is_backward: bool) Allocator.Error!?Items {
         const arena = memory.uncounted();
         // All of them are computed first, because one that is refused counts even if another one leaves no rows.
         var lists = try arena.alloc([]const Value, self.keys.len);
@@ -200,7 +218,7 @@ pub const Search = struct {
                 error.OutOfMemory => |e| return e,
                 else => return null,
             };
-            if (term.is_descending) std.mem.reverse(Value, values);
+            if (term.is_descending != is_backward) std.mem.reverse(Value, values);
             list.* = values;
         }
         var ends: Limits.Ends = .{ .lower = null, .upper = null };
@@ -223,7 +241,7 @@ pub const Search = struct {
         }
         const places = try arena.alloc(usize, lists.len);
         @memset(places, 0);
-        return .{ .walk = try .init(arena, self, lists.len, ends), .lists = lists, .places = places, .step_limit = limit, .state = if (is_empty) .end else .start };
+        return .{ .walk = try .init(arena, self, lists.len, ends), .lists = lists, .places = places, .step_limit = limit, .state = if (is_empty) .end else .start, .is_backward = is_backward };
     }
 
     /// Returns the rowids in the items that have the values of `keys` and are within `limits`, in the form of `rowid_range.Set.ranges`. Each of them has to be one of a row.
@@ -231,7 +249,7 @@ pub const Search = struct {
     /// Can be called only if `target` is `rowid`.
     pub fn find(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?[]const Range {
         std.debug.assert(self.target == .rowid);
-        var items = try self.start(memory, pager) orelse return null;
+        var items = try self.start(memory, pager, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: std.ArrayList(Range) = .empty;
@@ -248,7 +266,7 @@ pub const Search = struct {
     pub fn findKeys(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?FoundKeys {
         const primary_key = &self.target.primary_key;
         const column_count = primary_key.terms.len;
-        var items = try self.start(memory, pager) orelse return null;
+        var items = try self.start(memory, pager, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: FoundKeys = .{ .arena = .init(gpa), .terms = primary_key.terms };
@@ -282,7 +300,7 @@ pub const Search = struct {
             },
             .rowid => {},
         }
-        var items = try self.start(memory, pager) orelse return null;
+        var items = try self.start(memory, pager, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: std.ArrayList(FoundItem) = .empty;
@@ -342,6 +360,23 @@ pub const Search = struct {
             return walk;
         }
 
+        /// Moves to the first item, or to one after the last if there is none. Returns false if there is no such item either.
+        fn seekFirst(self: *const ItemWalk, cursor: *IndexCursor) index_cursor.Error!bool {
+            return cursor.seek(self.terms, self.start, self.start_bound);
+        }
+
+        /// The same from the other end: moves to the last item, or to one before the first.
+        fn seekLast(self: *const ItemWalk, cursor: *IndexCursor) index_cursor.Error!bool {
+            // Without a value to look for, the last item is that of the whole index.
+            if (self.stop.len == 0) return cursor.last();
+            return if (try cursor.seek(self.terms, self.stop, self.stop_bound orelse .after)) cursor.previous() else cursor.last();
+        }
+
+        /// Whether the item of `cursor`, which is not after the last one, is one of them.
+        fn isAtOrAfterFirst(self: *const ItemWalk, cursor: *const IndexCursor) index_cursor.Error!bool {
+            return !try cursor.isBefore(self.terms, self.start, self.start_bound);
+        }
+
         /// Whether the item of `cursor`, which is not before the first one, is one of them.
         fn isWithin(self: *const ItemWalk, cursor: *const IndexCursor) index_cursor.Error!bool {
             const bound = self.stop_bound orelse return cursor.startsWith(self.terms, self.start[0..self.key_count]);
@@ -356,10 +391,11 @@ pub const Search = struct {
     }
 };
 
-/// The items that a `Search` finds, one by one. They come in the order of the index, and each comes once.
+/// The items that a `Search` finds, one by one. They come in the order of the index, or its reverse, and each comes once.
 pub const Items = struct {
     walk: Search.ItemWalk,
-    /// The values of each settled column, in the order of the index.
+    is_backward: bool,
+    /// The values of each settled column, in the order in which the items come.
     lists: []const []const Value,
     /// Which value of each list is looked for.
     places: []usize,
@@ -380,23 +416,26 @@ pub const Items = struct {
     pub fn next(self: *Items, cursor: *IndexCursor) index_cursor.Error!bool {
         var is_at_item = switch (self.state) {
             .start => false,
-            .item => try cursor.next(),
+            .item => try if (self.is_backward) cursor.previous() else cursor.next(),
             .end => return false,
         };
-        while (!is_at_item or !try self.walk.isWithin(cursor)) {
+        while (!is_at_item or !try if (self.is_backward) self.walk.isAtOrAfterFirst(cursor) else self.walk.isWithin(cursor)) {
             if (self.search_count > 0 and !self.advance()) {
                 self.state = .end;
+                // It can be at an item after the last one.
+                cursor.path.reset(.none);
                 return false;
             }
             // Two searches can only share the leaves at their ends, unless several pages of a broken tree point to the same one.
-            self.leaf_count += cursor.path.leaves_read;
+            // Before the first search, the cursor can still have the count of what it was used for before.
+            if (self.search_count > 0) self.leaf_count += cursor.path.leaves_read;
             if (self.leaf_count > @as(u64, cursor.path.pager.page_count) + 2 * self.search_count) return error.Corrupt;
             for (self.walk.start[0..self.lists.len], self.walk.stop[0..self.lists.len], self.lists, self.places) |*start, *stop, list, place| {
                 start.* = list[place];
                 stop.* = list[place];
             }
             self.search_count += 1;
-            is_at_item = try cursor.seek(self.walk.terms, self.walk.start, self.walk.start_bound);
+            is_at_item = try if (self.is_backward) self.walk.seekLast(cursor) else self.walk.seekFirst(cursor);
         }
         self.state = .item;
         return true;
@@ -482,10 +521,81 @@ pub const FoundKeys = struct {
         if (self.used_count == self.keys.items.len) return false;
         const key = self.keys.items[self.used_count].values;
         self.used_count += 1;
-        if (!try cursor.seek(self.terms, key, .first) or !try cursor.startsWith(self.terms, key)) return error.Corrupt;
+        try seekRow(cursor, self.terms, key);
         return true;
     }
 };
+
+/// Moves `cursor`, which is one of a `WITHOUT ROWID` table, to the row with this primary key. If there is none, the file is corrupt.
+fn seekRow(cursor: *IndexCursor, terms: []const Term, key: []const Value) index_cursor.Error!void {
+    if (!try cursor.seek(terms, key, .first) or !try cursor.startsWith(terms, key)) return error.Corrupt;
+}
+
+/// An order that the rows of a table are wanted in.
+pub const Order = struct {
+    /// There is at least one.
+    terms: []const OrderTerm,
+    /// Whether the rows with NULL in the column of the first term, which is the only one then, are not wanted.
+    skips_null: bool = false,
+};
+
+/// One term of an `Order`.
+pub const OrderTerm = struct {
+    source: union(enum) {
+        rowid,
+        /// An index in `Definition.columns`.
+        column: usize,
+    },
+    collation: Collation,
+    is_descending: bool,
+
+    /// `collation` is the one that the values of `expression` are compared with. Returns null if it is not only a column of the first table, with at most
+    /// a `COLLATE` around it.
+    pub fn of(expression: *const Resolved, collation: Collation, is_descending: bool) ?OrderTerm {
+        if (rowid_range.isRowid(expression, 0)) return .{ .source = .rowid, .collation = collation, .is_descending = is_descending };
+        const column = columnOf(expression) orelse return null;
+        return .{ .source = .{ .column = column }, .collation = collation, .is_descending = is_descending };
+    }
+
+    /// Whether the items of an index that are sorted by `column` are sorted by this, in one direction or the other.
+    fn isOf(self: OrderTerm, column: create_table.IndexColumn, definition: *const Definition) bool {
+        switch (column.source) {
+            .expression => return false,
+            .rowid => return self.source == .rowid,
+            .column => |index| {
+                if (index == definition.rowid_alias) return self.source == .rowid;
+                if (self.source != .column or self.source.column != index) return false;
+            },
+        }
+        return self.collation == Collation.parse(column.collation) catch return false;
+    }
+};
+
+/// An index whose items come in an `Order`. `Finder.chooseOrdered` makes it.
+pub const Ordered = struct {
+    /// Finds all rows that can meet the conditions. Without `Search.keys` and `Search.limits`, that is every row. Its `cover` is not set.
+    search: Search,
+    /// Whether the order is that of the items from the last to the first.
+    is_backward: bool,
+    /// Where the columns are that the items have.
+    cover: Search.Cover,
+    /// Whether nothing is needed from the table besides the items. This is so too if they are the rows.
+    has_all: bool,
+
+    /// Moves `table` to the row of the item that `cursor` is at, if that has no rowid. The values stay in `arena`.
+    pub fn seekRowOf(self: *const Ordered, arena: Allocator, cursor: *const IndexCursor, table: *IndexCursor) index_cursor.Error!void {
+        const primary_key = &self.search.target.primary_key;
+        const key = try arena.alloc(Value, primary_key.terms.len);
+        try cursor.readValues(arena, primary_key.places, key);
+        try seekRow(table, primary_key.terms, key);
+    }
+};
+
+/// The index in `Definition.columns`, if the expression is only a column that is not the rowid, with at most a `COLLATE` around it.
+fn columnOf(expression: *const Resolved) ?usize {
+    const inner = resolve.withoutCollate(expression);
+    return if (inner.* == .name and inner.name == .column) inner.name.column.index else null;
+}
 
 /// Takes the conditions of a statement on one table, and finds the index for them.
 pub const Finder = struct {
@@ -551,12 +661,6 @@ pub const Finder = struct {
             }, prepared.in.rule.collation),
             else => {},
         }
-    }
-
-    /// The index in `Definition.columns`, if the expression is only a column that is not the rowid, with at most a `COLLATE` around it.
-    fn columnOf(expression: *const Resolved) ?usize {
-        const inner = resolve.withoutCollate(expression);
-        return if (inner.* == .name and inner.name == .column) inner.name.column.index else null;
     }
 
     fn addNull(self: *Finder, operand: *const Resolved) void {
@@ -641,7 +745,10 @@ pub const Finder = struct {
                 found.target = .row;
                 // There is at most one row for each way to take the values.
                 if (found.keys.len == index.key.len) return found;
-            } else found.cover = try self.coverOf(index, needed);
+            } else {
+                const cover = try self.coverOf(index);
+                if (cover.hasAll(self.definition, needed)) found.cover = cover;
+            }
             if (best) |*other| {
                 // The primary key needs no other tree than that of the table, so it comes before a range in an index.
                 if (other.target == .row and found.keys.len == 0) continue;
@@ -657,8 +764,102 @@ pub const Finder = struct {
         return best;
     }
 
-    /// Returns null if the items of `index` do not have all of these columns.
-    fn coverOf(self: *const Finder, index: *const Index, needed: []const usize) Allocator.Error!?Search.Cover {
+    /// Finds an index that gives the rows in this order. `used` is what `choose` returned for the same `needed`, and then the index has to be as good for the conditions.
+    /// One whose items have all that is needed comes first.
+    pub fn chooseOrdered(self: *const Finder, order: Order, needed: []const usize, used: ?*const Search) Allocator.Error!?Ordered {
+        if (self.columns.len == 0) return null;
+        // The table itself is in this order.
+        if (used == null and order.terms[0].source == .rowid) return null;
+        var best: ?Ordered = null;
+        for (self.indexes, 0..) |*index, i| {
+            if (!index.is_usable) continue;
+            const is_table = self.definition.without_rowid and i == 0;
+            var search: Search = .{ .root_page = index.root_page, .key_len = index.key.len, .terms = &.{}, .keys = &.{} };
+            if (used) |other| {
+                // Nothing needs fewer pages than looking for the rows in the table itself.
+                if (other.target == .row and !is_table) continue;
+                search = try self.searchOf(index) orelse continue;
+                if (isBetter(other, &search)) continue;
+            }
+            const columns = try index.columns(self.arena);
+            // No two rows have the same primary key, so the table is not sorted by its other columns.
+            const match = self.matchOrder(order, if (is_table) index.key else columns, used != null) orelse continue;
+            if (order.skips_null and !try self.skipNull(&search, index, match.first)) continue;
+            const cover = try self.coverOf(index);
+            const has_all = is_table or cover.hasAll(self.definition, needed);
+            if (best != null and !has_all) continue;
+            if (is_table) search.target = .row else if (self.definition.without_rowid) search.target = .{ .primary_key = try self.primaryKeyIn(index) };
+            best = .{ .search = search, .is_backward = match.is_backward, .cover = cover, .has_all = has_all };
+            if (has_all) break;
+        }
+        return best;
+    }
+
+    const Match = struct {
+        is_backward: bool,
+        /// Which of the columns the first term is that is not settled. null if all of them are.
+        first: ?usize,
+    };
+
+    /// `columns` are what the items are sorted by. No two items are the same in all of them. Returns null if the items do not come in this order. If only the order of the items
+    /// is asked for, and not which ones are read, `is_searched` is false, and then it is no use that all terms are settled.
+    fn matchOrder(self: *const Finder, order: Order, columns: []const create_table.IndexColumn, is_searched: bool) ?Match {
+        var match: ?Match = null;
+        var at: usize = 0;
+        for (order.terms) |term| {
+            if (self.isSettled(term)) continue;
+            // The same column can be written twice.
+            const is_known = for (columns[0..at]) |column| {
+                if (term.isOf(column, self.definition)) break true;
+            } else false;
+            if (is_known) continue;
+            while (at < columns.len and self.isOneValue(columns[at])) at += 1;
+            // No two rows are left whose order is open.
+            if (at == columns.len) break;
+            if (!term.isOf(columns[at], self.definition)) return null;
+            const is_backward = term.is_descending != columns[at].is_descending;
+            if (match) |found| {
+                if (found.is_backward != is_backward) return null;
+            } else match = .{ .is_backward = is_backward, .first = at };
+            at += 1;
+            // No two rows have the same rowid either.
+            if (term.source == .rowid) break;
+        }
+        return match orelse if (is_searched) .{ .is_backward = false, .first = null } else null;
+    }
+
+    /// Whether the conditions let only one value of the column through, as the term compares it.
+    fn isSettled(self: *const Finder, term: OrderTerm) bool {
+        return switch (term.source) {
+            .rowid => false,
+            .column => |index| isSingle(self.columns[index].null_key orelse self.columns[index].by_collation.get(term.collation)),
+        };
+    }
+
+    /// The same as the index compares it.
+    fn isOneValue(self: *const Finder, column: create_table.IndexColumn) bool {
+        return isSingle(self.keyOf(&column, Collation.parse(column.collation) catch return false));
+    }
+
+    fn isSingle(key: ?Key) bool {
+        return if (key) |known| known.values.len == 1 else false;
+    }
+
+    /// Makes `search` leave out the items with NULL in the value with this index, which the order is about. Returns false if that cannot be done.
+    fn skipNull(self: *const Finder, search: *Search, index: *const Index, place: ?usize) Allocator.Error!bool {
+        // With a single value, every row is as good as any other. A list and a limit leave out NULL. The primary key never is NULL, and no rowid is.
+        const at = place orelse return true;
+        if (at >= index.key.len or at < search.keys.len) return true;
+        if (at > search.keys.len) return false;
+        if (search.limits != null) return true;
+        const column = &index.key[at];
+        const term: Term = .{ .collation = Collation.parse(column.collation) catch return false, .is_descending = column.is_descending };
+        search.terms = try std.mem.concat(self.arena, Term, &.{ search.terms[0..at], &.{term} });
+        search.limits = .not_null;
+        return true;
+    }
+
+    fn coverOf(self: *const Finder, index: *const Index) Allocator.Error!Search.Cover {
         const columns = try index.columns(self.arena);
         const positions = try self.arena.alloc(?usize, self.definition.record_columns.len);
         for (positions, self.definition.record_columns) |*position, wanted| {
@@ -666,11 +867,6 @@ pub const Finder = struct {
             position.* = for (columns, 0..) |column, i| {
                 if (column.source == .column and column.source.column == wanted) break i;
             } else null;
-        }
-        for (needed) |wanted| {
-            // Like `scan.TableNeeds`, this takes the first place if the primary key has a column twice.
-            const at = std.mem.findScalar(usize, self.definition.record_columns, wanted) orelse return null;
-            if (positions[at] == null) return null;
         }
         return .{ .positions = positions, .value_count = columns.len };
     }
@@ -752,39 +948,62 @@ pub const Finder = struct {
     }
 };
 
+/// What a statement on the table `t` is, and a `Finder` that has its conditions.
+const Asked = struct {
+    definition: *const Definition,
+    query: *const resolve.Query,
+    preparer: evaluate.Preparer,
+    finder: Finder,
+
+    /// `indexes` have the root pages from 1 on. Page 1 is never one of an index.
+    fn init(self: *Asked, arena: Allocator, table: []const u8, indexes: []const []const u8, rest: []const u8) !void {
+        const parsed = try arena.create(create_table.Parsed);
+        parsed.* = (try create_table.parseWithIndexes(arena, table)).?;
+        var collector: table_index.Collector = try .init(arena, arena, .{ .schema_format = 4, .page_count = 100 }, .{
+            .name = "t",
+            .root_page = 2,
+            .definition = parsed.definition,
+            .automatic_indexes = parsed.automatic_indexes.?,
+        });
+        for (indexes, 1..) |sql, i| try collector.addCreated(try std.fmt.allocPrint(arena, "i{d}", .{i}), sql, @intCast(i));
+        const entry = try arena.create(@import("schema.zig").Entry);
+        entry.* = .{ .object = .{ .table = .{ .definition = parsed.definition } }, .name = "t", .table_name = "t", .root_page = 2, .sql = table };
+        var reader: @import("sql_select.zig").Reader = .init(arena, try std.fmt.allocPrint(arena, "SELECT a AS z, +a AS p FROM t {s}", .{rest}));
+        const select = (try reader.next()).?;
+        const query = try arena.create(resolve.Query);
+        query.* = try resolve.resolve(arena, &select, entry[0..1]);
+
+        var uses: std.ArrayList(usize) = .empty;
+        const definitions = try arena.dupe(*const Definition, &.{&parsed.definition});
+        self.* = .{
+            .definition = &parsed.definition,
+            .query = query,
+            .preparer = .{ .arena = arena, .definitions = definitions, .variables = &.{.null}, .uses = &uses },
+            .finder = undefined,
+        };
+        self.finder = try .init(arena, self.definition, self.preparer.variables, collector.indexes.items);
+        const conditions: @import("conditions.zig").Conditions = try .init(arena, query);
+        for (conditions.list.items) |one| {
+            uses.clearRetainingCapacity();
+            const prepared = try arena.create(Expression);
+            prepared.* = (try self.preparer.prepareCondition(one.expression)).expression;
+            try self.finder.add(one.expression, prepared, uses.items);
+        }
+        self.preparer.uses = null;
+    }
+};
+
 /// Writes the index that is chosen for `condition`, with the number of values that it has for each settled column, and the
 /// ends of the range after these. `key` is the primary key of a `WITHOUT ROWID` table.
 fn chosen(arena: Allocator, table: []const u8, indexes: []const []const u8, condition: []const u8) ![]const u8 {
-    const parsed = (try create_table.parseWithIndexes(arena, table)).?;
-    var collector: table_index.Collector = try .init(arena, arena, .{ .schema_format = 4, .page_count = 100 }, .{
-        .name = "t",
-        .root_page = 2,
-        .definition = parsed.definition,
-        .automatic_indexes = parsed.automatic_indexes.?,
-    });
-    for (indexes, 1..) |sql, i| try collector.addCreated(try std.fmt.allocPrint(arena, "i{d}", .{i}), sql, @intCast(i));
-    const entry = try arena.create(@import("schema.zig").Entry);
-    entry.* = .{ .object = .{ .table = .{ .definition = parsed.definition } }, .name = "t", .table_name = "t", .root_page = 2, .sql = table };
-    var reader: @import("sql_select.zig").Reader = .init(arena, try std.fmt.allocPrint(arena, "SELECT a AS z, +a AS p FROM t WHERE {s}", .{condition}));
-    const select = (try reader.next()).?;
-    const query = try arena.create(resolve.Query);
-    query.* = try resolve.resolve(arena, &select, entry[0..1]);
-
-    var uses: std.ArrayList(usize) = .empty;
-    var preparer: evaluate.Preparer = .{ .arena = arena, .definitions = &.{&parsed.definition}, .variables = &.{.null}, .uses = &uses };
-    var finder: Finder = try .init(arena, &parsed.definition, preparer.variables, collector.indexes.items);
-    const conditions: @import("conditions.zig").Conditions = try .init(arena, query);
-    for (conditions.list.items) |one| {
-        uses.clearRetainingCapacity();
-        const prepared = try arena.create(Expression);
-        prepared.* = (try preparer.prepareCondition(one.expression)).expression;
-        try finder.add(one.expression, prepared, uses.items);
-    }
+    var asked: Asked = undefined;
+    try asked.init(arena, table, indexes, try std.fmt.allocPrint(arena, "WHERE {s}", .{condition}));
+    const finder = &asked.finder;
     const search = try finder.choose(&.{}) orelse return "none";
     var out: std.Io.Writer.Allocating = .init(arena);
-    // The root pages count from 1 too, and page 1 is never one of an index.
+    // The root pages count from 1 too.
     if (search.target == .row) try out.writer.writeAll("key:") else try out.writer.print("i{d}:", .{search.root_page});
-    try testing.expectEqual(parsed.definition.without_rowid, search.target != .rowid);
+    try testing.expectEqual(asked.definition.without_rowid, search.target != .rowid);
     for (search.keys) |key| try out.writer.print(" {d}", .{key.values.len});
     if (search.limits) |limits| {
         if (limits.lower.len > 0) try out.writer.writeAll(" lower");
@@ -967,6 +1186,132 @@ test "index_search: of a table without rowids, the primary key or an index is ch
     }
 }
 
+/// Writes the index that is chosen for the order of a statement that ends with `rest`, and the direction. `not null` is there if the rows with NULL are left out, and `+ table` if
+/// the items do not have all of the columns that are `needed`.
+fn chosenOrder(arena: Allocator, table: []const u8, indexes: []const []const u8, rest: []const u8, needed: []const usize, skips_null: bool) ![]const u8 {
+    var asked: Asked = undefined;
+    try asked.init(arena, table, indexes, rest);
+    const terms = try arena.alloc(OrderTerm, asked.query.order_by.len);
+    for (terms, asked.query.order_by) |*term, *written| {
+        const collation = (try asked.preparer.prepareTerm(&written.expression, true)).collation;
+        term.* = OrderTerm.of(&written.expression, collation, written.is_descending) orelse return "none";
+    }
+    const used = try asked.finder.choose(needed);
+    const ordered = try asked.finder.chooseOrdered(.{ .terms = terms, .skips_null = skips_null }, needed, if (used) |*search| search else null) orelse return "none";
+    try testing.expectEqual(ordered.search.target == .row, ordered.search.root_page == 2 and asked.definition.without_rowid);
+    return std.fmt.allocPrint(arena, "i{d}{s}{s}{s}", .{
+        ordered.search.root_page,
+        if (ordered.is_backward) " backward" else "",
+        if (ordered.search.limits) |limits| (if (limits.lower.len + limits.upper.len == 0) " not null" else " range") else "",
+        if (ordered.has_all) "" else " + table",
+    });
+}
+
+test "index_search: an index is chosen for an order if all terms are its next columns in one direction" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const table = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c TEXT COLLATE NOCASE, r REAL, v)";
+    const indexes = [_][]const u8{
+        "CREATE INDEX i1 ON u(a)", // Page 1 and another table.
+        "CREATE INDEX i2 ON t(a, b DESC, r)",
+        "CREATE INDEX i3 ON t(c)",
+        "CREATE INDEX i4 ON t(c COLLATE binary, a)",
+        "CREATE INDEX i5 ON t(r) WHERE r > 0",
+        "CREATE INDEX i6 ON t(r, a + 1)",
+        "CREATE INDEX i7 ON t(v, id, b)",
+    };
+    for ([_][2][]const u8{
+        .{ "i2", "ORDER BY a" },
+        .{ "i2", "ORDER BY z, b DESC, r, id" },
+        .{ "i2 backward", "ORDER BY a DESC, b, r DESC, rowid DESC" },
+        .{ "i2 backward", "ORDER BY a DESC, b" },
+        .{ "i2", "ORDER BY a, a DESC, b DESC" },
+        .{ "i3", "ORDER BY c, id" },
+        .{ "i3 backward", "ORDER BY c DESC, id DESC" },
+        .{ "i4", "ORDER BY c COLLATE binary, a" },
+        // No two rows are left whose order the other terms could decide.
+        .{ "i3", "ORDER BY c, id, b, a" },
+        .{ "i7", "ORDER BY v, id, r" },
+        // Another direction, a gap, another collation, or an expression.
+        .{ "none", "ORDER BY a, b" },
+        .{ "none", "ORDER BY a DESC, b DESC" },
+        .{ "none", "ORDER BY a, r" },
+        .{ "none", "ORDER BY b DESC" },
+        .{ "none", "ORDER BY c DESC, id" },
+        .{ "none", "ORDER BY c COLLATE rtrim" },
+        .{ "none", "ORDER BY p" },
+        .{ "none", "ORDER BY a, 1 + 1" },
+        .{ "none", "ORDER BY r" },
+        // A column with a single value is anywhere in the order.
+        .{ "i2", "WHERE a = 1 ORDER BY b DESC" },
+        .{ "i2 backward", "WHERE a IS NULL ORDER BY a, b, r DESC" },
+        .{ "i2", "WHERE a = 1 AND b = 'x' ORDER BY r, id" },
+        .{ "i2", "WHERE a = 1 AND b IN ('x', 'y') ORDER BY b DESC, r" },
+        .{ "i2", "WHERE b = 'x' ORDER BY a, r" },
+        .{ "i2", "WHERE a = 1 ORDER BY a" },
+        .{ "i3", "WHERE c = 'x' ORDER BY c, id" },
+        .{ "none", "WHERE c = 'x' ORDER BY c COLLATE binary, a" },
+        .{ "none", "WHERE a IN (1, 2) ORDER BY b DESC" },
+        .{ "none", "WHERE a > 1 ORDER BY b DESC" },
+        .{ "none", "WHERE b = 'x' ORDER BY b" },
+        // Only the index that finds the rows counts, or one that is as good.
+        .{ "i2 range", "WHERE a > 1 ORDER BY a" },
+        .{ "none", "WHERE a = 1 ORDER BY c" },
+        .{ "i4", "WHERE c = 'x' COLLATE binary ORDER BY a" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try testing.expectEqualStrings(case[0], try chosenOrder(arena_state.allocator(), table, &indexes, case[1], &.{}, false));
+    }
+    // For a `min`, as the first value that is not NULL.
+    for ([_][2][]const u8{
+        .{ "i2 not null", "ORDER BY a" },
+        .{ "i2 backward not null", "WHERE a = 1 ORDER BY b" },
+        .{ "i2 backward range", "WHERE a = 1 AND b > 'x' ORDER BY b" },
+        .{ "i2", "WHERE a IN (1, 2) ORDER BY a" },
+        .{ "i2", "WHERE a = 1 ORDER BY a" },
+        .{ "none", "WHERE a > 1 ORDER BY b" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try testing.expectEqualStrings(case[0], try chosenOrder(arena_state.allocator(), table, &indexes, case[1], &.{}, true));
+    }
+    // The first one with all that is needed, or else the first one.
+    const both = [_][]const u8{ indexes[0], "CREATE INDEX i2 ON t(a)", "CREATE INDEX i3 ON t(a, c)", "CREATE INDEX i4 ON t(a, c, b)" };
+    for ([_]struct { []const u8, []const usize }{ .{ "i2", &.{1} }, .{ "i3", &.{ 1, 3 } }, .{ "i4", &.{ 3, 2 } }, .{ "i2 + table", &.{ 1, 4 } } }) |case| {
+        for ([_][]const u8{ "ORDER BY a", "WHERE a > 1 ORDER BY a" }) |rest| {
+            const found = try chosenOrder(arena_state.allocator(), table, &both, rest, case[1], false);
+            try testing.expectEqualStrings(case[0], try std.mem.replaceOwned(u8, arena_state.allocator(), found, " range", ""));
+        }
+    }
+}
+
+test "index_search: a table without rowids is in the order of its primary key, and its indexes end with that" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const table = "CREATE TABLE t(a INT, b TEXT, c TEXT COLLATE NOCASE, d, PRIMARY KEY(a, b COLLATE nocase DESC)) WITHOUT ROWID";
+    const indexes = [_][]const u8{
+        "CREATE INDEX i1 ON u(a)", // Page 1 and another table.
+        "CREATE INDEX i2 ON u(a)", // The table itself has page 2.
+        "CREATE INDEX i3 ON t(d)",
+        "CREATE INDEX i4 ON t(a, c)",
+    };
+    for ([_][2][]const u8{
+        .{ "i2", "ORDER BY a" },
+        .{ "i2 backward", "ORDER BY a DESC, b COLLATE nocase" },
+        .{ "i2", "ORDER BY a, b COLLATE nocase DESC, d, c" },
+        .{ "i3 + table", "ORDER BY d" },
+        .{ "i3 + table", "ORDER BY d, a, b COLLATE nocase DESC" },
+        .{ "i4 + table", "ORDER BY a, c" },
+        .{ "i3 + table", "WHERE d = 1 ORDER BY a" },
+        .{ "i2", "WHERE a = 1 ORDER BY b COLLATE nocase DESC" },
+        .{ "none", "ORDER BY a, b" },
+        .{ "none", "ORDER BY d, b COLLATE nocase DESC" },
+        .{ "none", "WHERE a = 1 ORDER BY c" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try testing.expectEqualStrings(case[0], try chosenOrder(arena_state.allocator(), table, &indexes, case[1], &.{ 0, 1, 2, 3 }, false));
+    }
+}
+
 /// The items are sorted by an integer, and then by a text from its end. They are (1, `b`, 3), (1, `a`, 9), (2, `a`, 1), (2, `a`, 2), (2, `a`, 3),
 /// and (4, `a`, 8).
 const two_columns = [_]tree_fixture.Node{.{ .index_items = &.{ "\x04\x01\x0f\x01\x01b\x03", "\x04\x01\x0f\x01\x01a\x09", "\x04\x01\x0f\x01\x02a\x01", "\x04\x01\x0f\x01\x02a\x02", "\x04\x01\x0f\x01\x02a\x03", "\x04\x01\x0f\x01\x04a\x08" } }};
@@ -1130,7 +1475,7 @@ test "index_search: with too many pairs of values, only the first columns are lo
     }
 }
 
-/// The same items as in `two_columns`, as rows of a `WITHOUT ROWID` table whose primary key is the first two values.
+/// The same items as in `two_columns`, as rows of a `WITHOUT ROWID` table whose primary key is the first two values. Goes through them in both directions.
 fn expectWalked(expected: []const i64, search: Search) !void {
     var fixture: tree_fixture.Fixture = undefined;
     try fixture.init(&two_columns, .{});
@@ -1140,13 +1485,16 @@ fn expectWalked(expected: []const i64, search: Search) !void {
     defer memory.deinit();
     var cursor = fixture.indexCursor(2);
     defer cursor.deinit();
-    var items = (try search.start(&memory, &fixture.pager)).?;
-    for (expected) |last_value| {
-        try testing.expect(try items.next(&cursor));
-        try testing.expectEqual(last_value, try cursor.readRowid(2));
+    for ([_]bool{ false, true }) |is_backward| {
+        errdefer std.debug.print("backward: {}\n", .{is_backward});
+        var items = (try search.start(&memory, &fixture.pager, is_backward)).?;
+        for (0..expected.len) |i| {
+            try testing.expect(try items.next(&cursor));
+            try testing.expectEqual(expected[if (is_backward) expected.len - 1 - i else i], try cursor.readRowid(2));
+        }
+        for (0..2) |_| try testing.expect(!try items.next(&cursor));
+        try testing.expectEqual(0, fixture.borrowed());
     }
-    for (0..2) |_| try testing.expect(!try items.next(&cursor));
-    try testing.expectEqual(0, fixture.borrowed());
 }
 
 test "index_search: items come one by one in the order of the index, whatever the order of the values is" {
@@ -1157,6 +1505,10 @@ test "index_search: items come one by one in the order of the index, whatever th
     try expectWalked(&.{ 3, 9, 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = terms[0..1], .keys = &.{integers}, .target = .row });
     try expectWalked(&.{ 3, 9, 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{ integers, keyOfList(&.{ a, b }) }, .target = .row });
     try expectWalked(&.{ 9, 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{integers}, .limits = .{ .lower = &.{}, .upper = &.{limitOf(b, false)} }, .target = .row });
+    try expectWalked(&.{ 3, 9, 1, 2, 3 }, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{}, .limits = .{ .lower = &.{}, .upper = &.{limitOf(integer(2), true)} }, .target = .row });
+    try expectWalked(&.{ 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{}, .limits = .{ .lower = &.{limitOf(integer(1), false)}, .upper = &.{} }, .target = .row });
+    try expectWalked(&.{ 3, 9, 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{}, .limits = .not_null, .target = .row });
+    try expectWalked(&.{ 3, 9, 1, 2, 3, 8 }, .{ .root_page = 2, .key_len = 2, .terms = &.{}, .keys = &.{}, .target = .row });
     try expectWalked(&.{}, .{ .root_page = 2, .key_len = 2, .terms = terms[0..1], .keys = &.{keyOfList(&.{.{ .constant = .null }})}, .target = .row });
     try expectWalked(&.{}, .{ .root_page = 2, .key_len = 2, .terms = terms, .keys = &.{integers}, .limits = .{ .lower = &.{}, .upper = &.{limitOf(.{ .constant = .null }, false)} }, .target = .row });
 }
@@ -1187,7 +1539,7 @@ test "index_search: searches that read the same pages of a broken tree again and
     var values: [cells.len]Expression = undefined;
     for (&values, 1..) |*value, i| value.* = .{ .constant = .{ .integer = @intCast(i) } };
     const search: Search = .{ .root_page = 2, .key_len = 2, .terms = &.{ .{}, .{} }, .keys = &.{keyOfList(&values)}, .limits = .{ .lower = &.{}, .upper = &.{limitOf(integer(5), false)} }, .target = .row };
-    var found = (try search.start(&memory, &fixture.pager)).?;
+    var found = (try search.start(&memory, &fixture.pager, false)).?;
     const result: index_cursor.Error!void = while (found.next(&cursor)) |is_found| {
         if (!is_found) break;
     } else |err| err;
