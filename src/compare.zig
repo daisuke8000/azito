@@ -115,6 +115,68 @@ fn orderNocase(a: []const u8, b: []const u8) Order {
     return std.math.order(a.len, b.len);
 }
 
+/// Compares a text or a blob that is read in pieces with another one, and gives the same answer as `order`. So a long value
+/// does not have to be in memory as a whole.
+///
+/// Give the pieces to `add` in order until it returns an answer. If it has none after `needed_len` bytes, `end` has it.
+pub const PieceOrder = struct {
+    /// Without the spaces at the end, if they do not count.
+    other: []const u8,
+    collation: Collation,
+    /// The length of the value that is read in pieces.
+    len: usize,
+    /// How many bytes from its start can matter, at most.
+    needed_len: usize,
+    added_len: usize = 0,
+    /// Spaces that count only if something else comes after them.
+    spaces: ?Spaces = null,
+
+    const Spaces = struct {
+        offset: usize,
+        /// The answer if they count.
+        order: Order,
+    };
+
+    /// `len` is the length of the value that is read in pieces. For blobs, `collation` is `.binary`.
+    pub fn init(len: usize, other: []const u8, collation: Collation) PieceOrder {
+        return .{
+            .other = if (collation == .rtrim) std.mem.trimEnd(u8, other, " ") else other,
+            .collation = collation,
+            .len = len,
+            .needed_len = if (collation == .rtrim) len else @min(len, other.len),
+        };
+    }
+
+    /// Takes the next bytes. Returns whether the value comes before `other` or after it as soon as that is known.
+    pub fn add(self: *PieceOrder, piece: []const u8) ?Order {
+        for (piece) |byte| {
+            const offset = self.added_len;
+            self.added_len += 1;
+            if (self.spaces) |spaces| {
+                if (byte == ' ') continue;
+                return spaces.order;
+            }
+            const by_byte: Order = if (offset == self.other.len) .gt else switch (self.collation) {
+                .binary, .rtrim => std.math.order(byte, self.other[offset]),
+                .nocase => std.math.order(std.ascii.toLower(byte), std.ascii.toLower(self.other[offset])),
+            };
+            if (by_byte != .eq) {
+                if (self.collation != .rtrim or byte != ' ') return by_byte;
+                self.spaces = .{ .offset = offset, .order = by_byte };
+            } else if (self.collation == .nocase and byte == 0) {
+                // As in `orderNocase`, only the lengths count after this.
+                return std.math.order(self.len, self.other.len);
+            }
+        }
+        return null;
+    }
+
+    /// The answer after all the needed bytes were added and `add` returned none.
+    pub fn end(self: *const PieceOrder) Order {
+        return std.math.order(if (self.spaces) |spaces| spaces.offset else self.len, self.other.len);
+    }
+};
+
 /// Adds `value` to `hasher`, so that values for which `order` gives `.eq` with `collation` have the same hash.
 pub fn hash(hasher: *Hasher, value: Value, collation: Collation) void {
     hasher.update(&.{@backingInt(Class.of(value))});
@@ -299,4 +361,38 @@ test "compare: the order of any three values fits together" {
             }
         }
     }
+}
+
+test "compare: a text in pieces has the same order as in one piece" {
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    // With so few letters, many texts are equal or differ only in case, in the spaces at the end, or after a NUL.
+    const letters = "aAbB  \x00\x01";
+    var counts: [3]usize = @splat(0);
+    for (0..50_000) |_| {
+        var buffers: [2][8]u8 = undefined;
+        var texts: [2][]const u8 = undefined;
+        for (&buffers, &texts) |*buffer, *bytes| {
+            for (buffer) |*byte| byte.* = letters[random.uintLessThan(usize, letters.len)];
+            bytes.* = buffer[0..random.uintAtMost(usize, buffer.len)];
+        }
+        // Often the same start, so that the ends matter.
+        if (random.boolean()) @memcpy(buffers[1][0..4], buffers[0][0..4]);
+        for (std.enums.values(Collation)) |collation| {
+            errdefer std.debug.print("{t}: {x} and {x}\n", .{ collation, texts[0], texts[1] });
+            const expected = order(.{ .text = texts[0] }, .{ .text = texts[1] }, collation);
+            counts[@backingInt(collation)] += @intFromBool(expected == .eq);
+            for (1..4) |piece_len| {
+                var pieces: PieceOrder = .init(texts[0].len, texts[1], collation);
+                var rest = texts[0][0..pieces.needed_len];
+                const actual = while (rest.len > 0) {
+                    const piece = rest[0..@min(piece_len, rest.len)];
+                    if (pieces.add(piece)) |found| break found;
+                    rest = rest[piece.len..];
+                } else pieces.end();
+                try testing.expectEqual(expected, actual);
+            }
+        }
+    }
+    for (counts) |count| try testing.expect(count > 100);
 }
