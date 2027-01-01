@@ -6,15 +6,18 @@
 //! table, and with its own collations. So the comparison has to use the same collation, and may not convert the value of the column first, as
 //! `s = CAST(5 AS INT)` does for a column with the type `TEXT`.
 //!
+//! With `=` and `IS`, the column can also be compared with a value of the tables that are read before, as in `a.k = b.k`. Then `Search.needs_row` is set, and the index is searched again for each of their
+//! rows. Everything else counts as no constant if it has a value of any table.
+//!
 //! The conditions have to settle the first columns of the index with `=`, `IS`, or `IN`, without a gap. After these, one more column can have limits: `<` and the
 //! others. That can also be the first column. Of several indexes, the one with the most settled columns is used. The limits matter only between those that
-//! have as many.
+//! have as many. Before these comes an index that is searched for a value of another table, because what a constant finds is read again for each row of that one.
 //!
 //! All limits of a column count, and the closest one for each end is used. NULL is in no range. The two ends of a `BETWEEN` are two limits, and it can be that only
 //! one of them can be used, as in `c BETWEEN 'a' COLLATE BINARY AND 'b'`.
 //!
 //! An index only tells which rows are worth reading. All conditions are still computed for these, also those that were used here. The rowids
-//! are all collected before the first row is read, and are in ascending order. So the rows are read in the order of the table, as
+//! are all collected before the first row of the table is read, and are in ascending order. So the rows are read in the order of the table, as
 //! without an index, and no page of the index is borrowed while they are.
 //!
 //! The items of an index of a `WITHOUT ROWID` table end with the primary key in the place of the rowid. These keys are collected and sorted in the same
@@ -59,18 +62,20 @@ const testing = std.testing;
 
 /// The values that a column of an index can have. They are known only when the statement runs.
 pub const Key = struct {
-    /// The column is equal to one of these. None of them needs a value of the row.
+    /// The column is equal to one of these. None of them needs a value of the row that is looked for.
     values: []const Expression,
     /// What is done with each of them before it is compared. The value of the column stays the same.
     conversion: evaluate.Rule.Conversion,
     /// Whether NULL is equal to NULL here. Otherwise it is equal to nothing.
     matches_null: bool,
+    /// Whether the only one of `values` needs a value of the tables before this one. So it is another one for each of their rows.
+    needs_row: bool = false,
 
-    /// Computes the values. They are converted, different from each other, and in ascending order.
-    fn compute(self: Key, memory: *evaluate.Memory, collation: Collation) evaluate.Error![]Value {
+    /// Computes the values. They are converted, different from each other, and in ascending order. `row` is as for `Search.start`.
+    fn compute(self: Key, memory: *evaluate.Memory, row: []const Value, collation: Collation) evaluate.Error![]Value {
         var computed: std.ArrayList(Value) = try .initCapacity(memory.uncounted(), self.values.len);
         for (self.values) |*expression| {
-            const value = try computeValue(memory, expression, self.conversion);
+            const value = try computeValue(memory, expression, row, self.conversion);
             if (isNull(value) and !self.matches_null) continue;
             computed.appendAssumeCapacity(value);
         }
@@ -90,8 +95,8 @@ pub const Key = struct {
     }
 };
 
-fn computeValue(memory: *evaluate.Memory, expression: *const Expression, conversion: evaluate.Rule.Conversion) evaluate.Error!Value {
-    const value = try evaluate.evaluate(memory, expression, &.{});
+fn computeValue(memory: *evaluate.Memory, expression: *const Expression, row: []const Value, conversion: evaluate.Rule.Conversion) evaluate.Error!Value {
+    const value = try evaluate.evaluate(memory, expression, row);
     return switch (conversion) {
         .none => value,
         .numeric => convert.applyAffinity(memory.uncounted(), value, .numeric),
@@ -111,7 +116,7 @@ pub const Limits = struct {
 
     /// One side of a comparison.
     pub const Limit = struct {
-        /// It needs no value of the row.
+        /// It needs no value of any table.
         value: Expression,
         /// What is done with it before it is compared. The value of the column stays the same.
         conversion: evaluate.Rule.Conversion,
@@ -137,7 +142,7 @@ pub const Limits = struct {
     fn closest(memory: *evaluate.Memory, limits: []const Limit, collation: Collation, closer: std.math.Order, has_null: *bool) evaluate.Error!?End {
         var found: ?End = null;
         for (limits) |*limit| {
-            const value = try computeValue(memory, &limit.value, limit.conversion);
+            const value = try computeValue(memory, &limit.value, &.{}, limit.conversion);
             if (isNull(value)) has_null.* = true;
             if (found) |end| {
                 const by_value = orderValues(value, end.value, collation);
@@ -161,6 +166,10 @@ pub const Search = struct {
     /// What the conditions say about the column after those of `keys`. null if that is nothing. If neither end has a limit, only NULL is left out.
     limits: ?Limits = null,
     target: Target = .rowid,
+    /// Whether one of `keys` needs a value of the tables before this one. Otherwise the same items are found every time.
+    needs_row: bool = false,
+    /// The most steps that are worth it, however large the file is. Each can take 16 bytes as long as the rows are read.
+    max_steps: usize = max_steps_of_all,
     /// How to read the rows from the items alone. null if something is needed that they do not have, or if `target` is `row`.
     cover: ?Cover = null,
 
@@ -202,19 +211,19 @@ pub const Search = struct {
 
     /// Every file can take this many steps. One with many rows on a page needs more of them than it has pages.
     const min_steps = 4096;
-    /// So that the memory for the rowids has a limit, however large the file is. Each takes 16 bytes.
-    const max_steps = 1 << 20;
+    /// So that the memory for the rowids has a limit. All tables of a statement share this.
+    const max_steps_of_all = 1 << 20;
     /// How many bytes the primary keys that are collected can take for each of these steps.
     const max_key_len = 256;
 
-    /// Computes the values to look for. Returns null if the index should not be used. They stay in `memory`, and the result points to them, so it can be used
-    /// until that is reset. If `is_backward`, the items come from the last one to the first.
-    pub fn start(self: *const Search, memory: *evaluate.Memory, pager: *const Pager, is_backward: bool) Allocator.Error!?Items {
+    /// Computes the values to look for. Returns null if the index should not be used. They stay in `memory`, and the result points to them and into `row`, so it can be used
+    /// until one of these changes. `row` has the values of the tables before this one, and is used only if `needs_row`. If `is_backward`, the items come from the last one to the first.
+    pub fn start(self: *const Search, memory: *evaluate.Memory, pager: *const Pager, row: []const Value, is_backward: bool) Allocator.Error!?Items {
         const arena = memory.uncounted();
         // All of them are computed first, because one that is refused counts even if another one leaves no rows.
         var lists = try arena.alloc([]const Value, self.keys.len);
         for (lists, self.keys, self.terms[0..self.keys.len]) |*list, key, term| {
-            const values = key.compute(memory, term.collation) catch |err| switch (err) {
+            const values = key.compute(memory, row, term.collation) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 else => return null,
             };
@@ -234,22 +243,22 @@ pub const Search = struct {
 
         // There is one search for each way to take a value from every list. The other conditions are computed for the rows anyway, so if that is too
         // much, the last columns can be left out.
-        const limit = std.math.clamp(pager.page_count, min_steps, max_steps);
+        const limit = std.math.clamp(pager.page_count, min_steps, self.max_steps);
         if (!is_empty) {
             while (lists.len > 1 and countSearches(lists) > limit) lists.len -= 1;
             if (countSearches(lists) > limit) return null;
         }
         const places = try arena.alloc(usize, lists.len);
         @memset(places, 0);
-        return .{ .walk = try .init(arena, self, lists.len, ends), .lists = lists, .places = places, .step_limit = limit, .state = if (is_empty) .end else .start, .is_backward = is_backward };
+        return .{ .walk = try .init(arena, self, lists.len, ends), .lists = lists, .places = places, .step_limit = limit, .state = if (is_empty) .end else .start, .is_empty = is_empty, .is_backward = is_backward };
     }
 
     /// Returns the rowids in the items that have the values of `keys` and are within `limits`, in the form of `rowid_range.Set.ranges`. Each of them has to be one of a row.
     /// Returns null if the index should not be used. `gpa` owns the result, and the rowids do not count for the budget of `memory`. Some values stay in `memory`.
-    /// Can be called only if `target` is `rowid`.
-    pub fn find(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?[]const Range {
+    /// `row` is as for `start`. Can be called only if `target` is `rowid`.
+    pub fn find(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32, row: []const Value) index_cursor.Error!?[]const Range {
         std.debug.assert(self.target == .rowid);
-        var items = try self.start(memory, pager, false) orelse return null;
+        var items = try self.start(memory, pager, row, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: std.ArrayList(Range) = .empty;
@@ -263,10 +272,10 @@ pub const Search = struct {
     }
 
     /// Like `find`, but for an index of a `WITHOUT ROWID` table, so `target` has to be `primary_key`. Call `FoundKeys.deinit` when done with the result.
-    pub fn findKeys(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?FoundKeys {
+    pub fn findKeys(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32, row: []const Value) index_cursor.Error!?FoundKeys {
         const primary_key = &self.target.primary_key;
         const column_count = primary_key.terms.len;
-        var items = try self.start(memory, pager, false) orelse return null;
+        var items = try self.start(memory, pager, row, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: FoundKeys = .{ .arena = .init(gpa), .terms = primary_key.terms };
@@ -288,11 +297,11 @@ pub const Search = struct {
 
     /// Like `find` or `findKeys`, but tells where the items are, in the order that their rows have in the table. `gpa` owns the result. Can be called only
     /// if there is a `cover`.
-    pub fn findItems(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32) index_cursor.Error!?[]const FoundItem {
+    pub fn findItems(self: *const Search, gpa: Allocator, memory: *evaluate.Memory, pager: *Pager, usable_size: u32, row: []const Value) index_cursor.Error!?[]const FoundItem {
         switch (self.target) {
             .row => unreachable, // The items are the table.
             .primary_key => {
-                var found = try self.findKeys(gpa, memory, pager, usable_size) orelse return null;
+                var found = try self.findKeys(gpa, memory, pager, usable_size, row) orelse return null;
                 defer found.deinit();
                 const list = try gpa.alloc(FoundItem, found.keys.items.len);
                 for (list, found.keys.items) |*item, key| item.* = .{ .rowid = 0, .place = key.place };
@@ -300,7 +309,7 @@ pub const Search = struct {
             },
             .rowid => {},
         }
-        var items = try self.start(memory, pager, false) orelse return null;
+        var items = try self.start(memory, pager, row, false) orelse return null;
         var cursor: IndexCursor = .init(pager, usable_size, self.root_page);
         defer cursor.deinit();
         var found: std.ArrayList(FoundItem) = .empty;
@@ -411,6 +420,17 @@ pub const Items = struct {
         item,
         end,
     },
+    /// Whether it is known from the values that there is no item.
+    is_empty: bool,
+
+    /// Goes back to before the first item.
+    pub fn restart(self: *Items) void {
+        @memset(self.places, 0);
+        self.step_count = 0;
+        self.search_count = 0;
+        self.leaf_count = 0;
+        self.state = if (self.is_empty) .end else .start;
+    }
 
     /// Moves `cursor`, which is one of the index and is moved by nothing else, to the next item. Returns false when there are no more.
     pub fn next(self: *Items, cursor: *IndexCursor) index_cursor.Error!bool {
@@ -490,6 +510,11 @@ pub const FoundKeys = struct {
         self.* = undefined;
     }
 
+    /// Goes back to before the first key.
+    pub fn restart(self: *FoundKeys) void {
+        self.used_count = 0;
+    }
+
     /// Also leaves out keys that are there more than once.
     fn sort(self: *FoundKeys) void {
         const keys = self.keys.items;
@@ -553,7 +578,7 @@ pub const OrderTerm = struct {
     /// a `COLLATE` around it.
     pub fn of(expression: *const Resolved, collation: Collation, is_descending: bool) ?OrderTerm {
         if (rowid_range.isRowid(expression, 0)) return .{ .source = .rowid, .collation = collation, .is_descending = is_descending };
-        const column = columnOf(expression) orelse return null;
+        const column = columnOf(expression, 0) orelse return null;
         return .{ .source = .{ .column = column }, .collation = collation, .is_descending = is_descending };
     }
 
@@ -591,21 +616,27 @@ pub const Ordered = struct {
     }
 };
 
-/// The index in `Definition.columns`, if the expression is only a column that is not the rowid, with at most a `COLLATE` around it.
-fn columnOf(expression: *const Resolved) ?usize {
+/// The index in `Definition.columns`, if the expression is only a column of the table with this index in `Query.tables`, and not its rowid, with at most a `COLLATE` around it.
+fn columnOf(expression: *const Resolved, table: usize) ?usize {
     const inner = resolve.withoutCollate(expression);
-    return if (inner.* == .name and inner.name == .column) inner.name.column.index else null;
+    if (inner.* != .name or inner.name != .column or inner.name.column.table != table) return null;
+    return inner.name.column.index;
 }
 
-/// Takes the conditions of a statement on one table, and finds the index for them.
+/// Takes the conditions of a statement on one of its tables, and finds the index for them.
 pub const Finder = struct {
     arena: Allocator,
+    /// The index of the table in `Query.tables`.
+    table: usize,
+    /// Those of all tables.
+    definitions: []const *const Definition,
+    /// The one of this table.
     definition: *const Definition,
     /// The value of each variable of the statement.
     variables: []const Value,
     indexes: []const Index,
-    /// What is known of each column of the table. Empty if there are no indexes.
-    columns: []Known,
+    /// What the conditions say about each column of the table. null if that is nothing. Empty if there are no indexes.
+    columns: []?*Known,
 
     const Known = struct {
         /// For `IS NULL`, which compares with no collation.
@@ -618,43 +649,31 @@ pub const Finder = struct {
     /// Which end of a range a limit is.
     const Side = enum { lower, upper };
 
-    /// `indexes` are those that can be used of the table with this `definition`. Each of them can still have `Index.is_usable` as false. If the table has no rowids,
-    /// the first one is its primary key.
-    pub fn init(arena: Allocator, definition: *const Definition, variables: []const Value, indexes: []const Index) Allocator.Error!Finder {
-        const columns = try arena.alloc(Known, if (indexes.len > 0) definition.columns.len else 0);
-        @memset(columns, .{});
-        return .{ .arena = arena, .definition = definition, .variables = variables, .indexes = indexes, .columns = columns };
+    /// `indexes` are those that can be used of the table with the index `table` in `definitions`. Each of them can still have `Index.is_usable` as false. If the table has
+    /// no rowids, the first one is its primary key.
+    pub fn init(arena: Allocator, definitions: []const *const Definition, table: usize, variables: []const Value, indexes: []const Index) Allocator.Error!Finder {
+        const definition = definitions[table];
+        const columns = try arena.alloc(?*Known, if (indexes.len > 0) definition.columns.len else 0);
+        @memset(columns, null);
+        return .{ .arena = arena, .table = table, .definitions = definitions, .definition = definition, .variables = variables, .indexes = indexes, .columns = columns };
     }
 
-    /// Takes one of the conditions between the outer `AND`s. `prepared` was made from it. `uses` are the places that it needs, each
-    /// as often as it is written.
-    pub fn add(self: *Finder, condition: *const Resolved, prepared: *const Expression, uses: []const usize) Allocator.Error!void {
+    /// Takes one of the conditions between the outer `AND`s, which decides about the rows of the table. `prepared` was made from it. `uses` are the places that it needs, in the
+    /// order in which they are written and each as often. `sources` are those of all places.
+    pub fn add(self: *Finder, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) Allocator.Error!void {
         if (self.columns.len == 0) return;
         const inner = resolve.withoutCollate(condition);
         if (inner.* == .between) return self.addBetween(&inner.between, &prepared.between, uses.len == 1);
-        // If the column is the only value of the row, the other side is a constant.
+        if (inner.* == .binary and (inner.binary.operator == .equal or inner.binary.operator == .is)) return self.addEqual(&inner.binary, prepared, sources, uses);
+        // If the column is the only value of a row, everything else is a constant.
         if (uses.len != 1) return;
         switch (inner.*) {
-            .unary => |*unary| if (unary.operator == .is_null) self.addNull(unary.operand),
+            .unary => |*unary| if (unary.operator == .is_null) try self.addNull(unary.operand),
             .binary => |*binary| switch (binary.operator) {
-                .equal, .is => switch (prepared.*) {
-                    .null_test => self.addNull(binary.left),
-                    .comparison => |*comparison| {
-                        const is_left = columnOf(binary.left) != null;
-                        const value = if (is_left) comparison.right else comparison.left;
-                        self.addValues(if (is_left) binary.left else binary.right, .{
-                            .values = try self.arena.dupe(Expression, value[0..1]),
-                            .conversion = comparison.rule.conversion,
-                            .matches_null = comparison.operator == .is,
-                        }, comparison.rule.collation);
-                    },
-                    // `n IS TRUE` is no comparison.
-                    else => {},
-                },
                 .less, .less_equal, .greater, .greater_equal => try self.addComparison(binary, &prepared.comparison),
                 else => {},
             },
-            .in => |*in| if (prepared.* == .in) self.addValues(in.value, .{
+            .in => |*in| if (prepared.* == .in) try self.addValues(in.value, .{
                 .values = prepared.in.items,
                 .conversion = prepared.in.rule.conversion,
                 .matches_null = false,
@@ -663,23 +682,61 @@ pub const Finder = struct {
         }
     }
 
-    fn addNull(self: *Finder, operand: *const Resolved) void {
-        const column = columnOf(operand) orelse return;
-        self.columns[column].null_key = .{ .values = &.{.{ .constant = .null }}, .conversion = .none, .matches_null = true };
+    /// Takes a comparison with `=` or `IS`.
+    fn addEqual(self: *Finder, binary: *const Resolved.Binary, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) Allocator.Error!void {
+        switch (prepared.*) {
+            .null_test => if (uses.len == 1) try self.addNull(binary.left),
+            .comparison => |*comparison| {
+                const is_left = columnOf(binary.left, self.table) != null;
+                if (!is_left and columnOf(binary.right, self.table) == null) return;
+                // The column itself is the first or the last of `uses`.
+                const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
+                for (others) |place| if (sources[place].table().? >= self.table) return;
+                const value = if (is_left) comparison.right else comparison.left;
+                try self.addValues(if (is_left) binary.left else binary.right, .{
+                    .values = try self.arena.dupe(Expression, value[0..1]),
+                    .conversion = comparison.rule.conversion,
+                    .matches_null = comparison.operator == .is,
+                    .needs_row = others.len > 0,
+                }, comparison.rule.collation);
+            },
+            // `n IS TRUE` is no comparison.
+            else => {},
+        }
     }
 
-    fn addValues(self: *Finder, operand: *const Resolved, key: Key, collation: Collation) void {
-        const column = columnOf(operand) orelse return;
+    /// What is known of the column with this index in `Definition.columns`.
+    fn known(self: *const Finder, column: usize) Allocator.Error!*Known {
+        const slot = &self.columns[column];
+        if (slot.* == null) {
+            slot.* = try self.arena.create(Known);
+            slot.*.?.* = .{};
+        }
+        return slot.*.?;
+    }
+
+    fn addNull(self: *Finder, operand: *const Resolved) Allocator.Error!void {
+        const column = columnOf(operand, self.table) orelse return;
+        (try self.known(column)).null_key = .{ .values = &.{.{ .constant = .null }}, .conversion = .none, .matches_null = true };
+    }
+
+    fn addValues(self: *Finder, operand: *const Resolved, key: Key, collation: Collation) Allocator.Error!void {
+        const column = columnOf(operand, self.table) orelse return;
         if (!keepsValues(self.definition.columns[column].affinity, key.conversion)) return;
-        const slot = self.columns[column].by_collation.getPtr(collation);
-        // One value is better than a list. Otherwise, the first condition is as good as any.
-        if (slot.*) |known| if (known.values.len == 1 or key.values.len > 1) return;
+        const slot = (try self.known(column)).by_collation.getPtr(collation);
+        // Otherwise, the first condition is as good as any.
+        if (slot.*) |other| if (rank(key) >= rank(other)) return;
         slot.* = key;
+    }
+
+    /// One value is better than a list, and a constant is better than a value that has to be looked for again for each row of the tables before. The best one is 0.
+    fn rank(key: Key) u2 {
+        return if (key.values.len > 1) 2 else @intFromBool(key.needs_row);
     }
 
     /// Takes a comparison with `<`, `<=`, `>`, or `>=`. At most one side is a column.
     fn addComparison(self: *Finder, binary: *const Resolved.Binary, comparison: *const Expression.Compared) Allocator.Error!void {
-        const is_left = columnOf(binary.left) != null;
+        const is_left = columnOf(binary.left, self.table) != null;
         const is_less = comparison.operator == .less or comparison.operator == .less_equal;
         try self.addLimit(if (is_left) binary.left else binary.right, if (is_less == is_left) .upper else .lower, .{
             .value = (if (is_left) comparison.right else comparison.left).*,
@@ -688,9 +745,9 @@ pub const Finder = struct {
         }, comparison.rule.collation);
     }
 
-    /// Takes each end that needs no value of the row. If `needs_one_value`, that is so for both if the value is a column.
+    /// Takes each end that needs no value of any table. If `needs_one_value`, that is so for both if the value is a column.
     fn addBetween(self: *Finder, between: *const Resolved.Between, prepared: *const Expression.Between, needs_one_value: bool) Allocator.Error!void {
-        if (columnOf(between.value) == null) return;
+        if (columnOf(between.value, self.table) == null) return;
         if (needs_one_value or try self.isConstant(between.lower)) {
             try self.addLimit(between.value, .lower, .{ .value = prepared.lower.*, .conversion = prepared.lower_rule.conversion, .is_inclusive = true }, prepared.lower_rule.collation);
         }
@@ -700,7 +757,7 @@ pub const Finder = struct {
     }
 
     fn isConstant(self: *const Finder, resolved: *const Resolved) Allocator.Error!bool {
-        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = &.{self.definition}, .variables = self.variables };
+        var preparer: evaluate.Preparer = .{ .arena = self.arena, .definitions = self.definitions, .variables = self.variables };
         _ = preparer.prepare(resolved) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // The whole condition was not refused, so this is in a part of it whose value does not matter.
@@ -710,12 +767,12 @@ pub const Finder = struct {
     }
 
     fn addLimit(self: *Finder, operand: *const Resolved, side: Side, limit: Limits.Limit, collation: Collation) Allocator.Error!void {
-        const column = columnOf(operand) orelse return;
+        const column = columnOf(operand, self.table) orelse return;
         if (!keepsValues(self.definition.columns[column].affinity, limit.conversion)) return;
-        const known = &self.columns[column];
+        const found = try self.known(column);
         const limits = switch (side) {
-            .lower => known.lower.getPtr(collation),
-            .upper => known.upper.getPtr(collation),
+            .lower => found.lower.getPtr(collation),
+            .upper => found.upper.getPtr(collation),
         };
         try limits.append(self.arena, limit);
     }
@@ -832,7 +889,7 @@ pub const Finder = struct {
     fn isSettled(self: *const Finder, term: OrderTerm) bool {
         return switch (term.source) {
             .rowid => false,
-            .column => |index| isSingle(self.columns[index].null_key orelse self.columns[index].by_collation.get(term.collation)),
+            .column => |index| isSingle(self.keyOfColumn(index, term.collation)),
         };
     }
 
@@ -842,7 +899,7 @@ pub const Finder = struct {
     }
 
     fn isSingle(key: ?Key) bool {
-        return if (key) |known| known.values.len == 1 else false;
+        return if (key) |found| found.values.len == 1 else false;
     }
 
     /// Makes `search` leave out the items with NULL in the value with this index, which the order is about. Returns false if that cannot be done.
@@ -892,6 +949,8 @@ pub const Finder = struct {
     fn isBetter(a: *const Search, b: *const Search) bool {
         if (a.keys.len != b.keys.len) return a.keys.len > b.keys.len;
         if (countLists(a) != countLists(b)) return countLists(a) < countLists(b);
+        // What a constant finds is read again for each row of the tables before.
+        if (a.needs_row != b.needs_row) return a.needs_row;
         return countSides(a) > countSides(b);
     }
 
@@ -922,7 +981,17 @@ pub const Finder = struct {
             try keys.append(self.arena, key orelse break);
         }
         if (keys.items.len == 0 and limits == null) return null;
-        return .{ .root_page = index.root_page, .key_len = index.key.len, .terms = terms.items, .keys = keys.items, .limits = limits };
+        return .{
+            .root_page = index.root_page,
+            .key_len = index.key.len,
+            .terms = terms.items,
+            .keys = keys.items,
+            .limits = limits,
+            .needs_row = for (keys.items) |key| {
+                if (key.needs_row) break true;
+            } else false,
+            .max_steps = Search.max_steps_of_all / self.definitions.len,
+        };
     }
 
     fn isRepeated(before: []const create_table.IndexColumn, column: *const create_table.IndexColumn) bool {
@@ -931,19 +1000,23 @@ pub const Finder = struct {
     }
 
     fn keyOf(self: *const Finder, column: *const create_table.IndexColumn, collation: Collation) ?Key {
-        const known = switch (column.source) {
-            .column => |i| &self.columns[i],
-            .rowid, .expression => return null,
+        return switch (column.source) {
+            .column => |i| self.keyOfColumn(i, collation),
+            .rowid, .expression => null,
         };
-        return known.null_key orelse known.by_collation.get(collation);
+    }
+
+    fn keyOfColumn(self: *const Finder, column: usize, collation: Collation) ?Key {
+        const found = self.columns[column] orelse return null;
+        return found.null_key orelse found.by_collation.get(collation);
     }
 
     fn limitsOf(self: *const Finder, column: *const create_table.IndexColumn, collation: Collation) ?Limits {
-        const known = switch (column.source) {
-            .column => |i| &self.columns[i],
+        const found = switch (column.source) {
+            .column => |i| self.columns[i] orelse return null,
             .rowid, .expression => return null,
         };
-        const limits: Limits = .{ .lower = known.lower.get(collation).items, .upper = known.upper.get(collation).items };
+        const limits: Limits = .{ .lower = found.lower.get(collation).items, .upper = found.upper.get(collation).items };
         return if (limits.lower.len > 0 or limits.upper.len > 0) limits else null;
     }
 };
@@ -981,13 +1054,13 @@ const Asked = struct {
             .preparer = .{ .arena = arena, .definitions = definitions, .variables = &.{.null}, .uses = &uses },
             .finder = undefined,
         };
-        self.finder = try .init(arena, self.definition, self.preparer.variables, collector.indexes.items);
+        self.finder = try .init(arena, definitions, 0, self.preparer.variables, collector.indexes.items);
         const conditions: @import("conditions.zig").Conditions = try .init(arena, query);
         for (conditions.list.items) |one| {
             uses.clearRetainingCapacity();
             const prepared = try arena.create(Expression);
             prepared.* = (try self.preparer.prepareCondition(one.expression)).expression;
-            try self.finder.add(one.expression, prepared, uses.items);
+            try self.finder.add(one.expression, prepared, self.preparer.columns.items, uses.items);
         }
         self.preparer.uses = null;
     }
@@ -1350,7 +1423,7 @@ test "index_search: the rowids of all items with the values are found once, in a
         defer memory.deinit();
         const terms: []const Term = &.{ .{}, .{ .is_descending = true } };
         const search: Search = .{ .root_page = 2, .key_len = 2, .terms = terms[0..case[0].len], .keys = case[0] };
-        const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size);
+        const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size, &.{});
         defer if (found) |ranges| testing.allocator.free(ranges);
         try testing.expectEqualDeep(case[1], found);
         try testing.expectEqual(0, fixture.borrowed());
@@ -1368,7 +1441,7 @@ fn expectFound(expected: ?[]const Range, nodes: []const tree_fixture.Node, searc
     var budget: evaluate.Budget = .{ .gpa = testing.allocator };
     var memory: evaluate.Memory = .init(&budget);
     defer memory.deinit();
-    const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size);
+    const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size, &.{});
     defer if (found) |ranges| testing.allocator.free(ranges);
     try testing.expectEqualDeep(expected, found);
     try testing.expectEqual(0, fixture.borrowed());
@@ -1469,7 +1542,7 @@ test "index_search: with too many pairs of values, only the first columns are lo
         defer memory.deinit();
         const terms: []const Term = &.{ .{}, .{ .is_descending = true } };
         const search: Search = .{ .root_page = 2, .key_len = 2, .terms = terms[0..case[0].len], .keys = case[0] };
-        const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size);
+        const found = try search.find(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size, &.{});
         defer if (found) |ranges| testing.allocator.free(ranges);
         try testing.expectEqualDeep(case[1], found);
     }
@@ -1487,7 +1560,7 @@ fn expectWalked(expected: []const i64, search: Search) !void {
     defer cursor.deinit();
     for ([_]bool{ false, true }) |is_backward| {
         errdefer std.debug.print("backward: {}\n", .{is_backward});
-        var items = (try search.start(&memory, &fixture.pager, is_backward)).?;
+        var items = (try search.start(&memory, &fixture.pager, &.{}, is_backward)).?;
         for (0..expected.len) |i| {
             try testing.expect(try items.next(&cursor));
             try testing.expectEqual(expected[if (is_backward) expected.len - 1 - i else i], try cursor.readRowid(2));
@@ -1539,7 +1612,7 @@ test "index_search: searches that read the same pages of a broken tree again and
     var values: [cells.len]Expression = undefined;
     for (&values, 1..) |*value, i| value.* = .{ .constant = .{ .integer = @intCast(i) } };
     const search: Search = .{ .root_page = 2, .key_len = 2, .terms = &.{ .{}, .{} }, .keys = &.{keyOfList(&values)}, .limits = .{ .lower = &.{}, .upper = &.{limitOf(integer(5), false)} }, .target = .row };
-    var found = (try search.start(&memory, &fixture.pager, false)).?;
+    var found = (try search.start(&memory, &fixture.pager, &.{}, false)).?;
     const result: index_cursor.Error!void = while (found.next(&cursor)) |is_found| {
         if (!is_found) break;
     } else |err| err;
@@ -1563,7 +1636,7 @@ test "index_search: the primary keys of an index are given once, in the order of
         .terms = &.{ .{ .is_descending = true }, .{ .collation = .nocase } },
         .places = &.{ null, 1, 0 },
     } } };
-    var found = (try search.findKeys(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size)).?;
+    var found = (try search.findKeys(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size, &.{})).?;
     defer found.deinit();
     try testing.expectEqual(0, fixture.borrowed());
     const expected = [_][]const Value{ &.{ .{ .integer = 3 }, .{ .text = "B" } }, &.{ .{ .integer = 2 }, .{ .text = "a" } }, &.{ .{ .integer = 2 }, .{ .text = "b" } }, &.{ .{ .integer = 1 }, .{ .text = "A" } } };
@@ -1580,6 +1653,6 @@ test "index_search: the primary keys of an index are given once, in the order of
 
     // An item with another number of values.
     search.target.primary_key.places = &.{ null, 1, 0, null };
-    try testing.expectError(error.Corrupt, search.findKeys(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size));
+    try testing.expectError(error.Corrupt, search.findKeys(testing.allocator, &memory, &fixture.pager, tree_fixture.test_usable_size, &.{}));
     try testing.expectEqual(0, fixture.borrowed());
 }

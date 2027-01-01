@@ -215,6 +215,9 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             // The index gives the rows in order, from both ends.
             try runIndexed("SELECT *, ?1 FROM \"{s}\" WHERE \"{s}\" IS NOT 7 ORDER BY \"{s}\" DESC LIMIT 9 OFFSET 1", gpa, db, entry.name, column, steps);
             try runIndexed("SELECT \"{1s}\" FROM \"{0s}\" WHERE \"{2s}\" >= coalesce(?1, 7) ORDER BY 1 LIMIT 20", gpa, db, entry.name, column, steps);
+            // The index is searched again for each row of another table.
+            try runIndexed("SELECT y.*, ?1 FROM \"{s}\" x JOIN \"{0s}\" y ON y.\"{s}\" = x.\"{s}\" LIMIT 5", gpa, db, entry.name, column, steps);
+            try runIndexed("SELECT y.\"{1s}\", ?1 FROM \"{0s}\" x LEFT JOIN \"{0s}\" y ON y.\"{2s}\" IS x.\"{2s}\" LIMIT 5", gpa, db, entry.name, column, steps);
             try runIndexed("SELECT min(\"{1s}\"), * FROM \"{0s}\" WHERE \"{2s}\" IS NOT ?1", gpa, db, entry.name, column, steps);
         };
     }
@@ -1086,6 +1089,12 @@ fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
         "SELECT b FROM w ORDER BY a LIMIT 9",
         "SELECT id, b FROM w ORDER BY id DESC LIMIT 9",
         "SELECT min(a), b FROM w WHERE b > 9",
+        // The index is searched for each row of another table, and finds no row, or 400.
+        "SELECT y.b FROM t x LEFT JOIN t y ON y.a = x.id WHERE x.id IN (1, 9)",
+        "SELECT y.id FROM t x LEFT JOIN t y ON y.a = x.id AND y.id > 10 WHERE x.id IN (1, 9)",
+        "SELECT y.b FROM t x LEFT JOIN w y ON y.a = x.id WHERE x.id IN (1, 9)",
+        "SELECT y.b FROM t x JOIN w y ON y.id = x.id WHERE x.id < 4 ORDER BY y.b",
+        "SELECT y.b FROM t x JOIN w y ON y.a = 1 WHERE x.id < 3",
     }) |sql| try failEveryAllocation(&target, sql);
 }
 

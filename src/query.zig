@@ -12,9 +12,9 @@
 //! them is looked for in the tree, and no other row is read. `rowid_range.zig` tells which conditions do this. The
 //! others are computed only for the rows that are read, so a mistake or damage in another row is not noticed.
 //!
-//! If there is one table and the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)`, `a IS NULL`, or `a = 1 AND b > 5`, an index that starts
-//! with these columns tells which rows are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`,
-//! and if the conditions list the rowids. If they give a range of rowids, an index is used only for an `=`, `IS`, or `IN`, and not for a range alone. The rowids are all found before the first row is read, and the rows are read in the order of the table, so the
+//! If the `WHERE` compares columns with constants, as in `a = 1 AND b IN (2, 3)`, `a IS NULL`, or `a = 1 AND b > 5`, an index that starts
+//! with these columns tells which rows of their table are read. `index_search.zig` tells when that is so. It is not done for a table with `NOT INDEXED`,
+//! and if the conditions list the rowids. If they give a range of rowids, an index is used only for an `=`, `IS`, or `IN`, and not for a range alone. The rowids are all found before the first row of the table is read, and the rows are read in the order of the table, so the
 //! answer is the same as without the index. If there is no room for the pages of the index, or for what the statement holds, it runs again without it.
 //! A rowid in the index that the table does not have gives `error.Corrupt`.
 //!
@@ -25,17 +25,21 @@
 //! All of this is the same for a `WITHOUT ROWID` table, with the primary key in the place of the rowid. Its rows are in the order of the primary key, so conditions on
 //! the first columns of that are looked for in the table itself, also with `NOT INDEXED`.
 //!
+//! With several tables, each of them can have such an index. An `=` or `IS` can also compare a column with a value of the tables before, as in `a JOIN b ON a.k = b.k`. Then the index is searched
+//! again for each of their rows. A value that is refused, or that too many rows have, is not looked for, and the whole table is read for that one row. No index is used in a statement with a `RIGHT` or
+//! `FULL JOIN`.
+//!
 //! If a condition compares the rowid of a table with a value of the tables before it, as in `a JOIN b ON a.k = b.rowid`, only the row with that rowid
 //! is looked for. This is so with `=` and `IS`, and also in the `ON` of a `LEFT JOIN`.
 //!
-//! With several tables, each row is made of one row of each table. All rows of the second table are read for each row of the first one, and so
+//! With several tables, each row is made of one row of each table. All rows of the second table, or those that are looked for, are read for each row of the first one, and so
 //! on. The conditions of an `ON` count as part of the `WHERE`, after those that are written there, and each one is computed as soon as all the
 //! tables that it needs are at a row. So nothing of a later table is read if the conditions leave out every row of the earlier ones.
 //! A `USING` or a `NATURAL JOIN` counts as an `ON` that compares each column with the first one of the same name.
 //!
 //! The `ON` of a `LEFT JOIN` leaves out no row of the tables before it. It tells which rows of its own table match, and if there is none, all
 //! values of that table are NULL, also the rowid. The `WHERE` is computed after that. `conditions.zig` tells when such a join is the same as one
-//! without the `LEFT`. Only then can the `WHERE` limit which rows of its table are read. Otherwise, only its `ON` can.
+//! without the `LEFT`. Only then can the `WHERE` limit which rows of its table are read, by their rowids or with an index. Otherwise, only its `ON` can.
 //!
 //! The `ON` of a `RIGHT JOIN` leaves out no row of its own table. Those that matched no row of the tables before it are given after all other rows,
 //! with NULLs in the place of those tables. For this, its table is read once more. A `FULL JOIN` does that and what a `LEFT JOIN` does. If a `USING`
@@ -142,7 +146,7 @@
 //! * Beside a `RIGHT` or `FULL JOIN`, sqlite3 looks for rowids too. Then it computes the value that the rowid is compared with before it reads the
 //!   table, and can refuse it even if the table has no rows. Here it is computed for each row, like any other condition.
 //!
-//! * If a range or a list of rowids, as in `b.rowid > a.k` or `b.rowid IN (a.k, 1)`, needs a value of a table before, sqlite3 looks for these rows too. Then it
+//! * If a range or a list, as in `b.rowid > a.k` or `b.k IN (a.k, 1)`, needs a value of a table before, sqlite3 looks for these rows too. Then it
 //!   computes that value even if the table has no rows. Here all rows are read, and it is computed for each of them.
 //!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
@@ -286,7 +290,7 @@ pub const Plan = struct {
             for (divided.moved) |condition| try conditions.add(arena, condition);
             break :having divided.rest;
         } else null;
-        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions, usableIndexes(query));
+        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions, try usableIndexes(arena, query));
         const condition_value_count = preparer.columns.items.len;
         const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
         const group_value_count = preparer.columns.items.len;
@@ -380,14 +384,20 @@ pub const Plan = struct {
         self.* = undefined;
     }
 
-    /// The indexes that the rows can be found with. Each of them can still have `Index.is_usable` as false.
-    fn usableIndexes(query: *const resolve.Query) []const Index {
-        if (query.tables.len != 1) return &.{};
-        const table = &query.tables[0];
-        const indexes = table.entry.indexes;
-        if (table.index != .none) return indexes;
-        // As in sqlite3, `NOT INDEXED` leaves out the other indexes, but not the primary key that the table is stored by. That one comes first.
-        return if (table.definition.without_rowid) indexes[0..@min(1, indexes.len)] else &.{};
+    /// The indexes that the rows of each table can be found with. Each of them can still have `Index.is_usable` as false.
+    fn usableIndexes(arena: Allocator, query: *const resolve.Query) Allocator.Error![]const []const Index {
+        const usable = try arena.alloc([]const Index, query.tables.len);
+        @memset(usable, &.{});
+        for (query.tables) |*table| switch (table.join) {
+            .right, .full => return usable,
+            .inner, .cross, .left => {},
+        };
+        for (usable, query.tables) |*indexes, *table| {
+            const all = table.entry.indexes;
+            // As in sqlite3, `NOT INDEXED` leaves out the other indexes, but not the primary key that the table is stored by. That one comes first.
+            indexes.* = if (table.index != .none) all else if (table.definition.without_rowid) all[0..@min(1, all.len)] else &.{};
+        }
+        return usable;
     }
 
     /// Whether something of a row is still needed after the next one was read.
