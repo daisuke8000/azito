@@ -133,7 +133,7 @@ fn writeQueryHead(out: *Io.Writer, query: Query) Io.Writer.Error!void {
             try writeGrouped(out, query.rowsPerRepeat());
             try out.writeAll(" of ");
             try writeGrouped(out, conditions.indexed_row_count);
-            try out.writeAll(" rows.");
+            try out.writeAll(" rows. Only SQLite finds them with the index. For azito there are too many, so it gives the index up and reads the whole table.");
         },
         .index_join, .plain_join => {
             try out.writeAll(" runs that join each of ");
@@ -167,7 +167,7 @@ fn queryTitle(query: Query) []const u8 {
         .group => "Make one row from each group",
         .lookup => "Look up one row by its rowid",
         .index_lookup => "Look up one row with an index",
-        .index_range => "Read half of the rows with an index",
+        .index_range => "Read half of the rows by a range of a column with an index",
         .index_join => "Join on a column with an index",
         .plain_join => "Join on a column without an index",
     };
@@ -263,6 +263,7 @@ const sql_notes =
     \\* The SQLite settings above and the page size are read back from the connection before measuring, and the benchmark fails if one of them is different. They are the defaults of SQLite.
     \\* Each statement is a scene of its own. It is prepared once, before measuring, and run again for every repeat. Each run takes the shared lock and gives it back, in both. There is no transaction around the lookups.
     \\* For the `GROUP BY`, SQLite sorts the rows, and puts what does not fit in its cache in a temporary file, which Peak memory does not show. azito keeps only the groups, in memory.
+    \\* azito stops looking for rows in an index once it has found about as many as the file has pages, and reads the whole table instead. So the range of half of the rows compares two ways to read, and not the speed of the two at reading an index. In the lookup and in the join with an index, both use the index.
     \\* In the join without an index, both read each table once. SQLite makes an index for the time of the statement. azito keeps the values that it needs of one table in memory and finds them by a hash.
     \\
 ;
@@ -494,7 +495,7 @@ test "bench: the SQL report has every statement with the time and memory of both
         "| | Lookups per second | p50 |",
         "| azito | 6,000 | 601 ns |",
         "| SQLite | 12,000 | 602 ns |",
-        "```sql\nSELECT count(*), sum(b) FROM u WHERE a <= 50000\n```\n\n100 runs that find 50,000 of 100,000 rows.",
+        "```sql\nSELECT count(*), sum(b) FROM u WHERE a <= 50000\n```\n\n100 runs that find 50,000 of 100,000 rows. Only SQLite finds them with the index.",
         "| | Found rows per second | p50 |",
         "| azito | 7,000 | 701 ns |",
         "| SQLite | 14,000 | 702 ns |",

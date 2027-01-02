@@ -22,7 +22,8 @@ pub const Query = enum {
     lookup,
     /// Look up one row by a random value of a column with an index.
     index_lookup,
-    /// Read the half of the rows that an index finds. The index does not have every column that is needed.
+    /// Read half of the rows by a range of a column with an index, which does not have every column that is needed. SQLite finds
+    /// them with the index. For azito these are too many, so it reads the whole table. `checkRange` tells when that is so.
     index_range,
     /// Join two tables on a column with an index, which does not have every column that is needed.
     index_join,
@@ -82,6 +83,13 @@ pub const Answer = struct {
     /// `Digest.state` after every value of the answer.
     digest: u64,
 };
+
+/// Checks that `Query.index_range` finds more rows than the file has pages. That is when azito does not use the index, as the report says.
+pub fn checkRange(file_bytes: u64) error{RangeTooSmall}!void {
+    // azito uses an index for up to 4096 rows even if the file has fewer pages.
+    const pages = @max(file_bytes / conditions.page_size, 4096);
+    if (Query.index_range.rowsPerRepeat() <= pages) return error.RangeTooSmall;
+}
 
 pub const Pair = std.enums.EnumArray(Engine, Result);
 pub const Results = std.enums.EnumArray(Query, Pair);
@@ -167,6 +175,13 @@ test "bench: every query is measured with both engines after all answers were th
     try testing.expectEqual(null, runner.explained);
     try testing.expectEqual(1, results.get(.all).get(.azito).p50_ns);
     try testing.expectEqual(18, results.get(.plain_join).get(.sqlite).p50_ns);
+}
+
+test "bench: a file with as many pages as the range has rows is refused" {
+    const rows = Query.index_range.rowsPerRepeat();
+    try checkRange(0);
+    try checkRange((rows - 1) * conditions.page_size);
+    try testing.expectError(error.RangeTooSmall, checkRange(rows * conditions.page_size));
 }
 
 test "bench: nothing is measured if any answer differs" {

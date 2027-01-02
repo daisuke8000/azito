@@ -24,13 +24,15 @@ pub fn run(gpa: Allocator, io: Io, source: measurement.LibrarySource, library: [
     const file: harness.TestFile = try .create(gpa, io, .t_and_u);
     defer file.delete(gpa, io);
 
-    const results = try queries.measureAll(ChildRunner{ .program = child, .gpa = gpa, .io = io, .file = file });
-
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    const environment = try file.environment(arena.allocator(), io, source);
+    try queries.checkRange(environment.file_bytes);
+    const results = try queries.measureAll(ChildRunner{ .program = child, .gpa = gpa, .io = io, .file = file });
+
     var text: Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
-    try report.writeSql(&text.writer, try file.environment(arena.allocator(), io, source), results);
+    try report.writeSql(&text.writer, environment, results);
     try harness.writeResults(gpa, io, .sql, text.written());
 }
 

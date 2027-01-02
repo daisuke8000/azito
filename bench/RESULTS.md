@@ -78,8 +78,8 @@ SELECT * FROM t
 
 | | Table rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 8,121,645 | 122.63 ms | 131.79 ms | 4.8 MiB | 2.4 MiB |
-| SQLite | 6,125,183 | 162.01 ms | 176.45 ms | 5.3 MiB | 2.9 MiB |
+| azito | 7,982,147 | 123.00 ms | 152.43 ms | 4.8 MiB | 2.4 MiB |
+| SQLite | 6,042,695 | 163.21 ms | 185.20 ms | 5.1 MiB | 2.7 MiB |
 
 ### Read the rows that a condition keeps
 
@@ -91,8 +91,8 @@ SELECT * FROM t WHERE r < 0.1
 
 | | Table rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 10,258,025 | 94.37 ms | 115.66 ms | 4.8 MiB | 2.4 MiB |
-| SQLite | 20,984,362 | 47.53 ms | 53.20 ms | 5.3 MiB | 2.9 MiB |
+| azito | 10,849,475 | 89.99 ms | 108.33 ms | 4.8 MiB | 2.4 MiB |
+| SQLite | 20,914,908 | 46.29 ms | 69.56 ms | 5.1 MiB | 2.7 MiB |
 
 ### Make one row from all rows
 
@@ -104,8 +104,8 @@ SELECT count(*), sum(n), min(r), max(r) FROM t
 
 | | Table rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 8,664,352 | 106.35 ms | 265.34 ms | 4.8 MiB | 2.4 MiB |
-| SQLite | 12,125,881 | 80.60 ms | 97.72 ms | 5.3 MiB | 2.9 MiB |
+| azito | 8,490,981 | 112.86 ms | 171.89 ms | 4.8 MiB | 2.4 MiB |
+| SQLite | 11,199,729 | 85.60 ms | 116.96 ms | 5.1 MiB | 2.7 MiB |
 
 ### Make one row from each group
 
@@ -117,8 +117,8 @@ SELECT n % 100, count(*), sum(n) FROM t GROUP BY n % 100 ORDER BY n % 100
 
 | | Table rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 7,043,437 | 140.34 ms | 161.00 ms | 5.0 MiB | 2.6 MiB |
-| SQLite | 4,206,977 | 233.93 ms | 273.75 ms | 7.3 MiB | 4.9 MiB |
+| azito | 6,881,348 | 143.78 ms | 176.80 ms | 5.0 MiB | 2.6 MiB |
+| SQLite | 4,164,367 | 236.38 ms | 273.66 ms | 7.1 MiB | 4.7 MiB |
 
 ### Look up one row by its rowid
 
@@ -130,8 +130,8 @@ SELECT * FROM t WHERE id = ?1
 
 | | Lookups per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 148,702 | 6.38 µs | 10.04 µs | 6.3 MiB | 2.5 MiB |
-| SQLite | 288,976 | 3.38 µs | 4.58 µs | 6.8 MiB | 2.9 MiB |
+| azito | 150,167 | 6.17 µs | 12.25 µs | 6.4 MiB | 2.5 MiB |
+| SQLite | 280,810 | 3.21 µs | 5.38 µs | 6.6 MiB | 2.7 MiB |
 
 ### Look up one row with an index
 
@@ -143,21 +143,21 @@ SELECT * FROM u WHERE a = ?1
 
 | | Lookups per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 124,257 | 7.63 µs | 11.75 µs | 6.4 MiB | 2.5 MiB |
-| SQLite | 274,802 | 3.50 µs | 5.42 µs | 6.8 MiB | 2.9 MiB |
+| azito | 133,621 | 7.08 µs | 11.79 µs | 6.4 MiB | 2.5 MiB |
+| SQLite | 293,881 | 3.29 µs | 4.83 µs | 6.6 MiB | 2.7 MiB |
 
-### Read half of the rows with an index
+### Read half of the rows by a range of a column with an index
 
 ```sql
 SELECT count(*), sum(b) FROM u WHERE a <= 50000
 ```
 
-100 runs that find 50,000 of 100,000 rows. p50 and p99 are the time of one whole run.
+100 runs that find 50,000 of 100,000 rows. Only SQLite finds them with the index. For azito there are too many, so it gives the index up and reads the whole table. p50 and p99 are the time of one whole run.
 
 | | Found rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 3,603,932 | 13.57 ms | 16.63 ms | 5.1 MiB | 2.7 MiB |
-| SQLite | 1,963,227 | 24.93 ms | 48.60 ms | 5.3 MiB | 2.9 MiB |
+| azito | 3,717,129 | 13.45 ms | 14.35 ms | 5.1 MiB | 2.7 MiB |
+| SQLite | 2,271,102 | 21.85 ms | 23.77 ms | 5.1 MiB | 2.7 MiB |
 
 ### Join on a column with an index
 
@@ -169,8 +169,8 @@ SELECT count(*), sum(x.id * y.c) FROM u x JOIN u y ON y.a = x.b
 
 | | Joined rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 391,599 | 253.05 ms | 288.79 ms | 7.0 MiB | 4.6 MiB |
-| SQLite | 1,067,479 | 93.45 ms | 108.64 ms | 5.3 MiB | 2.9 MiB |
+| azito | 324,685 | 303.80 ms | 498.18 ms | 7.0 MiB | 4.6 MiB |
+| SQLite | 994,905 | 97.30 ms | 157.77 ms | 5.1 MiB | 2.7 MiB |
 
 ### Join on a column without an index
 
@@ -182,8 +182,8 @@ SELECT count(*), sum(x.id * y.id) FROM u x JOIN u y ON y.c = x.b
 
 | | Joined rows per second | p50 | p99 | Peak memory | Peak memory above start |
 |---|---:|---:|---:|---:|---:|
-| azito | 1,762,807 | 56.76 ms | 63.43 ms | 19.8 MiB | 17.4 MiB |
-| SQLite | 1,459,947 | 67.80 ms | 80.33 ms | 6.8 MiB | 4.4 MiB |
+| azito | 1,760,239 | 55.67 ms | 68.46 ms | 19.8 MiB | 17.4 MiB |
+| SQLite | 1,479,421 | 66.35 ms | 81.47 ms | 6.6 MiB | 4.2 MiB |
 
 ## Conditions
 
@@ -207,6 +207,7 @@ SELECT count(*), sum(x.id * y.id) FROM u x JOIN u y ON y.c = x.b
 * The SQLite settings above and the page size are read back from the connection before measuring, and the benchmark fails if one of them is different. They are the defaults of SQLite.
 * Each statement is a scene of its own. It is prepared once, before measuring, and run again for every repeat. Each run takes the shared lock and gives it back, in both. There is no transaction around the lookups.
 * For the `GROUP BY`, SQLite sorts the rows, and puts what does not fit in its cache in a temporary file, which Peak memory does not show. azito keeps only the groups, in memory.
+* azito stops looking for rows in an index once it has found about as many as the file has pages, and reads the whole table instead. So the range of half of the rows compares two ways to read, and not the speed of the two at reading an index. In the lookup and in the join with an index, both use the index.
 * In the join without an index, both read each table once. SQLite makes an index for the time of the statement. azito keeps the values that it needs of one table in memory and finds them by a hash.
 * Each engine runs each scene in a process of its own, so their memory does not mix. Peak memory is the largest resident size of that process (`VmHWM`), including the program itself and the pages of shared libraries it touched. The start is the resident size just before the engine opens the file.
 * Peak memory above start is not only what the engine allocates. It also includes the pages of library code that are touched for the first time after the file is opened.
