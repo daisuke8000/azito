@@ -29,10 +29,14 @@
 //! again for each of their rows. A value that is refused, or that too many rows have, is not looked for, and the whole table is read for that one row. No index is used in a statement with a `RIGHT` or
 //! `FULL JOIN`.
 //!
+//! If such a comparison is about a column that no index helps with, the table is read only once, and its rows are kept in memory to be found by their values. `scan.zig` tells when. This is not done for a
+//! table with `NOT INDEXED`, and in a statement with a `RIGHT` or `FULL JOIN`. Without room for the rows, the table is read for each row of the tables before it. The rows, their order, and what is
+//! refused are the same either way: the other conditions are computed only for a row that has the value.
+//!
 //! If a condition compares the rowid of a table with a value of the tables before it, as in `a JOIN b ON a.k = b.rowid`, only the row with that rowid
 //! is looked for. This is so with `=` and `IS`, and also in the `ON` of a `LEFT JOIN`.
 //!
-//! With several tables, each row is made of one row of each table. All rows of the second table, or those that are looked for, are read for each row of the first one, and so
+//! With several tables, each row is made of one row of each table. All rows of the second table, or those that are looked for, are joined with each row of the first one, and so
 //! on. If all tables are joined with `,`, `JOIN`, or `INNER JOIN`, `join_order.zig` chooses which one is the first, so that as few tables as possible are read as a whole. Otherwise that is
 //! the written order, and also if that is as good, or if a condition has a function, a `LIKE`, or a `GLOB`. The order changes nothing about what the names and a `*` stand for.
 //! The conditions of an `ON` count as part of the `WHERE`, after those that are written there, and each one is computed as soon as all the
@@ -115,11 +119,11 @@
 //! `resolve.max_parts`. sqlite3 answers some of these. The limits for the depth of an expression, the columns, the terms, and
 //! the aggregate functions are the ones that sqlite3 has by default. If the values that are computed for one row and
 //! everything that is kept in memory from one row to the next take more than `Database.Options.max_held` together, the statement is
-//! refused with `error.TooBig`, where sqlite3 has a limit only for each value alone. What is read from the table adds to that limit,
+//! refused with `error.TooBig`, where sqlite3 has a limit only for each value alone. The rows of a joined table that are kept to find them count too, but if they are the reason, the statement runs again without keeping them. What is read from the table adds to that limit,
 //! so the rows of a large table can still be sorted and grouped. Each row of a table adds to it once, when it is first needed, and not again for
 //! each row of another table that it is joined with, so a few small tables cannot use up the memory either.
 //!
-//! sqlite3 can use an index where none is used here, or another one, and it reads the rows in the order of the index. This can be seen in ten ways:
+//! sqlite3 can use an index where none is used here, or another one, and it reads the rows in the order of the index. This can be seen in these ways:
 //!
 //! * sqlite3 promises no order without an `ORDER BY`, or for rows that are equal in all its terms. If
 //!   it uses an index, its order can differ, and then a `LIMIT` or `OFFSET` can choose other rows.
@@ -146,6 +150,8 @@
 //!   other. Then it computes the values of each side, even if no row needs them, and those of the conditions beside
 //!   the `OR` only for the rows that it finds. Here the values in the `OR` are computed only for a row that needs
 //!   them.
+//! * Where the rows of a joined table are kept here, sqlite3 makes an index for the statement. It leaves out rows for which a condition on this table alone is false, so it computes that one for every row.
+//!   Here it is computed only for the rows that are found. And rows with the same value can come in another order, because the other columns are in that index too.
 //! * Without a `CROSS JOIN`, sqlite3 can read the tables in another order than the one that is used here. So the order of the rows can be another one, with
 //!   all that depends on it, such as a `group_concat` or the last digits of a sum of real numbers. A condition can be computed for rows for which it is not computed here, or the other way round. So can a column
 //!   beside an `ORDER BY` with a `LIMIT`, because that is not computed for a row after which enough others have come already.
@@ -348,7 +354,7 @@ pub const Plan = struct {
             break :having divided.rest;
         } else null;
         const indexes = try usableIndexes(arena, query);
-        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions, indexes);
+        const prepared_conditions: scan.Conditions = try .init(arena, &preparer, &conditions, indexes, try holdableTables(arena, query));
         const condition_value_count = preparer.columns.items.len;
         const grouping: ?Grouping = if (is_grouped) try .init(arena, query, &preparer) else null;
         const group_value_count = preparer.columns.items.len;
@@ -469,6 +475,17 @@ pub const Plan = struct {
             indexes.* = if (table.index != .none) all else if (table.definition.without_rowid) all[0..@min(1, all.len)] else &.{};
         }
         return usable;
+    }
+
+    /// Which tables can be kept in memory to find their rows.
+    fn holdableTables(arena: Allocator, query: *const resolve.Query) Allocator.Error![]const bool {
+        const has_right = for (query.tables) |*table| switch (table.join) {
+            .right, .full => break true,
+            .inner, .cross, .left => {},
+        } else false;
+        const holdable = try arena.alloc(bool, query.tables.len);
+        for (holdable, query.tables) |*is_holdable, *table| is_holdable.* = !has_right and table.index != .none;
+        return holdable;
     }
 
     /// Whether something of a row is still needed after the next one was read.

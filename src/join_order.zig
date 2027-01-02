@@ -1,6 +1,6 @@
 //! Chooses the order in which the tables of a statement are read, so that as few of them as possible are read from their first row to their last.
 //!
-//! Every table but the first one is read again for each row of the tables before it. So it matters most whether the conditions then find its rows by the rowid, by an index, or by the
+//! Every table but the first one is read again for each row of the tables before it, unless its rows can be kept in memory, which needs room for them. So it matters most whether the conditions then find its rows by the rowid, by an index, or by the
 //! primary key of a `WITHOUT ROWID` table. They do so if they compare it with constants, or with values of tables that are read before. So with `a.k = b.k` and an index
 //! on `a.k`, `b` has to come first.
 //!

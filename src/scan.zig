@@ -22,6 +22,11 @@
 //! order that they have without an index, so `restartWithout` changes no order. No page of an index stays borrowed while the tables after it are read, except the one of an item that stands
 //! for its row.
 //!
+//! If a condition compares a column with a value of the tables before with `=` or `IS`, and neither the rowid nor an index finds the rows for that, they are kept in memory while the table is read for the
+//! first row of those tables. `held_rows.zig` does this. Only once the table was read to its end are the rows taken from there, in the same order. A row that does not have the value is left out before any
+//! other condition is computed for it, also if the table is read because there is no room to keep its rows. If the value is refused, the table is read for that row, and every condition is
+//! computed as it is written. With a constant too, only the rows that are found for that one are kept.
+//!
 //! If there is only one table and the statement wants the rows in another order than that of the table, an index can give them in that order. Then its items are read one after the other while the rows are
 //! given, and each row is looked for in the table only when something is needed that its item does not have. So nothing after the last row that is asked for is read. But the rows can be
 //! anywhere in the table, and then a page is read again and again. So this is done only if the caller needs few rows, or nothing from the table. It ends with `error.OrderNotWorthIt` after
@@ -45,7 +50,9 @@ const Cursor = @import("database.zig").Cursor;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
 const evaluate = @import("evaluate.zig");
+const HeldRows = @import("held_rows.zig").HeldRows;
 const index_search = @import("index_search.zig");
+const HeldPlan = @import("held_rows.zig").Plan;
 const Index = @import("table_index.zig").Index;
 const IndexCursor = @import("index_cursor.zig").IndexCursor;
 const Expression = @import("evaluate.zig").Expression;
@@ -107,6 +114,10 @@ pub const Conditions = struct {
         /// The index that gives the rows in the order that the statement wants. null if there is none, or before `Plan.init`. If it cannot be used when the statement
         /// runs, `index` still can.
         ordered: ?index_search.Ordered,
+        /// Those of the conditions that compare a column with a value of the tables before, for a table whose rows can be kept in memory. Empty for any other table.
+        equalities: []const index_search.Equality,
+        /// How the rows are found by `equalities`. null if there are none, if the rowid or `index` finds the rows for each row of the tables before, or before `Plan.init`.
+        held: ?HeldPlan,
         /// What `by_row` need from this table besides what is in `matching`. What they need from the tables before it is in the needs of
         /// those.
         needs: Needs,
@@ -127,17 +138,22 @@ pub const Conditions = struct {
         fn searched(self: *const OfTable) []const Expression {
             return if (self.matching) |*matching| matching.by_row else self.by_row;
         }
+
+        /// Whether `searches` and `index` find the same rows for each row of the tables before.
+        fn findsSameRows(self: *const OfTable) bool {
+            return self.lookup == null and self.checks.len == 0 and if (self.index) |*search| !search.needs_row else true;
+        }
     };
 
-    /// `rows` has prepared nothing before. Adds the values that the conditions need to it. `indexes` has those that can be used of each table, as for `index_search.Finder`. There can
-    /// be none if there is a `RIGHT` or `FULL JOIN`.
-    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected, indexes: []const []const Index) evaluate.PrepareError!Conditions {
+    /// `rows` has prepared nothing before. Adds the values that the conditions need to it. `indexes` has those that can be used of each table, as for `index_search.Finder`. `can_hold` tells of each
+    /// table whether its rows can be kept in memory. Without a `RIGHT` or `FULL JOIN`, both can be of any table, and otherwise of none.
+    pub fn init(arena: Allocator, rows: *evaluate.Preparer, conditions: *const Collected, indexes: []const []const Index, can_hold: []const bool) evaluate.PrepareError!Conditions {
         const finders = try arena.alloc(index_search.Finder, rows.definitions.len);
-        for (finders, indexes, 0..) |*finder, of_table, table| {
-            std.debug.assert(of_table.len == 0 or conditions.last_right == null);
+        for (finders, indexes, can_hold, 0..) |*finder, of_table, is_holdable, table| {
+            std.debug.assert((of_table.len == 0 and !is_holdable) or conditions.last_right == null);
             finder.* = try .init(arena, rows.definitions, table, rows.variables, of_table);
         }
-        const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty, lookups: std.ArrayList(rowid_range.Lookup) = .empty };
+        const Found = struct { matching: std.ArrayList(Expression) = .empty, by_row: std.ArrayList(Expression) = .empty, searches: std.ArrayList(rowid_range.Search) = .empty, lookups: std.ArrayList(rowid_range.Lookup) = .empty, equalities: std.ArrayList(index_search.Equality) = .empty };
         const found = try arena.alloc(Found, rows.definitions.len);
         @memset(found, .{});
         var constant: std.ArrayList(Expression) = .empty;
@@ -183,6 +199,9 @@ pub const Conditions = struct {
                 if (rowid_range.Lookup.of(table, condition.expression, &prepared.expression, sources, uses.items, list.items.len)) |lookup| try of_table.lookups.append(arena, lookup);
                 // As for the rowid, the `WHERE` says nothing about which rows of a `LEFT JOIN` match.
                 try finders[table].add(condition.expression, &prepared.expression, sources, uses.items);
+                if (can_hold[table]) if (index_search.Equality.ofCondition(table, condition.expression, &prepared.expression, sources, uses.items)) |equality| {
+                    if (equality.needs_row) try of_table.equalities.append(arena, equality);
+                };
             }
             try list.append(arena, prepared.expression);
             if (condition.on == null and table == conditions.last_right) {
@@ -213,6 +232,8 @@ pub const Conditions = struct {
                 .checks = if (way == .known) one.lookups.items else &.{},
                 .index = null,
                 .ordered = null,
+                .equalities = one.equalities.items,
+                .held = null,
                 .needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, places.items, .conditions),
                 .later_needs = try .ofPlaces(arena, rows.definitions, rows.columns.items, later_places.items, .later_conditions),
             };
@@ -270,6 +291,10 @@ pub const Plan = struct {
             };
             of_table.index = try Conditions.chooseIndex(finder, of_table, needed.items);
             const used = if (of_table.index) |*search| search else null;
+            if (of_table.findsSameRows() and of_table.equalities.len > 0) {
+                const cover = if (used) |search| (if (search.cover) |*cover| cover else null) else null;
+                of_table.held = try .init(arena, of_table.equalities, finder.definition, needed.items, cover);
+            }
             // If only the rowid tells which rows are read, they come in the order of the table.
             if (order) |wanted| if (used != null or of_table.searches.len == 0) {
                 of_table.ordered = try finder.chooseOrdered(wanted, needed.items, used);
@@ -311,7 +336,7 @@ pub const Scan = struct {
     /// The first table whose rows are read now. This is 0 until all rows of the first table were read. Then it is the one of each `RIGHT JOIN` in
     /// turn, whose rows that never matched are given, and the tables before it are at a row of NULLs.
     first_table: usize = 0,
-    /// Whether an index decided which rows of any table were read at any time since `start`, or is being read to find that out. This stays so if the index is no gain for a later row of
+    /// Whether an index or `Level.held` decided which rows of any table were read at any time since `start`, or is being read or filled to find that out. This stays so if that is no gain for a later row of
     /// the tables before, because the rows that were left out until then still did not add to what the statement can hold.
     uses_index: bool = false,
     /// Whether `Conditions.OfTable.ordered` is used. Then `uses_index` is false.
@@ -324,7 +349,7 @@ pub const Scan = struct {
         nothing,
         /// An index that is used for the order of the rows.
         order,
-        /// Every index.
+        /// Every index, and `Level.held`.
         indexes,
     };
 
@@ -350,7 +375,15 @@ pub const Scan = struct {
         walk: ?Walk = null,
         /// The way through `Found.items`. It starts again each time the table is read.
         item_walk: ?ItemWalk = null,
-        /// Whether the cursor is at a row, or `is_null_row`.
+        /// The rows of the table, if `Conditions.OfTable.held` is used.
+        held: ?HeldRows = null,
+        /// What `Conditions.OfTable.held` says about the rows for the current row of the tables before.
+        wanted: HeldPlan.Wanted = .anything,
+        /// Owns `wanted`.
+        wanted_memory: evaluate.Memory,
+        /// The way through those of `held` that are wanted. null if the table is read. It starts again each time.
+        held_walk: ?HeldRows.Walk = null,
+        /// Whether the table is at a row, or `is_null_row`.
         is_at_row: bool = false,
         /// Whether the current row is the one of NULLs, because no row of the table matches, or because a row of a later table never matched. Then
         /// the cursor is at no row.
@@ -360,7 +393,7 @@ pub const Scan = struct {
         /// The rows that matched at any time, by their numbers. Only for the table of a `RIGHT JOIN`. Those at the end that did not can be missing.
         matched: std.DynamicBitSetUnmanaged = .{},
         /// Which of the rows that are read the current one is, counting from 0. The file does not change while it is read, so each row has the same
-        /// number every time, unless `Scan.readsOtherRows`.
+        /// number every time, also if it comes from `held`, unless `Scan.readsOtherRows`.
         row_number: usize = 0,
         /// For each row, by its number, what it added to what the statement can hold already. It does so only once for each purpose, whenever
         /// that is. If it did so for each row of the other tables, a few small tables would be enough to use up the memory. The first table is
@@ -473,6 +506,7 @@ pub const Scan = struct {
         for (self.levels) |*level| {
             if (level.found == .ordered) level.found.ordered.cursor.path.reset(.none);
             if (level.item_walk) |*walk| walk.cursor.path.reset(.none);
+            if (level.held) |*held| held.clear();
         }
         for (self.cursors.items) |*cursor| switch (cursor.tree) {
             inline else => |*tree| tree.path.reset(.none),
@@ -487,6 +521,8 @@ pub const Scan = struct {
             if (level.item_walk) |*walk| walk.cursor.deinit();
             level.found.deinit(level.memory.budget.gpa);
             level.found_memory.deinit();
+            if (level.held) |*held| held.clear();
+            level.wanted_memory.deinit();
             level.memory.deinit();
         }
         self.levels = &.{};
@@ -498,7 +534,7 @@ pub const Scan = struct {
     /// them.
     pub fn start(self: *Scan, memory: *evaluate.Memory, wanted: ?u64) Error!void {
         self.levels = try self.arena.allocator().alloc(Level, self.cursors.items.len);
-        for (self.levels) |*level| level.* = .{ .memory = .init(memory.budget), .found_memory = .init(memory.budget) };
+        for (self.levels) |*level| level.* = .{ .memory = .init(memory.budget), .found_memory = .init(memory.budget), .wanted_memory = .init(memory.budget) };
         self.has_no_rows = !try areTrue(memory, self.plan.conditions.constant, &.{});
         // The values for the other tables are computed only if there is a row before them.
         if (!self.has_no_rows and self.levels.len > 0) try self.prepare(0, wanted);
@@ -541,7 +577,8 @@ pub const Scan = struct {
             const arena = memory.uncounted();
             const level = &self.levels[of_table.table];
             const cursor = &self.cursors.items[of_table.table];
-            switch (level.found) {
+            const held_values = if (level.held_walk) |*walk| walk.row.values else null;
+            if (held_values) |held| of_table.takeHeld(level.held.?.plan, held, level.held_walk.?.row.place.rowid, values) else switch (level.found) {
                 .items => {
                     const walk = &level.item_walk.?;
                     try of_table.readItem(arena, &walk.cursor, walk.cover, walk.rowid, values);
@@ -865,6 +902,8 @@ pub const Scan = struct {
         const conditions = &self.plan.conditions.by_table[table];
         const is_backward = self.plan.tables[table].is_backward;
         if (conditions.index) |*search| if (search.needs_row) try self.findWithIndex(table, search);
+        if (conditions.held) |*plan| try self.enterHeld(table, plan);
+        if (level.held_walk != null) return;
         switch (level.found) {
             .anything => {
                 // For a single rowid, the row before it is not needed.
@@ -886,6 +925,95 @@ pub const Scan = struct {
         }
     }
 
+    /// Computes which rows of the table with this index are wanted for the current row of the tables before, and decides whether they are taken from `Level.held` or read.
+    fn enterHeld(self: *Scan, table: usize, plan: *const HeldPlan) Error!void {
+        const level = &self.levels[table];
+        level.held_walk = null;
+        level.wanted = .anything;
+        // If a value was refused, that counts as soon as there is a row, whether the other conditions are true for it or not.
+        if (level.first_row_error != null) return;
+        level.wanted_memory.reset(.{ .retain_with_limit = retained_size });
+        level.wanted = try plan.compute(&level.memory, &level.wanted_memory, self.levels[table - 1].values);
+        // The rows still have to add to what the statement can hold, so all of them are read.
+        if (self.avoided == .indexes) return;
+        self.uses_index = true;
+        if (level.held == null) level.held = .init(level.memory.budget, plan);
+        const held = &level.held.?;
+        switch (level.wanted) {
+            .anything => {},
+            .nothing => {
+                level.held_walk = .none;
+                return;
+            },
+            .key => |key| if (held.state == .complete) {
+                level.held_walk = held.find(key);
+                return;
+            },
+        }
+        switch (held.state) {
+            // If it was being filled, the table was not read to its end.
+            .empty, .filling => held.start(),
+            .complete, .given_up => {},
+        }
+    }
+
+    /// Moves to the next row of `Level.held_walk`. Returns false when there are no more. The cursor is at the row only if that has to be read.
+    fn nextHeld(self: *Scan, table: usize) Error!bool {
+        const level = &self.levels[table];
+        const cursor = &self.cursors.items[table];
+        const row = level.held_walk.?.next(&level.held.?) orelse {
+            if (level.item_walk) |*walk| walk.cursor.path.reset(.none);
+            switch (cursor.tree) {
+                inline else => |*tree| tree.path.reset(.none),
+            }
+            return false;
+        };
+        if (row.values != null) return true;
+        if (level.found == .items) {
+            const walk = &level.item_walk.?;
+            try walk.cursor.goTo(row.place.item.?);
+            walk.rowid = row.place.rowid;
+        } else switch (cursor.tree) {
+            .rows => |*rows| if (try rows.seek(row.place.rowid) != .exact) return error.Corrupt,
+            .keys => |*keys| try keys.goTo(row.place.item.?),
+        }
+        return true;
+    }
+
+    /// Whether the current row of the table with this index can meet the conditions, as far as `Level.wanted` tells. `values` has what the conditions need. Keeps the row if `Level.held` is being filled.
+    /// The conditions are not computed for a row that is not wanted, so that it makes no difference for what is refused whether the rows are kept.
+    fn isWanted(self: *Scan, table: usize, memory: *evaluate.Memory, values: []const record.Value) Error!bool {
+        const level = &self.levels[table];
+        const plan = if (self.plan.conditions.by_table[table].held) |*plan| plan else return true;
+        if (level.held_walk != null) return true;
+        const arena = memory.uncounted();
+        const key = try plan.keyOf(arena, values) orelse {
+            if (level.held) |*held| held.giveUp();
+            return true;
+        };
+        if (level.held) |*held| if (held.state == .filling) try self.hold(table, arena, key);
+        return switch (level.wanted) {
+            .anything => true,
+            .nothing => false,
+            .key => |wanted| plan.isSame(key, wanted),
+        };
+    }
+
+    /// Adds the current row to `Level.held`.
+    fn hold(self: *Scan, table: usize, arena: Allocator, key: []const record.Value) Error!void {
+        const level = &self.levels[table];
+        const held = &level.held.?;
+        if (level.found == .items) {
+            const walk = &level.item_walk.?;
+            return held.add(arena, key, level.row_number, .{ .rowid = walk.rowid, .item = walk.cursor.itemPlace() }, try walk.cursor.path.contentReader(), held.plan.in_item);
+        }
+        const place: HeldRows.Place, const content = switch (self.cursors.items[table].tree) {
+            .rows => |*rows| .{ .{ .rowid = rows.currentRowid(), .item = null }, try rows.path.contentReader() },
+            .keys => |*keys| .{ .{ .rowid = 0, .item = keys.itemPlace() }, try keys.path.contentReader() },
+        };
+        try held.add(arena, key, level.row_number, place, content, held.plan.in_row);
+    }
+
     /// Moves the table with this index to its next row, or to its first one if it is at none. If a `LEFT JOIN` found no row that matches, the
     /// row of NULLs comes after the last one. Returns false when there are no more rows, and then it is at none.
     fn advance(self: *Scan, table: usize) NextError!bool {
@@ -904,7 +1032,7 @@ pub const Scan = struct {
             try self.enter(table);
             if (self.has_no_rows) return false;
         }
-        level.is_at_row = switch (level.found) {
+        level.is_at_row = if (level.held_walk != null) try self.nextHeld(table) else switch (level.found) {
             .anything, .rowids => if (level.walk) |*walk|
                 try walk.next(cursor)
             else if (is_backward)
@@ -916,13 +1044,14 @@ pub const Scan = struct {
             inline .rows, .keys => |*rows| try rows.next(&cursor.tree.keys),
         };
         if (!level.is_at_row) {
+            if (level.held_walk == null) if (level.held) |*held| held.finish();
             // While the rows that never matched are given, the table is not read for a row before it.
             const is_left = if (self.plan.conditions.by_table[table].matching) |*matching| matching.join.is_left else false;
             level.is_null_row = is_left and !level.has_match and table != self.first_table;
             level.is_at_row = level.is_null_row;
             return level.is_null_row;
         }
-        level.row_number = if (is_first) 0 else level.row_number + 1;
+        level.row_number = if (level.held_walk) |*walk| walk.row.number else if (is_first) 0 else level.row_number + 1;
         if (table == 0) level.counted.clearRetainingCapacity();
         return level.first_row_error orelse true;
     }
@@ -943,12 +1072,14 @@ pub const Scan = struct {
         if (conditions.matching) |*matching| {
             try self.read(memory, &matching.needs, values);
             if (!level.is_null_row and !needs_unmatched) {
+                if (!try self.isWanted(table, memory, values)) return null;
                 if (!try areTrue(memory, level.conditions, values)) return null;
                 level.has_match = true;
                 if (matching.join.is_right) try level.keepMatch();
             }
         }
         try self.read(memory, &conditions.needs, values);
+        if (conditions.matching == null and !try self.isWanted(table, memory, values)) return null;
         if (!try areTrue(memory, if (conditions.matching == null) level.conditions else conditions.by_row, values)) return null;
         try self.read(memory, &conditions.later_needs, values);
         level.values = values;
@@ -1104,6 +1235,12 @@ const TableNeeds = struct {
             } else try missingValue(arena, stored.column.*);
             values[stored.place] = Cursor.convertStored(value, stored.column.*);
         }
+    }
+
+    /// Like `read`, but from a row that was kept in memory.
+    fn takeHeld(self: *const TableNeeds, plan: *const HeldPlan, held: []const record.Value, rowid: i64, values: []record.Value) void {
+        if (self.rowid_place) |place| values[place] = .{ .integer = rowid };
+        for (self.stored) |stored| values[stored.place] = held[plan.places[stored.position].?];
     }
 
     /// Whether `readItem` can be used.

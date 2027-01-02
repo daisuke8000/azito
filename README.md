@@ -42,6 +42,7 @@ carol	1	25
   - [x] Reading only the index if it has every column that is needed
   - [x] Reading an index in its order for `ORDER BY`, `min`, and `max`, on one table
   - [x] Finding rows with an index for joins, except beside a `RIGHT JOIN` or `FULL JOIN`
+  - [x] Reading a joined table only once for `=` and `IS` if no index helps, except beside a `RIGHT JOIN` or `FULL JOIN`
   - [x] Choosing the order in which joined tables are read
 - [ ] Writes
 - [ ] Crash safety
@@ -70,7 +71,7 @@ while (found) : (found = try cursor.next()) {
 
 See [`examples/people`](examples/people) for the whole program.
 
-`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. With an `ORDER BY` and a `LIMIT`, only the rows that are needed are read if an index has that order. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it. If a condition compares the rowid or an indexed column of a later table with a value of an earlier one, as in `ON orders.customer = customers.id`, only the rows with that value are read. With `,` and `JOIN`, the order in which the tables are read is chosen so that this is so for as many of them as possible. Then the rows are held in memory before the first one is given. If several orders are as good, or if there is a `CROSS JOIN`, an outer join, or a function, `LIKE`, or `GLOB` in a condition, it is the order in which the tables are written. Then put the one first of which the conditions keep the fewest rows.
+`query` runs a `SELECT` statement. Rows are sorted, compared, and grouped in memory. With an `ORDER BY` and a `LIMIT`, only the rows that are needed are read if an index has that order. If the `WHERE` limits the rowid, as in `rowid = 5`, only those rows are read. With several tables, each one is read again for every row of the tables before it. If a condition compares the rowid or an indexed column of a later table with a value of an earlier one, as in `ON orders.customer = customers.id`, only the rows with that value are read. With `,` and `JOIN`, the order in which the tables are read is chosen so that this is so for as many of them as possible. Then the rows are held in memory before the first one is given. If several orders are as good, or if there is a `CROSS JOIN`, an outer join, or a function, `LIKE`, or `GLOB` in a condition, it is the order in which the tables are written. Then put the one first of which the conditions keep the fewest rows. If no index has a column that is compared with a value of an earlier table, the table is read only once, and its rows are kept in memory, as long as `Database.Options.max_held` has room for them.
 
 ```zig
 var rows = try db.query("SELECT upper(name), age + 1 FROM people WHERE age > 18");

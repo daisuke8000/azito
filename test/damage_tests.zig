@@ -182,6 +182,8 @@ fn queryTables(gpa: Allocator, file: Storage, steps: *Steps) WorkError!void {
             "SELECT rowid FROM \"{t}\" WHERE rowid BETWEEN 2 AND 300 ORDER BY rowid DESC",
             "SELECT x.\"{z}\", y.\"{a}\" FROM \"{t}\" x JOIN \"{t}\" y ON x.\"{a}\" IS NOT y.\"{z}\" LIMIT 5",
             "SELECT x.\"{a}\", y.\"{z}\" FROM \"{t}\" x LEFT JOIN \"{t}\" y ON y.rowid = x.rowid + 1 LIMIT 5",
+            // Where no index has the column with this collation, the rows of the second table are kept.
+            "SELECT x.\"{a}\", y.* FROM \"{t}\" x LEFT JOIN \"{t}\" y ON y.\"{z}\" COLLATE rtrim = x.\"{z}\" LIMIT 5",
         }) |form| {
             if (table.definition.without_rowid and std.mem.find(u8, form, "rowid") != null) continue;
             var sql: []const u8 = try gpa.dupe(u8, form);
@@ -1099,6 +1101,9 @@ fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
         // The second table is read first.
         "SELECT y.b FROM t y JOIN w x ON y.a = +x.id WHERE x.id IN (1, 9)",
         "SELECT DISTINCT y.b % 7 FROM w y, t x WHERE y.a = +x.id AND x.id IN (1, 9) ORDER BY 1",
+        // The rows are kept, all of them or those that an index finds.
+        "SELECT y.id, x.id || 'x' FROM t x LEFT JOIN t y ON y.b = x.id || '' WHERE x.id IN (1, 2, 9)",
+        "SELECT y.a FROM t x JOIN w y ON y.b IS x.id AND y.a = 1 WHERE x.id IN (1, 2, 9)",
     }) |sql| try failEveryAllocation(&target, sql);
 }
 

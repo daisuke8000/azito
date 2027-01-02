@@ -95,7 +95,8 @@ pub const Key = struct {
     }
 };
 
-fn computeValue(memory: *evaluate.Memory, expression: *const Expression, row: []const Value, conversion: evaluate.Rule.Conversion) evaluate.Error!Value {
+/// Computes the value for `row`, and converts it as a comparison with this conversion does. The result can point into `expression`, `row`, and `memory`.
+pub fn computeValue(memory: *evaluate.Memory, expression: *const Expression, row: []const Value, conversion: evaluate.Rule.Conversion) evaluate.Error!Value {
     const value = try evaluate.evaluate(memory, expression, row);
     return switch (conversion) {
         .none => value,
@@ -623,6 +624,48 @@ fn columnOf(expression: *const Resolved, table: usize) ?usize {
     return inner.name.column.index;
 }
 
+/// A comparison of a column with something that needs no value of its row, with `=` or `IS`.
+pub const Equality = struct {
+    /// The column, with at most a `COLLATE` around it.
+    operand: *const Resolved,
+    /// The place of its value.
+    place: usize,
+    /// The other side.
+    value: *const Expression,
+    rule: evaluate.Rule,
+    /// Whether NULL is equal to NULL here. Otherwise it is equal to nothing.
+    matches_null: bool,
+    /// Whether `value` needs a value of another table.
+    needs_row: bool,
+
+    /// Returns null if `binary`, an `=` or `IS`, is no such comparison for the table with the index `table`. The other arguments are as for `Finder.add`.
+    pub fn of(table: usize, binary: *const Resolved.Binary, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) ?Equality {
+        // `n IS TRUE` and `n IS NULL` are no comparisons.
+        if (prepared.* != .comparison) return null;
+        const comparison = &prepared.comparison;
+        const is_left = columnOf(binary.left, table) != null;
+        if (!is_left and columnOf(binary.right, table) == null) return null;
+        // The column itself is the first or the last of `uses`.
+        const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
+        for (others) |place| if (sources[place].table() == table) return null;
+        return .{
+            .operand = if (is_left) binary.left else binary.right,
+            .place = if (is_left) uses[0] else uses[uses.len - 1],
+            .value = if (is_left) comparison.right else comparison.left,
+            .rule = comparison.rule,
+            .matches_null = comparison.operator == .is,
+            .needs_row = others.len > 0,
+        };
+    }
+
+    /// The same for any condition.
+    pub fn ofCondition(table: usize, condition: *const Resolved, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) ?Equality {
+        const inner = resolve.withoutCollate(condition);
+        if (inner.* != .binary or (inner.binary.operator != .equal and inner.binary.operator != .is)) return null;
+        return of(table, &inner.binary, prepared, sources, uses);
+    }
+};
+
 /// Takes the conditions of a statement on one of its tables, and finds the index for them.
 pub const Finder = struct {
     arena: Allocator,
@@ -686,20 +729,12 @@ pub const Finder = struct {
     fn addEqual(self: *Finder, binary: *const Resolved.Binary, prepared: *const Expression, sources: []const evaluate.Source, uses: []const usize) Allocator.Error!void {
         switch (prepared.*) {
             .null_test => if (uses.len == 1) try self.addNull(binary.left),
-            .comparison => |*comparison| {
-                const is_left = columnOf(binary.left, self.table) != null;
-                if (!is_left and columnOf(binary.right, self.table) == null) return;
-                // The column itself is the first or the last of `uses`.
-                const others = if (is_left) uses[1..] else uses[0 .. uses.len - 1];
-                for (others) |place| if (sources[place].table() == self.table) return;
-                const value = if (is_left) comparison.right else comparison.left;
-                try self.addValues(if (is_left) binary.left else binary.right, .{
-                    .values = try self.arena.dupe(Expression, value[0..1]),
-                    .conversion = comparison.rule.conversion,
-                    .matches_null = comparison.operator == .is,
-                    .needs_row = others.len > 0,
-                }, comparison.rule.collation);
-            },
+            .comparison => if (Equality.of(self.table, binary, prepared, sources, uses)) |equality| try self.addValues(equality.operand, .{
+                .values = try self.arena.dupe(Expression, equality.value[0..1]),
+                .conversion = equality.rule.conversion,
+                .matches_null = equality.matches_null,
+                .needs_row = equality.needs_row,
+            }, equality.rule.collation),
             // `n IS TRUE` is no comparison.
             else => {},
         }
