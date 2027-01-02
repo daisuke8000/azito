@@ -40,7 +40,9 @@ pub const max_columns = 2000;
 ///
 /// A name that stands for the columns of several tables counts as one part more for each of them.
 ///
-/// Without such names and numbers, a statement has no more parts than bytes, so one that is not longer than `query.max_len` never
+/// If `SELECT`s are combined, the parts of all of them count together, and those of the `ORDER BY` once for each `SELECT` that it is looked up in.
+///
+/// Without such names and numbers, a `SELECT` has no more parts than bytes, so one that is not longer than `query.max_len` never
 /// has too many. With them, a short text could stand for more than fits in memory. sqlite3 has no such limit.
 pub const max_parts = 1_000_000;
 
@@ -83,7 +85,11 @@ pub const Error = Allocator.Error || error{
     MisusedHaving,
     /// A number in `ORDER BY` or `GROUP BY` that is not one of a column of the result.
     OutOfRange,
-    /// There is a join in parentheses, or a table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
+    /// The `SELECT`s that are combined do not all have the same number of columns.
+    ColumnCountMismatch,
+    /// A term of the `ORDER BY` of combined `SELECT`s is not a column of any of them.
+    UnmatchedOrderTerm,
+    /// There is a join in parentheses, `SELECT`s are combined but not looked up one by one with a `Combination`, or a table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
     Unsupported,
 };
 
@@ -164,16 +170,22 @@ pub fn withoutCollate(expression: *const Expression) *const Expression {
 
 /// Whether sqlite3 takes the two expressions for the same one. They have to be written in the same way, but a name can be
 /// an alias of what the other one has there. The case of ASCII letters in the names of functions and collations does not
-/// matter.
+/// matter, and neither does how a small whole number is written. In sqlite3, the case of the digits of a blob does, and nobody knows it here.
 pub fn isSame(first: *const Expression, second: *const Expression) bool {
     const a = withoutAlias(first);
     const b = withoutAlias(second);
+    if (NullTest.of(a)) |x| {
+        const y = NullTest.of(b) orelse return false;
+        return x.operator == y.operator and isSame(x.operand, y.operand);
+    }
+    if (a.* == .match and b.* == .call) return isSameAsCall(&a.match, &b.call);
+    if (a.* == .call and b.* == .match) return isSameAsCall(&b.match, &a.call);
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
     // A tree can be deep and this calls itself, so it must not need much of the stack. Nothing is copied out of the trees, and what
     // has many parts has a function of its own.
     switch (a.*) {
         .null => return true,
-        .number => |*digits| return std.mem.eql(u8, digits.*, b.number),
+        .number => |*digits| return areSameNumbers(digits.*, b.number),
         .text => |*text| return std.mem.eql(u8, text.*, b.text),
         .blob => |*bytes| return std.mem.eql(u8, bytes.*, b.blob),
         .name => |*reference| return reference.eql(&b.name),
@@ -190,6 +202,28 @@ pub fn isSame(first: *const Expression, second: *const Expression) bool {
     }
 }
 
+/// `operand ISNULL` or `operand NOTNULL`. sqlite3 takes `operand IS NULL` and `operand IS NOT NULL` for these.
+const NullTest = struct {
+    operator: enum { is_null, not_null },
+    operand: *const Expression,
+
+    fn of(expression: *const Expression) ?NullTest {
+        switch (expression.*) {
+            .unary => |*unary| return switch (unary.operator) {
+                .is_null => .{ .operator = .is_null, .operand = unary.operand },
+                .not_null => .{ .operator = .not_null, .operand = unary.operand },
+                else => null,
+            },
+            .binary => |*binary| return if (binary.right.* != .null) null else switch (binary.operator) {
+                .is => .{ .operator = .is_null, .operand = binary.left },
+                .is_not => .{ .operator = .not_null, .operand = binary.left },
+                else => null,
+            },
+            else => return null,
+        }
+    }
+};
+
 /// Whether the expression is only the word `false` or a number that is written as 0. sqlite3 treats these unlike others
 /// that are never true, such as `0.0`.
 pub fn isWrittenFalse(expression: *const Expression) bool {
@@ -205,6 +239,34 @@ pub fn isWrittenFalse(expression: *const Expression) bool {
 fn isWrittenZero(digits: []const u8) bool {
     const is_hex = digits.len > 2 and std.ascii.toLower(digits[1]) == 'x';
     return std.mem.allEqual(u8, if (is_hex) digits[2..] else digits, '0');
+}
+
+/// A `_` in a number changes nothing.
+fn areSameNumbers(a: []const u8, b: []const u8) bool {
+    if (smallInteger(a)) |integer| return integer == smallInteger(b);
+    var others = std.mem.splitScalar(u8, b, '_');
+    var rest: []const u8 = others.first();
+    for (a) |byte| {
+        if (byte == '_') continue;
+        while (rest.len == 0) rest = others.next() orelse return false;
+        if (rest[0] != byte) return false;
+        rest = rest[1..];
+    }
+    return rest.len == 0 and others.next() == null;
+}
+
+/// The value of a whole number, if it fits in 32 bits with a sign.
+fn smallInteger(digits: []const u8) ?i32 {
+    const is_hex = digits.len > 2 and std.ascii.toLower(digits[1]) == 'x';
+    return std.fmt.parseInt(i32, if (is_hex) digits[2..] else digits, if (is_hex) 16 else 10) catch null;
+}
+
+/// sqlite3 takes `value LIKE pattern` for `like(pattern, value)`.
+fn isSameAsCall(match: *const Expression.Match, call: *const Expression.Call) bool {
+    if (!eqlName(call.name.text, @tagName(match.operator)) or call.is_distinct) return false;
+    if (call.arguments.len != @as(usize, if (match.escape == null) 2 else 3)) return false;
+    if (match.escape) |escape| if (!isSame(escape, &call.arguments[2])) return false;
+    return isSame(match.pattern, &call.arguments[0]) and isSame(match.value, &call.arguments[1]);
 }
 
 fn areSameBinaries(a: *const Expression.Binary, b: *const Expression.Binary) bool {
@@ -327,6 +389,38 @@ pub const Query = struct {
     };
 };
 
+/// What the `SELECT`s of a combined statement have in common while their names are looked up. Call `resolve` for each of them, from left to right, and then `finish`.
+pub const Combination = struct {
+    /// That of the whole statement.
+    order_by: []const Select.OrderTerm,
+    /// For each term of `order_by`, the index of the column of the result that it stands for. null if it is none of any `SELECT` so far.
+    columns: []?usize,
+    /// How many columns each `SELECT` has. null before the first one.
+    column_count: ?usize = null,
+    /// How many parts all of them have, as `max_parts` counts them.
+    part_count: usize = 0,
+
+    /// Like `resolve` for one `SELECT` alone. As in sqlite3, a term of the `ORDER BY` is a column of the first `SELECT` that has one with its name, or else one that is written like it.
+    pub fn resolve(self: *Combination, arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
+        return resolveSelect(arena, select, entries, null, self);
+    }
+
+    /// Checks that every term of the `ORDER BY` was found.
+    pub fn finish(self: *const Combination) error{UnmatchedOrderTerm}!void {
+        for (self.columns) |column| if (column == null) return error.UnmatchedOrderTerm;
+    }
+
+    /// `resolver` knows the columns of the result.
+    fn findTerms(self: *Combination, resolver: *Resolver) Error!void {
+        const count = resolver.columns.len;
+        if (count != self.column_count orelse count) return error.ColumnCountMismatch;
+        self.column_count = count;
+        for (self.columns, self.order_by) |*column, *written| {
+            if (column.* == null) column.* = try resolver.resultColumn(&written.expression);
+        }
+    }
+};
+
 /// Finds what the names in `select` stand for. `entries` are all rows of `sqlite_schema`. The result is
 /// owned by `arena` and also points into `select` and `entries`.
 pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
@@ -336,6 +430,21 @@ pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) 
 /// Like `resolve`, but `Query.tables` are in another order than the written one. `order` has the place where each of them is written, counting from 0. All of them have to be
 /// joined with `.inner`. Everything else is as it is written: the names mean the same, also the one of a `USING`, and so do the order of the columns of a `*` and the two sides of each condition.
 pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const Entry, order: ?[]const usize) Error!Query {
+    return resolveSelect(arena, select, entries, order, null);
+}
+
+/// Finds what the names in a `LIMIT` stand for, which cannot be a column.
+pub fn resolveLimit(arena: Allocator, limit: *const Select.Limit) Error!Query.Limit {
+    var without_names: Resolver = .{ .arena = arena, .allows_calls = false };
+    return .{
+        .count = try without_names.expression(&limit.count),
+        .offset = if (limit.offset) |*offset| try without_names.expression(offset) else null,
+    };
+}
+
+/// `combination` is given if `select` is one of several that are combined.
+fn resolveSelect(arena: Allocator, select: *const Select, entries: []const Entry, order: ?[]const usize, combination: ?*Combination) Error!Query {
+    if (select.rest.len > 0) return error.Unsupported;
     if (select.from.len > max_read_tables) return error.TooManyTables;
     for (select.from) |*written| if (written.object == .group) return error.Unsupported;
     // Of several mistakes, the one that is found first is mostly the same as in sqlite3 with this order.
@@ -353,7 +462,7 @@ pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const 
         @memset(is_shared, false);
         source.* = .{ .name = written.alias orelse written.object.table.name, .definition = table.definition, .place = place, .join = written.join, .is_shared = is_shared };
     }
-    var resolver: Resolver = .{ .arena = arena, .sources = sources };
+    var resolver: Resolver = .{ .arena = arena, .sources = sources, .part_count = if (combination) |all| all.part_count else 0 };
     for (tables, select.from, 0..) |*table, *written, i| table.condition = switch (written.condition) {
         // The names in an `ON` are looked up together with those in the `WHERE`.
         .none, .on => .none,
@@ -361,11 +470,7 @@ pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const 
         .using => |names| .{ .equal = try resolver.usingPairs(i, names) },
     };
 
-    var without_names: Resolver = .{ .arena = arena, .allows_calls = false };
-    const limit: ?Query.Limit = if (select.limit) |*limit| .{
-        .count = try without_names.expression(&limit.count),
-        .offset = if (limit.offset) |*offset| try without_names.expression(offset) else null,
-    } else null;
+    const limit: ?Query.Limit = if (select.limit) |*limit| try resolveLimit(arena, limit) else null;
 
     // A column of the result cannot use the names of the others, so they are not there yet.
     resolver.columns = try resolver.resultColumns(select.columns);
@@ -408,6 +513,7 @@ pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const 
         .is_descending = written.is_descending,
         .nulls = written.nulls,
     };
+    if (combination) |all| try all.findTerms(&resolver);
     resolver.allows_aggregate = false;
     resolver.allows_calls = false;
     const group_by = try arena.alloc(Expression, select.group_by.len);
@@ -423,6 +529,7 @@ pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const 
     // sqlite3 finds these only after all names are known.
     if (uses_later_table) return error.TableNotJoinedYet;
     if (tables.len > max_tables) return error.TooManyTables;
+    if (combination) |all| all.part_count = resolver.part_count;
 
     const placed = try arena.alloc(Query.Table, tables.len);
     for (tables, written_places) |table, place| placed[place] = table;
@@ -695,6 +802,25 @@ const Resolver = struct {
         return .{ .expression = if (collation) |name| .{ .collate = .{ .operand = value, .collation = name } } else value.*, .column = column };
     }
 
+    /// The index of the column of the result that a term of the `ORDER BY` of combined `SELECT`s stands for. null if there is none in this `SELECT`. A `COLLATE` around the term or the
+    /// column does not count.
+    fn resultColumn(self: *Resolver, written: *const Written) Error!?usize {
+        var inner = written;
+        while (inner.* == .collate) inner = inner.collate.operand;
+        if (try wholeNumber(self.arena, inner)) |number| {
+            if (number < 1 or number > self.columns.len) return error.OutOfRange;
+            return @intCast(number - 1);
+        }
+        if (inner.* == .name) if (self.resultNamed(inner.name)) |column| return column;
+        const resolved = self.expression(inner) catch |err| switch (err) {
+            // It can still be a column of another `SELECT`.
+            error.UnknownColumn, error.AmbiguousColumn, error.MisusedAlias, error.MisusedAggregate => return null,
+            else => |e| return e,
+        };
+        for (self.columns, 0..) |*column, i| if (isSame(withoutCollate(&column.expression), &resolved)) return i;
+        return null;
+    }
+
     /// The index of the first column of the result with this name.
     fn resultNamed(self: *const Resolver, name: Name) ?usize {
         if (name.table != null) return null;
@@ -867,7 +993,7 @@ const Resolver = struct {
 
 /// The value of a term of `ORDER BY` or `GROUP BY` that is a whole number, with any signs before it.
 /// sqlite3 takes a number that does not fit in 32 bits as an ordinary constant, so this is null for it.
-fn wholeNumber(arena: Allocator, written: *const Written) Allocator.Error!?i64 {
+pub fn wholeNumber(arena: Allocator, written: *const Written) Allocator.Error!?i64 {
     switch (written.*) {
         .number => |digits| {
             const number = readNumber(arena, digits, false) catch |err| switch (err) {
@@ -1327,12 +1453,74 @@ test "resolve: expressions are the same if they are written in the same way" {
         const query = try resolveSource(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "SELECT {s}, {s} FROM t", .{ first, second }));
         try testing.expectEqual(i == j, isSame(&query.columns[0].expression, &query.columns[1].expression));
     };
-    for ([_][]const u8{ "SELECT SUM(i), sum(rowid) FROM t", "SELECT count(), count(*) FROM t", "SELECT a COLLATE X, A COLLATE x FROM t" }) |source| {
+    for ([_][]const u8{
+        "SELECT SUM(i), sum(rowid) FROM t",             "SELECT count(), count(*) FROM t",                "SELECT a COLLATE X, A COLLATE x FROM t",
+        "SELECT i + 10, i + 0x0A FROM t",               "SELECT i + 1_0.5, i + 10.5 FROM t",              "SELECT i + 2147483647, i + 02_147483647 FROM t",
+        "SELECT i ISNULL, i IS NULL FROM t",            "SELECT i NOTNULL, i IS NOT NULL FROM t",         "SELECT i LIKE 1, LIKE(1, i) FROM t",
+        "SELECT i GLOB a || 1, glob(a || 1, i) FROM t", "SELECT i LIKE 1 ESCAPE a, like(1, i, a) FROM t",
+    }) |source| {
         const query = try resolveSource(arena.allocator(), source);
         try testing.expect(isSame(&query.columns[0].expression, &query.columns[1].expression));
     }
+    for ([_][]const u8{
+        "SELECT i + 10.5, i + 10.50 FROM t",     "SELECT i + 1_0.5, i + 1_0.55 FROM t", "SELECT i + 4294967296, i + 04294967296 FROM t", "SELECT i + 0xFFFFFFFF, i + 4294967295 FROM t",
+        "SELECT i ISNULL, i IS NOT NULL FROM t", "SELECT i IS NULL, a IS NULL FROM t",  "SELECT i LIKE 1, like(i, 1) FROM t",            "SELECT i LIKE 1, like(1, i, a) FROM t",
+        "SELECT i LIKE 1, glob(1, i) FROM t",
+    }) |source| {
+        errdefer std.debug.print("source: {s}\n", .{source});
+        const query = try resolveSource(arena.allocator(), source);
+        try testing.expect(!isSame(&query.columns[0].expression, &query.columns[1].expression));
+        try testing.expect(!isSame(&query.columns[1].expression, &query.columns[0].expression));
+    }
     const query = try resolveSource(arena.allocator(), "SELECT a AS z, max(a) FROM t ORDER BY max(z)");
     try testing.expect(isSame(&query.columns[1].expression, &query.order_by[0].expression));
+}
+
+/// The columns that the terms of the `ORDER BY` of `source` stand for.
+fn orderColumns(arena: Allocator, source: []const u8) ![]const ?usize {
+    var reader: Reader = .init(arena, source);
+    const select = (try reader.next()).?;
+    const columns = try arena.alloc(?usize, select.order_by.len);
+    @memset(columns, null);
+    var combination: Combination = .{ .order_by = select.order_by, .columns = columns };
+    var first = select;
+    first.rest = &.{};
+    first.order_by = &.{};
+    const entries = try testEntries(arena);
+    _ = try combination.resolve(arena, &first, entries);
+    for (select.rest) |*operand| _ = try combination.resolve(arena, &operand.select, entries);
+    try combination.finish();
+    return columns;
+}
+
+test "resolve: the ORDER BY of combined SELECTs is about their columns" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const ?usize, []const u8 }{
+        .{ &.{ 1, 0, 1 }, "SELECT 1, 2 UNION SELECT 3, 4 ORDER BY 2, +1, 0x2 COLLATE x" },
+        // The first `SELECT` with a match counts, and there a name counts more than an expression.
+        .{ &.{ 1, 0 }, "SELECT 1, 2 AS y UNION SELECT 3 AS y, 4 UNION SELECT 5 AS z, 6 AS z ORDER BY y, z" },
+        .{ &.{ 1, 0 }, "SELECT i, a AS i FROM t UNION SELECT 1, 2 ORDER BY i, t.i" },
+        .{ &.{ 0, 1 }, "SELECT i + 1, a COLLATE x FROM t UNION SELECT 1, 2 ORDER BY i + 1, a" },
+        .{ &.{1}, "SELECT 1, 2 UNION SELECT a, i + 1 FROM t ORDER BY (i + 01) COLLATE y" },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[1]});
+        try testing.expectEqualSlices(?usize, case[0], try orderColumns(arena, case[1]));
+    }
+    for ([_]struct { Error, []const u8 }{
+        .{ error.UnmatchedOrderTerm, "SELECT i FROM t UNION SELECT 1 ORDER BY a" },
+        .{ error.UnmatchedOrderTerm, "SELECT 1 AS z UNION SELECT 1 ORDER BY z + 1" },
+        .{ error.UnmatchedOrderTerm, "SELECT 1 UNION SELECT 1 ORDER BY nope(1)" },
+        .{ error.OutOfRange, "SELECT 1 UNION SELECT 1 ORDER BY 2" },
+        .{ error.ColumnCountMismatch, "SELECT 1 UNION SELECT 1 UNION SELECT 1, 2" },
+        .{ error.UnknownColumn, "SELECT 1 UNION SELECT nope ORDER BY 1" },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[1]});
+        try testing.expectError(case[0], orderColumns(arena, case[1]));
+    }
+    // One of several is never looked up as if it was alone.
+    try expectRefused(error.Unsupported, &.{"SELECT 1 UNION SELECT 2"});
 }
 
 test "resolve: names that nothing has are refused" {

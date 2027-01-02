@@ -77,6 +77,9 @@ fn reasonOf(err: Error) ![]const u8 {
         error.MisusedHaving => "HAVING clause on a non-aggregate query",
         error.OutOfRange => " BY term out of range - should be between 1 and ",
         error.TooManyColumns => "too many ",
+        error.TooManySelects => "too many terms in compound SELECT",
+        error.ColumnCountMismatch => " do not have the same number of result columns",
+        error.UnmatchedOrderTerm => "ORDER BY term does not match any column in the result set",
         error.Unsupported => "",
         else => evaluate_tests.reasonOf(switch (err) {
             inline error.UnknownFunction,
@@ -101,6 +104,8 @@ pub fn expectReason(err: Error, refusal: ?[]const u8) !void {
     errdefer std.debug.print("azito: {t}\n", .{err});
     const found = refusal orelse return error.NotRefused;
     if (std.mem.find(u8, found, reason) != null) return;
+    // sqlite3 has another message for an `ORDER BY` or `LIMIT` before the last of several `SELECT`s.
+    if (err == error.Syntax and std.mem.find(u8, found, " clause should come after ") != null) return;
     // sqlite3 has another message for a `DISTINCT` in an aggregate function.
     if (err == error.WrongArgumentCount and std.mem.find(u8, found, "DISTINCT aggregates must have exactly one argument") != null) return;
     // sqlite3 has another message for these in a `GROUP BY`.
@@ -365,7 +370,7 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             const sources = [_][]const u8{
                 "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t",    "SELECT 1 ORDER BY string_agg(1, 2)",
                 "SELECT 1 FROM t FULL JOIN computed ON 1",      "SELECT 1 FROM t, computed",                         "SELECT 1 FROM t RIGHT JOIN seen ON 1", "SELECT 1 FROM t NATURAL FULL JOIN computed",
-                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION SELECT 2",              "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION VALUES (2)",            "SELECT 1 WHERE EXISTS (SELECT 1)",
                 "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",          "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
                 "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a",    "SELECT count(s ORDER BY s) FROM t",
             };
@@ -5297,7 +5302,8 @@ test "query: the joins by indexes of every seed have the answers of sqlite3" {
 }
 
 /// How many statements had each kind of answer.
-const SeenAnswers = struct {
+/// What the answers to the statements of some seeds were like.
+pub const SeenAnswers = struct {
     with_rows: usize = 0,
     without_rows: usize = 0,
     refused_at_start: usize = 0,
@@ -5350,6 +5356,8 @@ const SeenAnswers = struct {
     with_index_and_rows: usize = 0,
     /// How many of `with_rows` read the tables in another order than the written one.
     reordered_with_rows: usize = 0,
+    /// How many of `with_rows` combine several `SELECT`s, and have fewer rows than with only `UNION ALL`.
+    combined_shorter: usize = 0,
     /// How many were compared without what depends on a row that sqlite3 leaves open, because the rest of the answers differed. Less than 1
     /// in 20,000, so many of these are a mistake.
     with_open_row: usize = 0,
@@ -5357,7 +5365,7 @@ const SeenAnswers = struct {
 
 /// Makes the database of `script` and compares the answers to its statements, all with one sqlite3 process. If one differs, writes
 /// `seed`, the statement, and both answers to `log`.
-fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, script: query_gen.Script, seen: *SeenAnswers, log: *Io.Writer) !void {
+pub fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, seed: u64, script: query_gen.Script, seen: *SeenAnswers, log: *Io.Writer) !void {
     errdefer log.print("seed: {d}\n", .{seed}) catch {}; // Do not hide the original error.
     var list: std.ArrayList(statements.Statement) = .empty;
     try list.append(arena, .{ .sql = script.setup, .columns = 0 });
@@ -5384,7 +5392,9 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
         try testing.expectEqual(null, made.refusal);
         try testing.expectEqual(null, stored.refusal);
         const outcome = try answer(arena, opened.db, query.sql);
-        const compared = if (query.is_ordered) expectSameOrder(arena, stored.rows, inserted.refusal, outcome) else expectSameAnswer(arena, stored.rows, inserted.refusal, outcome);
+        const rows, const found = if (query.is_combined) .{ try withoutLooks(arena, stored.rows), try withoutLooks(arena, outcome.rows) } else .{ stored.rows, outcome.rows };
+        const alike: Outcome = .{ .column_count = outcome.column_count, .rows = found, .refusal = outcome.refusal };
+        const compared = if (query.is_ordered) expectSameOrder(arena, rows, inserted.refusal, alike) else expectSameAnswer(arena, rows, inserted.refusal, alike);
         const asked: Asked = .{ .sql = query.sql };
         if (compared) |_| {} else |difference| if (compareWithoutOpenRow(arena, space, sqlite3, database, opened.db, asked, asked, query.is_ordered, difference, log)) |_| {
             seen.with_open_row += 1;
@@ -5425,6 +5435,11 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
             seen.distinct_with_rows += 1;
             const without = try std.mem.replaceOwned(u8, arena, query.sql, "SELECT DISTINCT ", "SELECT ");
             if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.distinct_shorter += 1;
+        }
+        if (query.is_combined and outcome.rows.len > 0 and outcome.refusal == null) {
+            var without = query.sql;
+            for ([_][]const u8{ " UNION SELECT ", " INTERSECT SELECT ", " EXCEPT SELECT " }) |operator| without = try std.mem.replaceOwned(u8, arena, without, operator, " UNION ALL SELECT ");
+            if ((try answer(arena, opened.db, without)).rows.len > outcome.rows.len) seen.combined_shorter += 1;
         }
         if (query.rowid_condition) |condition| if (outcome.rows.len > 0 and outcome.refusal == null) {
             seen.rowid_with_rows += 1;
@@ -5491,6 +5506,25 @@ fn compareScript(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3, se
     try space.dir.deleteFile(space.io, database);
 }
 
+/// Returns the same values for all that `1`, `1.0`, or any collation of sqlite3 takes for the same: an integer for a whole number, and text in lower case without spaces at the end.
+pub fn withoutLooks(arena: Allocator, rows: []const []const statements.Value) ![]const []const statements.Value {
+    const result = try arena.alloc([]const statements.Value, rows.len);
+    for (result, rows) |*to, row| {
+        const copy = try arena.dupe(statements.Value, row);
+        for (copy) |*value| switch (value.*) {
+            .real => |bits| {
+                const real: f64 = @bitCast(bits);
+                // 2^63 is the first one that does not fit.
+                if (@trunc(real) == real and real >= -0x1p63 and real < 0x1p63) value.* = .{ .integer = @trunc(real) };
+            },
+            .text => |text| value.* = .{ .text = try std.ascii.allocLowerString(arena, std.mem.trimEnd(u8, text, " ")) },
+            .null, .integer, .blob => {},
+        };
+        to.* = copy;
+    }
+    return result;
+}
+
 /// Whether the `WHERE` of a statement of `query_gen.generateIndexedJoins` has a function, a `LIKE`, or a `GLOB`. The names of functions are in lower case there, and no other word with a parenthesis is.
 fn hasFunctionInWhere(sql: []const u8) bool {
     const start = std.mem.find(u8, sql, " WHERE ").?;
@@ -5508,7 +5542,7 @@ fn countWholeTables(plan: *const azito.query.Plan) usize {
 }
 
 /// Never grows memory in place. Whether that works depends on what is beside it, and then another number of rows fits in the same budget each time.
-fn steadyAllocator() testing.FailingAllocator {
+pub fn steadyAllocator() testing.FailingAllocator {
     return .init(testing.allocator, .{ .resize_fail_index = 0 });
 }
 
@@ -5517,7 +5551,7 @@ fn countPages(opened: *Opened, sql: []const u8) !u64 {
     return countPagesOf(opened, sql, .{});
 }
 
-fn countPagesOf(opened: *Opened, sql: []const u8, options: azito.Database.Options) !u64 {
+pub fn countPagesOf(opened: *Opened, sql: []const u8, options: azito.Database.Options) !u64 {
     var counted: azito.FaultStorage = .init(testing.allocator, .{ .n = std.math.maxInt(u64), .options = .{ .op = .read } });
     const file = try counted.wrap(try opened.files.openReadOnly());
     defer file.close();

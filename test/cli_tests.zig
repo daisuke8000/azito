@@ -403,6 +403,7 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
     defer dir.close(testing.io);
     const unreadable = "the SQL has a quote that is not closed, or a character or number that cannot be read";
     const count = "the SQL must be exactly one statement";
+    const more = " UNION SELECT 1";
     for ([_]struct { []const u8, []const u8 }{
         .{ "SELECT", "syntax error in the SQL" },
         .{ "SELECT name FROM people WHERE", "syntax error in the SQL" },
@@ -429,6 +430,10 @@ test "cli: query tells mistakes, unknown names, and what is not supported apart"
         .{ "SELECT name FROM people GROUP BY 2", "a number in ORDER BY or GROUP BY is not that of a column of the answer" },
         .{ "SELECT name FROM people GROUP BY count(*)", "an aggregate function is used where there can be none" },
         .{ "SELECT name FROM people HAVING age > 2", "HAVING needs a GROUP BY, or an aggregate function in the answer" },
+        .{ "SELECT name FROM people UNION SELECT name, age FROM people", "the SELECTs that are combined do not all have the same number of columns" },
+        .{ "SELECT name FROM people UNION SELECT age FROM people ORDER BY age + 1", "a term of the ORDER BY is not a column of any of the SELECTs that are combined" },
+        .{ "SELECT 1" ++ @as(*const [500 * more.len]u8, @ptrCast(&@as([500][more.len]u8, @splat(more.*)))), "the SQL combines more than 500 SELECTs" },
+        .{ "SELECT name FROM people UNION VALUES (1)", unsupported },
         .{ "SELECT json_group_array(name) FROM people GROUP BY age", unsupported },
         .{ "SELECT json_group_array(name) FROM people", unsupported },
         .{ "SELECT iif(age, 1, 0) FROM people", unsupported },

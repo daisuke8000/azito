@@ -35,7 +35,8 @@ carol	1	25
   - [x] `count`, `sum`, `total`, `avg`, `min`, `max`, and `group_concat`
   - [x] Several tables with `,`, `JOIN`, `CROSS JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, and `NATURAL JOIN`, with `ON` and `USING`
   - [ ] Joins in parentheses
-  - [ ] Subqueries, `UNION`, and `WITH`
+  - [x] `UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT`
+  - [ ] Subqueries and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Other functions, such as `printf`, `iif`, and `random`
   - [ ] Views
@@ -91,6 +92,8 @@ while (try rows.next()) |row| {
     try out.print("{s}: {d}\n", .{ row[0].text.bytes, row[1].integer });
 }
 ```
+
+`UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT` combine the rows of up to 500 `SELECT`s, from left to right. With only `UNION ALL` and no `ORDER BY`, each row is given as soon as it is found. Otherwise, the rows are compared and sorted in memory before the first one is given.
 
 A value can be `NULL`, or of another type than its column, so check it where that can happen.
 

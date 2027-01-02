@@ -7,8 +7,8 @@
 //! `ON` or `USING` after a `NATURAL JOIN` is refused here, because the tree has no place for it.
 //!
 //! These are refused with `error.Unsupported`: every other statement, `WITH`, `VALUES`, subqueries,
-//! table-valued functions, `UNION`, `EXCEPT`, `INTERSECT`, `WINDOW`, and what `sql_expression` refuses
-//! so. What comes after such a part is not read, so a mistake there is not found.
+//! table-valued functions, `WINDOW`, and what `sql_expression` refuses so. What comes after such a part is
+//! not read, so a mistake there is not found.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,7 +24,13 @@ const testing = std.testing;
 
 /// The errors of reading a statement. `error.Syntax` and `error.Unreadable` are about the text at
 /// `Reader.refused`.
-pub const Error = @import("sql_expression.zig").Error;
+pub const Error = @import("sql_expression.zig").Error || error{
+    /// More than `max_selects` are combined in one statement.
+    TooManySelects,
+};
+
+/// The most `SELECT`s that one statement can combine. This is the default limit of sqlite3.
+pub const max_selects = 500;
 
 /// One `SELECT` statement. The names in it have no quotes.
 pub const Select = struct {
@@ -38,11 +44,32 @@ pub const Select = struct {
     group_by: []const Expression = &.{},
     /// This can be there without a `GROUP BY`.
     having: ?Expression = null,
-    /// Empty if there is no `ORDER BY`.
+    /// What this one is combined with, from left to right: each operator takes everything before it as its left side. Empty if it stands alone.
+    /// None of these has a `rest`, an `order_by`, a `limit`, or `variables` of its own.
+    rest: []const Operand = &.{},
+    /// This and the rest belong to the whole statement, with everything in `rest`. Empty if there is no `ORDER BY`.
     order_by: []const OrderTerm = &.{},
     limit: ?Limit = null,
     /// Every variable of the statement.
     variables: Variables = .{},
+
+    /// A `SELECT` after another one, and how the two are combined.
+    pub const Operand = struct {
+        operator: Operator,
+        select: Select,
+    };
+
+    /// How the rows of two sides are combined. All but `union_all` give each different row only once.
+    pub const Operator = enum {
+        /// `UNION ALL`: the rows of both sides.
+        union_all,
+        /// `UNION`: the rows of both sides.
+        @"union",
+        /// `INTERSECT`: the rows that are on both sides.
+        intersect,
+        /// `EXCEPT`: the rows of the left side that are not on the right one.
+        except,
+    };
 
     /// What stands for one or more columns of the result.
     pub const Column = union(enum) {
@@ -134,6 +161,28 @@ pub const Select = struct {
 
     /// Writes SQL that reads back as the same tree, except that a variable has only its number and no name.
     pub fn format(self: *const Select, out: *Io.Writer) Io.Writer.Error!void {
+        try self.writeAlone(out);
+        for (self.rest) |*operand| {
+            try out.writeAll(switch (operand.operator) {
+                .union_all => " UNION ALL ",
+                .@"union" => " UNION ",
+                .intersect => " INTERSECT ",
+                .except => " EXCEPT ",
+            });
+            try operand.select.writeAlone(out);
+        }
+        for (self.order_by, 0..) |*term, i| try out.print("{s}{f} {s} NULLS {s}", .{
+            if (i == 0) " ORDER BY " else ", ",        &term.expression,
+            if (term.is_descending) "DESC" else "ASC", if (term.nulls == .first) "FIRST" else "LAST",
+        });
+        if (self.limit) |*limit| {
+            try out.print(" LIMIT {f}", .{&limit.count});
+            if (limit.offset) |*offset| try out.print(" OFFSET {f}", .{offset});
+        }
+    }
+
+    /// Writes only what is not about the whole statement.
+    fn writeAlone(self: *const Select, out: *Io.Writer) Io.Writer.Error!void {
         try out.writeAll(if (self.is_distinct) "SELECT DISTINCT " else "SELECT ");
         for (self.columns, 0..) |*column, i| {
             if (i > 0) try out.writeAll(", ");
@@ -156,14 +205,6 @@ pub const Select = struct {
         if (self.where) |*where| try out.print(" WHERE {f}", .{where});
         for (self.group_by, 0..) |*term, i| try out.print("{s}{f}", .{ if (i == 0) " GROUP BY " else ", ", term });
         if (self.having) |*having| try out.print(" HAVING {f}", .{having});
-        for (self.order_by, 0..) |*term, i| try out.print("{s}{f} {s} NULLS {s}", .{
-            if (i == 0) " ORDER BY " else ", ",        &term.expression,
-            if (term.is_descending) "DESC" else "ASC", if (term.nulls == .first) "FIRST" else "LAST",
-        });
-        if (self.limit) |*limit| {
-            try out.print(" LIMIT {f}", .{&limit.count});
-            if (limit.offset) |*offset| try out.print(" OFFSET {f}", .{offset});
-        }
     }
 };
 
@@ -246,7 +287,10 @@ pub const Reader = struct {
             .tokenizer = .{ .source = self.source, .index = self.index },
         } };
         const select = parser.statement() catch |err| {
-            const reason = parser.tokens.refine(err);
+            const reason: Error = switch (err) {
+                error.TooManySelects => |e| e,
+                else => |e| parser.tokens.refine(e),
+            };
             if (reason == error.Syntax or reason == error.Unreadable) self.refused = parser.tokens.refusedSpan();
             return reason;
         };
@@ -280,14 +324,48 @@ const Parser = struct {
         if (tokens.isAtEnd()) return null;
         if (self.isAtAny(&other_statements)) return error.Unsupported;
         try tokens.expectWord("SELECT");
-        const result = try self.select();
         // Nothing after the `;` is read, because it belongs to the next statement.
+        return try self.select();
+    }
+
+    /// Reads what follows the first `SELECT` of a statement.
+    fn select(self: *Parser) Error!Select {
+        const tokens = &self.tokens;
+        var result = try self.selectAlone();
+        // A text can have any number of these, so this does not call itself.
+        var rest: std.ArrayList(Select.Operand) = .empty;
+        var count: usize = 1;
+        // After an `ORDER BY` or `LIMIT`, an operator is a mistake.
+        while (self.takeOperator()) |chosen| {
+            if (self.isAtAny(&.{"VALUES"})) return error.Unsupported;
+            try tokens.expectWord("SELECT");
+            const next = try self.selectAlone();
+            count += 1;
+            // As in sqlite3, a mistake in the grammar is found first, wherever it is.
+            if (count <= max_selects) try rest.append(tokens.arena, .{ .operator = chosen, .select = next });
+        }
+        result.rest = try rest.toOwnedSlice(tokens.arena);
+        if (tokens.takeWord("ORDER")) {
+            try tokens.expectWord("BY");
+            result.order_by = try self.list(Select.OrderTerm, orderTerm);
+        }
+        if (tokens.takeWord("LIMIT")) result.limit = try self.limit();
         if (!tokens.isTag(.semicolon) and !tokens.isAtEnd()) return error.Syntax;
+        if (count > max_selects) return error.TooManySelects;
+        result.variables = tokens.variables();
         return result;
     }
 
-    /// Reads what follows `SELECT`.
-    fn select(self: *Parser) Error!Select {
+    /// Reads the operator between two `SELECT`s. Returns null if there is none.
+    fn takeOperator(self: *Parser) ?Select.Operator {
+        const tokens = &self.tokens;
+        if (tokens.takeWord("UNION")) return if (tokens.takeWord("ALL")) .union_all else .@"union";
+        if (tokens.takeWord("INTERSECT")) return .intersect;
+        return if (tokens.takeWord("EXCEPT")) .except else null;
+    }
+
+    /// Reads what follows a `SELECT`, up to what belongs to the whole statement.
+    fn selectAlone(self: *Parser) Error!Select {
         const tokens = &self.tokens;
         const is_distinct = tokens.takeWord("DISTINCT");
         // `ALL` is what happens without it too.
@@ -302,14 +380,6 @@ const Parser = struct {
         }
         if (tokens.takeWord("HAVING")) result.having = try self.expression();
         if (tokens.isAtWindowClause()) return error.Unsupported;
-        // After an `ORDER BY` or `LIMIT`, these are a mistake.
-        if (self.isAtAny(&.{ "UNION", "EXCEPT", "INTERSECT" })) return error.Unsupported;
-        if (tokens.takeWord("ORDER")) {
-            try tokens.expectWord("BY");
-            result.order_by = try self.list(Select.OrderTerm, orderTerm);
-        }
-        if (tokens.takeWord("LIMIT")) result.limit = try self.limit();
-        result.variables = tokens.variables();
         return result;
     }
 
@@ -595,6 +665,42 @@ test "sql_select: columns and their names" {
     }) |case| try expectTree(case[1], case[0]);
 }
 
+test "sql_select: combined statements" {
+    for ([_][2][]const u8{
+        .{ "SELECT 1 UNION ALL SELECT 2", "SELECT 1 UNION ALL SELECT 2" },
+        .{ "select 1 union select 2 Except select 3 INTERSECT select 4;", "SELECT 1 UNION SELECT 2 EXCEPT SELECT 3 INTERSECT SELECT 4" },
+        .{ "SELECT a x FROM t WHERE 1 UNION SELECT ALL * FROM u GROUP BY 1 HAVING 2", "SELECT a AS \"x\" FROM \"t\" WHERE 1 UNION SELECT * FROM \"u\" GROUP BY 1 HAVING 2" },
+        // These are about the whole statement.
+        .{ "SELECT 1 UNION SELECT DISTINCT ?2 ORDER BY 1 DESC LIMIT ? OFFSET 4", "SELECT 1 UNION SELECT DISTINCT ?2 ORDER BY 1 DESC NULLS LAST LIMIT ?3 OFFSET 4" },
+    }) |case| try expectTree(case[1], case[0]);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const select = try readOnly(arena.allocator(), "SELECT 1 UNION SELECT ?5 EXCEPT SELECT 2 ORDER BY 1 LIMIT 3");
+    try testing.expectEqual(5, select.variables.count);
+    try testing.expectEqual(1, select.order_by.len);
+    for (select.rest, [_]Select.Operator{ .@"union", .except }) |operand, operator| {
+        try testing.expectEqual(operator, operand.operator);
+        try testing.expectEqual(0, operand.select.rest.len + operand.select.order_by.len + operand.select.variables.count);
+        try testing.expectEqual(null, operand.select.limit);
+    }
+}
+
+test "sql_select: only so many SELECTs can be combined" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const repeated: [max_selects - 1][" UNION SELECT 1".len]u8 = @splat(" UNION SELECT 1".*);
+    const most = try std.mem.concat(arena.allocator(), u8, &.{ "SELECT 1", @ptrCast(&repeated) });
+    try testing.expectEqual(max_selects - 1, (try readOnly(arena.allocator(), most)).rest.len);
+    for ([_][]const u8{ " UNION ALL SELECT 1", " EXCEPT SELECT 1 EXCEPT SELECT 1 ORDER BY 1 LIMIT 1;" }) |more| {
+        var reader: Reader = .init(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ most, more }));
+        for (0..2) |_| try testing.expectError(error.TooManySelects, reader.next());
+        try testing.expectEqual(null, reader.refused);
+    }
+    // A mistake in the grammar counts more.
+    try testing.expectError(error.Syntax, readOnly(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ most, " UNION ALL SELECT 1 ORDER BY" })));
+}
+
 test "sql_select: the table" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main . 't' u", "SELECT a FROM \"main\".\"t\" AS \"u\"" },
@@ -820,6 +926,14 @@ test "sql_select: a mistake in the grammar is refused with its place" {
         // sqlite3 says that the `ORDER BY` or `LIMIT` has to come after it.
         .{ "SELECT 1 ORDER BY 1 ", "UNION", " SELECT 2" },
         .{ "SELECT 1 LIMIT 1 ", "EXCEPT", " SELECT 2" },
+        .{ "SELECT 1 UNION SELECT 2 ORDER BY 1 ", "INTERSECT", " SELECT 3" },
+        .{ "SELECT 1 UNION ", "", "" },
+        .{ "SELECT 1 UNION ALL ", "ALL", " SELECT 2" },
+        .{ "SELECT 1 UNION ", "DISTINCT", " SELECT 2" },
+        .{ "SELECT 1 EXCEPT ", "ALL", " SELECT 2" },
+        .{ "SELECT 1 INTERSECT ", "ALL", " SELECT 2" },
+        .{ "SELECT 1 UNION ", "(", "SELECT 2)" },
+        .{ "SELECT 1 UNION ", "WITH", " a AS (SELECT 1) SELECT 2" },
     }) |case| try expectRefusal(error.Syntax, case[0], case[1], case[2]);
 }
 
@@ -837,10 +951,10 @@ test "sql_select: text that cannot be split is refused with its place" {
 
 test "sql_select: what is not read yet is refused as such" {
     for ([_][]const u8{
-        "SELECT 1 FROM (SELECT 2)",         "SELECT 1 FROM ((VALUES (1)))",     "SELECT 1 FROM main.f(2)",               "SELECT 1 FROM t, (with a AS (SELECT 1) SELECT 2)", "SELECT 1 FROM t JOIN f(2)", "SELECT 1 FROM t JOIN u ON (SELECT 1)",
-        "SELECT (SELECT 1)",                "SELECT 1 WHERE EXISTS (SELECT 1)", "SELECT 1 FROM t WHERE a IN (SELECT 2)", "WITH a AS (SELECT 1) SELECT 2",                    "SELECT 1 UNION SELECT 2",   "SELECT 1 FROM t UNION ALL SELECT 2",
-        "SELECT 1 WHERE 1 EXCEPT SELECT 2", "SELECT 1 INTERSECT SELECT 2",      "SELECT count(*) OVER () FROM t",        "SELECT count(*) OVER w FROM t",                    "SELECT 1 WINDOW w AS ()",   "SELECT 1 FROM t WINDOW w AS (ORDER BY a)",
-        "SELECT @a",                        "VALUES (1)",                       "INSERT INTO t VALUES (1)",              "CREATE TABLE t(a)",                                "EXPLAIN SELECT 1",          "pragma user_version",
+        "SELECT 1 FROM (SELECT 2)",                "SELECT 1 FROM ((VALUES (1)))",     "SELECT 1 FROM main.f(2)",               "SELECT 1 FROM t, (with a AS (SELECT 1) SELECT 2)", "SELECT 1 FROM t JOIN f(2)",                "SELECT 1 FROM t JOIN u ON (SELECT 1)",
+        "SELECT (SELECT 1)",                       "SELECT 1 WHERE EXISTS (SELECT 1)", "SELECT 1 FROM t WHERE a IN (SELECT 2)", "WITH a AS (SELECT 1) SELECT 2",                    "SELECT 1 UNION VALUES (2)",                "SELECT 1 FROM t UNION ALL SELECT (SELECT 2)",
+        "SELECT 1 EXCEPT SELECT 2 WINDOW w AS ()", "SELECT count(*) OVER () FROM t",   "SELECT count(*) OVER w FROM t",         "SELECT 1 WINDOW w AS ()",                          "SELECT 1 FROM t WINDOW w AS (ORDER BY a)", "SELECT @a",
+        "VALUES (1)",                              "INSERT INTO t VALUES (1)",         "CREATE TABLE t(a)",                     "EXPLAIN SELECT 1",                                 "pragma user_version",
     }) |source| {
         errdefer std.debug.print("source: {s}\n", .{source});
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -878,7 +992,7 @@ test "sql_select: running out of memory is reported without a leak" {
     while (true) : (count += 1) {
         var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
         var failing: testing.FailingAllocator = .init(fixed.allocator(), .{ .fail_index = count });
-        const result = readOnly(failing.allocator(), "SELECT \"a\".*, 1 \"b\" FROM \"t\" \"u\" INDEXED BY \"i\" GROUP BY 1 + 2 ORDER BY 3 LIMIT 4");
+        const result = readOnly(failing.allocator(), "SELECT \"a\".*, 1 \"b\" FROM \"t\" \"u\" INDEXED BY \"i\" GROUP BY 1 + 2 UNION SELECT 1, 2 ORDER BY 3 LIMIT 4");
         if (!failing.has_induced_failure) {
             _ = try result;
             break;

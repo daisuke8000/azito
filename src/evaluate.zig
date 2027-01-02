@@ -323,7 +323,8 @@ pub const Budget = struct {
     }
 
     fn hasRoom(self: *Budget, len: usize) bool {
-        if (len <= self.max - self.total) return true;
+        // `max` can go back to what it was before some rows were read, while what was kept of them is still there.
+        if (len <= self.max -| self.total) return true;
         self.is_full = true;
         return false;
     }
@@ -356,6 +357,45 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(ptr));
         self.gpa.rawFree(memory, alignment, return_address);
         self.total -= memory.len;
+    }
+};
+
+/// What is kept in a `Budget` beside something else that counts there too, so that the two can be told apart.
+pub const Share = struct {
+    budget: *Budget,
+    /// How many bytes of `budget` this has.
+    held: usize = 0,
+
+    /// Like `Budget.allocator`. `self` may not be moved while it is used.
+    pub fn allocator(self: *Share) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *Share = @ptrCast(@alignCast(ptr));
+        const bytes = Budget.alloc(self.budget, len, alignment, return_address) orelse return null;
+        self.held += len;
+        return bytes;
+    }
+
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+        const self: *Share = @ptrCast(@alignCast(ptr));
+        if (!Budget.resize(self.budget, memory, alignment, new_len, return_address)) return false;
+        self.held = self.held - memory.len + new_len;
+        return true;
+    }
+
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+        const self: *Share = @ptrCast(@alignCast(ptr));
+        const bytes = Budget.remap(self.budget, memory, alignment, new_len, return_address) orelse return null;
+        self.held = self.held - memory.len + new_len;
+        return bytes;
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const self: *Share = @ptrCast(@alignCast(ptr));
+        Budget.free(self.budget, memory, alignment, return_address);
+        self.held -= memory.len;
     }
 };
 
@@ -858,6 +898,55 @@ pub const Preparer = struct {
         const is_noticed = is_misused and prepared.is_constant and self.definitions.len > 0;
         if (refusal) |err| if (is_computed or is_noticed) return err;
         return .{ .expression = prepared.expression, .collation = collation };
+    }
+
+    /// What a column of the result has on its own, whatever its value is.
+    pub const Traits = struct {
+        /// The name of its collation. null if it has none, as a constant or the rowid. Nobody has looked yet whether there is such a collation.
+        collation: ?[]const u8 = null,
+        /// null if it is not a column of a table or a `CAST`, with at most a `COLLATE` around it.
+        affinity: ?Affinity = null,
+    };
+
+    /// Nobody has looked yet whether the column can be computed.
+    pub fn traitsOf(self: *Preparer, resolved: *const Resolved) Allocator.Error!Traits {
+        const prepared = self.part(resolved) catch |err| return switch (err) {
+            error.OutOfMemory => |e| e,
+            // Whoever prepares the column finds this too.
+            else => .{},
+        };
+        return .{ .collation = prepared.collations.name(), .affinity = prepared.affinity };
+    }
+
+    /// Whether sqlite3 takes it for possible that the value is text. It does not look at the values of constants, and says so of every function.
+    pub fn canBeText(self: *Preparer, resolved: *const Resolved) Allocator.Error!bool {
+        var inner = resolved;
+        while (true) switch (inner.*) {
+            .collate => |*collate| inner = collate.operand,
+            .unary => |*unary| {
+                if (unary.operator != .plus) return false;
+                inner = unary.operand;
+            },
+            .name => |reference| switch (reference) {
+                .alias => |expression| inner = expression,
+                .boolean => return false,
+                // It is a `coalesce`.
+                .merged => return true,
+                .column, .rowid => break,
+            },
+            .cast => break,
+            .case => |*case| {
+                for (case.branches) |*branch| if (try self.canBeText(&branch.then)) return true;
+                inner = case.otherwise orelse return false;
+            },
+            .binary => |*binary| return binary.operator == .concat,
+            .text, .variable, .call, .match => return true,
+            .null, .number, .blob, .between, .in => return false,
+        };
+        return switch ((try self.traitsOf(inner)).affinity orelse .blob) {
+            .integer, .real, .numeric => false,
+            .text, .blob => true,
+        };
     }
 
     /// What an operator needs to know about its operand.

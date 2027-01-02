@@ -49,6 +49,11 @@
 //! `generateIndexedJoins` joins two or three such tables, of both kinds. Each join has a condition that compares a column of an index with a value of a table before, or if they are
 //! written the other way round, of a table after it.
 //!
+//! `generateCompounds` combines two to five `SELECT`s on small tables with `UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT`. sqlite3 promises nothing about which one of several equal
+//! values it gives, so these answers are compared without what `Query.is_combined` tells. An `ORDER BY` of such a statement ends with every column of the result, each with the collation that
+//! decides which rows are the same. If rows are left out because they are the same as others, a term with a collation of its own leaves the order open, because that can depend on which one is given.
+//! Then there is no `LIMIT`.
+//!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
 //! together with the mistakes in its `ON`, and it can take a `FULL JOIN` for a `LEFT JOIN`. So if there is a mistake in the `ON` of an outer join, a
@@ -80,6 +85,9 @@ pub const indexed_join_count = 30;
 
 /// How many statements on several tables each seed has.
 pub const join_count = 60;
+
+/// How many statements that combine several `SELECT`s each seed has.
+pub const compound_count = 60;
 
 pub const Query = struct {
     /// Has no `;` at the end.
@@ -113,6 +121,8 @@ pub const Query = struct {
     /// The same statement with a `NOT INDEXED`, if it was made for using an index. For a `WITHOUT ROWID` table, its conditions are also below an `OR`, because
     /// the primary key is used in spite of a `NOT INDEXED`.
     without_index: ?[]const u8 = null,
+    /// Whether it combines several `SELECT`s. Then two values that some collation takes for the same one, or 1 and 1.0, count as no difference.
+    is_combined: bool = false,
 };
 
 pub const Script = struct {
@@ -159,6 +169,28 @@ pub fn generateJoins(arena: Allocator, seed: u64) !Script {
 
     const queries = try arena.alloc(Query, join_count);
     for (queries) |*query| query.* = try builder.join(&tables);
+    return .{ .setup = setup.written(), .queries = queries };
+}
+
+/// Like `generate`, but each statement combines several `SELECT`s.
+pub fn generateCompounds(arena: Allocator, seed: u64) !Script {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var builder: Builder = .{
+        .arena = arena,
+        .random = prng.random(),
+        .expressions = .{ .arena = arena, .random = prng.random() },
+        .max_rows = 10,
+        // So that two tables often have the same rowids.
+        .max_rowid = 12,
+    };
+    var setup: Io.Writer.Allocating = .init(arena);
+    try setup.writer.writeAll("BEGIN;\n");
+    var tables: [3]Table = undefined;
+    for (&tables, 1..) |*table, number| table.* = try builder.table(&setup.writer, number);
+    try setup.writer.writeAll("COMMIT;\n");
+
+    const queries = try arena.alloc(Query, compound_count);
+    for (queries) |*query| query.* = try builder.compound(&tables);
     return .{ .setup = setup.written(), .queries = queries };
 }
 
@@ -1643,6 +1675,104 @@ const Builder = struct {
         return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_distinct = is_distinct };
     }
 
+    fn compound(self: *Builder, tables: []const Table) !Query {
+        const Flaw = enum { none, count, term, number, limit, collation, place, computed };
+        const flaw: Flaw = if (self.chance(3, 4)) .none else self.random.enumValue(Flaw);
+        const column_count = 1 + self.below(3);
+        const select_count = 2 + self.below(4);
+        const has_only_all = self.chance(1, 3);
+        const has_limit = flaw == .limit or self.chance(1, 3);
+        // Without one, the rows that a `LIMIT` lets through depend on the order in which the tables are read, and so does what is refused.
+        const is_pinned = has_limit or flaw == .computed;
+        const flawed = self.below(select_count);
+
+        var sql: Io.Writer.Allocating = .init(self.arena);
+        const out = &sql.writer;
+        // What a term of the `ORDER BY` can be.
+        var terms: std.ArrayList([]const u8) = .empty;
+        var is_all = true;
+        for (0..select_count) |i| {
+            if (i > 0) {
+                const operator = if (has_only_all) " UNION ALL " else self.pick(&.{ " UNION ALL ", " UNION ", " UNION ", " INTERSECT ", " EXCEPT " });
+                is_all = is_all and std.mem.eql(u8, operator, " UNION ALL ");
+                if (flaw == .place and i == @max(1, flawed)) try out.writeAll(self.pick(&.{ " ORDER BY 1", " LIMIT 1" }));
+                try out.writeAll(operator);
+            }
+            const count = column_count + @intFromBool(flaw == .count and i == flawed);
+            try self.compoundPart(out, tables, count, if (flaw == .computed and i == flawed) self.below(count) else null, is_pinned, &terms);
+        }
+
+        // Every row counts for what is refused then, and the values of two rows that are the same could differ in an expression.
+        const has_order = flaw == .term or flaw == .number or flaw == .collation or self.chance(1, 2);
+        const has_collations = is_all or (!has_limit and self.chance(1, 3));
+        if (has_order) {
+            try out.writeAll(" ORDER BY ");
+            for (0..self.below(3)) |_| {
+                const term = if (terms.items.len == 0 or self.chance(1, 3)) try self.format("{d}", .{1 + self.below(column_count)}) else self.pick(terms.items);
+                try out.print("{s}{s}{s}, ", .{ term, if (has_collations) self.pick(&order_collations) else "", self.pick(&directions) });
+            }
+            switch (flaw) {
+                .term => try out.print("{s}, ", .{self.pick(&.{ "nope", "1.0", "'1'", "?1", "nope(1)", "NULL", "k + 4321", "1 + 1 + 4321" })}),
+                .number => try out.print("{s}, ", .{self.pick(&.{ "0", "99", "-1", "+(99)", "4 COLLATE nocase" })}),
+                .collation => try out.writeAll("1 COLLATE nope, "),
+                else => {},
+            }
+            for (0..column_count) |i| try out.print("{s}{d}{s}", .{ if (i == 0) "" else ", ", i + 1, self.pick(&directions) });
+        }
+        if (has_limit) try self.limit(out, flaw == .limit);
+        const is_ordered = has_order and (is_all or !has_collations);
+        return .{ .sql = sql.written(), .column_count = column_count, .has_limit = has_limit, .is_ordered = is_ordered, .is_combined = true };
+    }
+
+    /// Writes one of the `SELECT`s, and adds to `terms` how its columns can be written in the `ORDER BY`. The column with the index `refused` is refused in each row.
+    fn compoundPart(self: *Builder, out: *Io.Writer, tables: []const Table, column_count: usize, refused: ?usize, is_pinned: bool, terms: *std.ArrayList([]const u8)) !void {
+        const from: ?*const Table = if (self.chance(1, 5)) null else &tables[self.below(tables.len)];
+        const names: []const []const u8 = if (from) |table_of_rows| table_of_rows.columns else &.{};
+        self.expressions.columns = names;
+        const has_functions = from != null and refused == null and self.chance(1, 8);
+        try out.writeAll(if (self.chance(1, 8)) "SELECT DISTINCT " else "SELECT ");
+        if (refused == null and !has_functions and names.len == column_count and self.chance(1, 2)) {
+            try out.writeAll("*");
+            try terms.appendSlice(self.arena, names);
+        } else for (0..column_count) |i| {
+            if (i > 0) try out.writeAll(", ");
+            const text = if (i == refused)
+                "abs(-9223372036854775808)"
+            else if (has_functions)
+                // The value of `a` in the first row of a group would depend on the order.
+                try self.format("{s}", .{self.pick(&.{ "count(*)", "count(a)", "max(k)", "min(b)", "max(a)" })})
+            else if (names.len > 0 and self.chance(2, 3))
+                self.pick(names)
+            else if (names.len > 0 and self.chance(1, 4))
+                try self.format("{s}{s}", .{ self.pick(&.{ "+", "typeof", "hex" }), try self.format("({s})", .{self.pick(names)}) })
+            else if (names.len > 0 and self.chance(1, 3))
+                try self.expressions.source()
+            else
+                self.pick(&.{ "1", "2", "1.0", "'1'", "x'31'", "NULL", "'abc'", "'ABC'", "'abc '", "'Abc'", "0", "-0.0", "9007199254740993", "9007199254740992.0", "3" });
+            try out.writeAll(text);
+            // A number would be that of a column, which there may not be.
+            if (std.fmt.parseInt(i64, text, 10)) |_| {} else |_| try terms.append(self.arena, text);
+            if (self.chance(1, 6)) try out.writeAll(self.pick(&.{ " COLLATE nocase", " COLLATE rtrim", " COLLATE binary" }));
+            if (self.chance(1, 4)) {
+                const given = self.pick(&.{ "z", "y", "k", "a" });
+                try out.print(" AS {s}", .{given});
+                try terms.append(self.arena, given);
+            }
+        }
+        const used = from orelse {
+            if (self.chance(1, 8)) try out.writeAll(" WHERE 0");
+            return;
+        };
+        try out.print(" FROM {s}{s}", .{ used.name, if (is_pinned) " NOT INDEXED" else "" });
+        for (0..self.below(3)) |i| {
+            try out.writeAll(if (i == 0) " WHERE " else " AND ");
+            if (is_pinned) try out.writeAll("+(");
+            try self.condition(out, names, used.literals);
+            if (is_pinned) try out.writeAll(")");
+        }
+        if (has_functions and self.chance(1, 3)) try out.writeAll(" GROUP BY +k");
+    }
+
     fn format(self: *Builder, comptime text: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(self.arena, text, args);
     }
@@ -1682,6 +1812,21 @@ test "query_gen: a seed always makes the same joins, and they have two or three 
     var counts: [2]usize = @splat(0);
     for (first.queries) |query| counts[query.table_count - 2] += 1;
     for (counts) |count| try testing.expect(count > join_count / 5);
+}
+
+test "query_gen: a seed always makes the same combined statements, and they have all operators" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generateCompounds(arena, 1);
+    try testing.expectEqualDeep(first, try generateCompounds(arena, 1));
+    try testing.expectEqual(compound_count, first.queries.len);
+    for ([_][]const u8{ " UNION ALL SELECT ", " UNION SELECT ", " INTERSECT SELECT ", " EXCEPT SELECT ", " ORDER BY ", " LIMIT " }) |part| {
+        errdefer std.debug.print("part: {s}\n", .{part});
+        var count: usize = 0;
+        for (first.queries) |query| count += @intFromBool(std.mem.find(u8, query.sql, part) != null);
+        try testing.expect(count > compound_count / 10);
+    }
 }
 
 test "query_gen: a seed always makes the same statements for indexes, and only the NOT INDEXED is different without them" {

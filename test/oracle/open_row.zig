@@ -124,11 +124,13 @@ const OuterValue = struct {
     is_term: bool,
 };
 
-/// Returns null if there is no `min` or `max` in the statement, or nothing outside of the aggregate functions. The result is owned by `arena` and
+/// Returns null if there is no `min` or `max` in the statement, nothing outside of the aggregate functions, or more than one `SELECT`. The result is owned by `arena` and
 /// also points into `sql`.
 pub fn read(arena: Allocator, sql: []const u8) !?Question {
     var reader: azito.sql_select.Reader = .init(arena, sql);
     const select = (try reader.next()) orelse return null;
+    // The values of several `SELECT`s are compared as they are.
+    if (select.rest.len > 0) return null;
     // No statement with a function has a `*`.
     for (select.columns) |*column| if (column.* != .value) return null;
 

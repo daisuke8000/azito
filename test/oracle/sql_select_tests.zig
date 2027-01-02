@@ -56,8 +56,8 @@ const Reading = union(enum) {
     fn of(arena: Allocator, source: []const u8) !Reading {
         var reader: sql_select.Reader = .init(arena, source);
         const select = reader.next() catch |err| switch (err) {
-            // No source here has such a number.
-            error.OutOfMemory, error.VariableOutOfRange => |e| return e,
+            // No source here has such a number, or so many `SELECT`s.
+            error.OutOfMemory, error.VariableOutOfRange, error.TooManySelects => |e| return e,
             error.TooDeep => return .too_deep,
             error.Unsupported => return .unsupported,
             error.Syntax, error.Unreadable => {
@@ -231,6 +231,7 @@ test "sql_select: well-known differences have the answers of sqlite3" {
                 .{ "SELECT 1 AS one; SELECT 2 AS two", "one\n1\ntwo\n2\n" },
                 .{ "SELECT count(*) AS n FROM t NOT INDEXED", "n\n7\n" },
                 .{ "SELECT t.* FROM t LIMIT 1", "a|b|c\n1|x|5\n" },
+                .{ "SELECT 1 AS x, 'p' AS y UNION ALL SELECT a, 'q' FROM t WHERE a < 4 EXCEPT SELECT 2, 'q' ORDER BY x DESC, y LIMIT 2", "x|y\n3|q\n1|p\n" },
                 .{ "SELECT a over FROM t offset ORDER BY b DESC NULLS FIRST, offset.a LIMIT 2", "over\n3\n5\n" },
             }) |case| {
                 errdefer std.debug.print("source: {s}\n", .{case[0]});
@@ -248,19 +249,21 @@ test "sql_select: mistakes in the grammar are refused at the place where sqlite3
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
             const sources = [_][]const u8{
-                "SELECT a FROM t OFFSET 1",           "SELECT 1,;",                       "SELECT;",                          "SELECT",
-                "SELECT a, FROM t",                   "FROM t",                           "foo",                              "SELECT DISTINCT ALL 1",
-                "SELECT 1 x y",                       "SELECT 1 left",                    "SELECT * x FROM t",                "SELECT main.t.* FROM t",
-                "SELECT cast.* FROM t AS cast",       "SELECT 1 )",                       "SELECT (1",                        "SELECT (1) over (x)",
-                "SELECT (1) over x",                  "SELECT 1 over x",                  "SELECT 1 THEN 2",                  "SELECT 1 ESCAPE 2",
-                "SELECT CASE 1 END",                  "SELECT abs(1 AS x)",               "SELECT CAST(1) x",                 "SELECT 1 FROM WHERE 1",
-                "SELECT 1 FROM main.t.a",             "SELECT 1 FROM t ON 1",             "SELECT 1 FROM t USING (a)",        "SELECT 1 FROM t NOT x",
-                "SELECT 1 FROM t INDEXED i",          "SELECT 1 FROM t NOT INDEXED x",    "SELECT 1 FROM t WHERE",            "SELECT 1 FROM t WHERE 1 x",
-                "SELECT 1 FROM t GROUP a",            "SELECT 1 FROM t GROUP BY",         "SELECT 1 FROM t GROUP BY a DESC",  "SELECT 1 FROM t HAVING 1 GROUP BY a",
-                "SELECT 1 FROM t ORDER BY a FIRST",   "SELECT 1 FROM t ORDER BY NULLS",   "SELECT 1 FROM t ORDER BY a NULLS", "SELECT 1 FROM t LIMIT 1 ORDER BY a",
-                "SELECT 1 LIMIT 1, 2 OFFSET 3",       "SELECT 1 LIMIT 1, 2, 3",           "SELECT 1 LIMIT ALL",               "SELECT 1 OFFSET 0 LIMIT 1",
-                "SELECT 1 ORDER BY 1 UNION SELECT 2", "SELECT 1 LIMIT 1 EXCEPT SELECT 2", "SELECT 1 ^ 2",                     "SELECT 12ab FROM t",
-                "SELECT 1 FROM t WHERE (1 ! 2)",      "SELECT 1 ) ^",                     "SELECT 1 THEN ^",                  "SELECT 1, window \"b\" AS c",
+                "SELECT a FROM t OFFSET 1",           "SELECT 1,;",                       "SELECT;",                                               "SELECT",
+                "SELECT a, FROM t",                   "FROM t",                           "foo",                                                   "SELECT DISTINCT ALL 1",
+                "SELECT 1 x y",                       "SELECT 1 left",                    "SELECT * x FROM t",                                     "SELECT main.t.* FROM t",
+                "SELECT cast.* FROM t AS cast",       "SELECT 1 )",                       "SELECT (1",                                             "SELECT (1) over (x)",
+                "SELECT (1) over x",                  "SELECT 1 over x",                  "SELECT 1 THEN 2",                                       "SELECT 1 ESCAPE 2",
+                "SELECT CASE 1 END",                  "SELECT abs(1 AS x)",               "SELECT CAST(1) x",                                      "SELECT 1 FROM WHERE 1",
+                "SELECT 1 FROM main.t.a",             "SELECT 1 FROM t ON 1",             "SELECT 1 FROM t USING (a)",                             "SELECT 1 FROM t NOT x",
+                "SELECT 1 FROM t INDEXED i",          "SELECT 1 FROM t NOT INDEXED x",    "SELECT 1 FROM t WHERE",                                 "SELECT 1 FROM t WHERE 1 x",
+                "SELECT 1 FROM t GROUP a",            "SELECT 1 FROM t GROUP BY",         "SELECT 1 FROM t GROUP BY a DESC",                       "SELECT 1 FROM t HAVING 1 GROUP BY a",
+                "SELECT 1 FROM t ORDER BY a FIRST",   "SELECT 1 FROM t ORDER BY NULLS",   "SELECT 1 FROM t ORDER BY a NULLS",                      "SELECT 1 FROM t LIMIT 1 ORDER BY a",
+                "SELECT 1 LIMIT 1, 2 OFFSET 3",       "SELECT 1 LIMIT 1, 2, 3",           "SELECT 1 LIMIT ALL",                                    "SELECT 1 OFFSET 0 LIMIT 1",
+                "SELECT 1 ORDER BY 1 UNION SELECT 2", "SELECT 1 LIMIT 1 EXCEPT SELECT 2", "SELECT 1 ^ 2",                                          "SELECT 12ab FROM t",
+                "SELECT 1 EXCEPT ALL SELECT 2",       "SELECT 1 INTERSECT ALL SELECT 2",  "SELECT 1 UNION DISTINCT SELECT 2",                      "SELECT 1 UNION ALL ALL SELECT 2",
+                "SELECT 1 UNION (SELECT 2)",          "SELECT 1 UNION",                   "SELECT 1 UNION SELECT 2 ORDER BY 1 UNION ALL SELECT 3", "SELECT 1 UNION WITH x AS (SELECT 1) SELECT 2",
+                "SELECT 1 FROM t WHERE (1 ! 2)",      "SELECT 1 ) ^",                     "SELECT 1 THEN ^",                                       "SELECT 1, window \"b\" AS c",
                 "SELECT 'a",
             };
             var seen: Seen = .{};
@@ -278,8 +281,8 @@ test "sql_select: what azito does not read yet follows the grammar of sqlite3" {
                 "SELECT 1 FROM t, (SELECT 2)",                            "SELECT 1 FROM t JOIN t u ON (SELECT 1)",   "SELECT 1 FROM t LEFT JOIN json_each('[]')",
                 "SELECT 1 FROM (SELECT 2)",                               "SELECT 1 FROM ((VALUES (1)))",             "SELECT 1 FROM json_each('[]')",
                 "SELECT (SELECT 1)",                                      "SELECT 1 WHERE EXISTS (SELECT 1)",         "SELECT 1 FROM t WHERE a IN (SELECT 2)",
-                "WITH x AS (SELECT 1) SELECT 2",                          "SELECT 1 UNION SELECT 2",                  "SELECT 1 EXCEPT SELECT 2 ORDER BY 1",
-                "SELECT 1 INTERSECT SELECT 2",                            "SELECT 1 UNION ALL SELECT 2",              "SELECT count(*) OVER () FROM t",
+                "WITH x AS (SELECT 1) SELECT 2",                          "SELECT 1 UNION VALUES (2)",                "SELECT 1 EXCEPT SELECT (SELECT 2) ORDER BY 1",
+                "SELECT 1 INTERSECT SELECT 2 FROM (SELECT 2)",            "SELECT 1 UNION ALL VALUES (1), (2)",       "SELECT count(*) OVER () FROM t",
                 "SELECT count(*) OVER w FROM t WINDOW w AS (ORDER BY a)", "SELECT 1 FROM t WINDOW w AS (ORDER BY a)", "VALUES (1)",
             };
             var log: Io.Writer.Allocating = .init(arena);

@@ -84,9 +84,14 @@ pub const Sorter = struct {
 
     /// The columns of the next row, or null if there are no more. They are valid until `deinit`.
     pub fn next(self: *Sorter) ?[]const Value {
+        return (self.nextWhole() orelse return null)[self.rows.context.len..];
+    }
+
+    /// Like `next`, but with the keys before the columns.
+    pub fn nextWhole(self: *Sorter) ?[]const Value {
         if (self.returned == self.rows.count()) return null;
         defer self.returned += 1;
-        return self.rows.items[self.returned].values[self.rows.context.len..];
+        return self.rows.items[self.returned].values;
     }
 
     fn orderReversed(terms: []const Term, a: Row, b: Row) Order {

@@ -22,6 +22,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Budget = @import("evaluate.zig").Budget;
 const Column = @import("create_table.zig").Column;
+const CombinedRun = @import("compound.zig").Run;
 const Definition = @import("create_table.zig").Definition;
 const Entry = @import("schema.zig").Entry;
 const FaultStorage = @import("fault_storage.zig").FaultStorage;
@@ -43,6 +44,7 @@ const Rows = @import("query.zig").Rows;
 const Scan = @import("scan.zig").Scan;
 const schema_reader = @import("schema.zig");
 const Select = @import("sql_select.zig").Select;
+const SelectRows = @import("query.zig").SelectRows;
 const Storage = @import("storage.zig").Storage;
 const TableCursor = @import("cursor.zig").Cursor;
 const text = @import("text.zig");
@@ -412,7 +414,7 @@ pub const Statement = struct {
         // This does nothing once there is a cursor.
         defer self.database.release();
         // There can be more memory than the last time. If the schema has changed, `start` makes another plan anyway.
-        if (self.plan.lacks_memory and self.schema_count == self.database.schemas.items.len) {
+        if (self.plan.canImprove() and self.schema_count == self.database.schemas.items.len) {
             if (Plan.init(self.database.gpa, &self.select, self.database.currentEntries(), self.values)) |plan| {
                 self.plan.deinit();
                 self.plan = plan;
@@ -436,19 +438,30 @@ pub const Statement = struct {
             self.plan = plan;
             self.schema_count = database.schemas.items.len;
         }
-        const plan = self.plan.reordered orelse &self.plan;
-        var source: Scan = try .init(gpa, &plan.source, plan.keepsRows());
-        errdefer source.deinit();
-        for (plan.source.tables) |*from| source.addCursor((try database.choose(from.entry)).startCursor());
-        self.is_running = true;
         self.budget = .{ .gpa = gpa, .max = database.max_held };
-        return .{
-            .statement = self,
-            .owns_statement = false,
-            .plan = plan,
-            .source = source,
-            .memory = .init(&self.budget),
-        };
+        const row = try gpa.alloc(Value, self.plan.columns.len);
+        errdefer gpa.free(row);
+        const keeps_rows = if (self.plan.combination) |combination| combination.keepsRows() else false;
+        var first = try self.startSelect(&self.plan, keeps_rows);
+        errdefer first.deinit();
+        const combined: ?*CombinedRun = if (self.plan.combination) |combination| combined: {
+            const run: *CombinedRun = try .create(gpa, combination, &self.budget);
+            errdefer run.deinit();
+            for (combination.parts) |*part| run.addPart(try self.startSelect(&part.plan, keeps_rows));
+            run.join(&first);
+            break :combined run;
+        } else null;
+        self.is_running = true;
+        return .{ .statement = self, .owns_statement = false, .first = first, .combined = combined, .row = row };
+    }
+
+    /// Opens the cursors for one `SELECT`, which hold the lock. Nothing is read yet.
+    fn startSelect(self: *Statement, plan: *Plan, is_kept: bool) Database.QueryError!SelectRows {
+        const preferred = plan.preferred();
+        var source: Scan = try .init(self.database.gpa, &preferred.source, preferred.keepsRows() or is_kept);
+        errdefer source.deinit();
+        for (preferred.source.tables) |*from| source.addCursor((try self.database.choose(from.entry)).startCursor());
+        return .init(plan, source, &self.budget, is_kept);
     }
 
     fn freeValue(gpa: Allocator, value: record.Value) void {
