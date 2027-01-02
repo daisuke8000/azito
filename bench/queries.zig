@@ -8,7 +8,7 @@ const Engine = measurement.Engine;
 const Result = measurement.Result;
 const testing = std.testing;
 
-/// A statement on the table of the file to measure. Both engines run the same text.
+/// A statement on the tables of the file to measure. Both engines run the same text.
 pub const Query = enum {
     /// Read every column of every row.
     all,
@@ -20,6 +20,14 @@ pub const Query = enum {
     group,
     /// Look up one row by a random rowid.
     lookup,
+    /// Look up one row by a random value of a column with an index.
+    index_lookup,
+    /// Read the half of the rows that an index finds. The index does not have every column that is needed.
+    index_range,
+    /// Join two tables on a column with an index, which does not have every column that is needed.
+    index_join,
+    /// Join two tables on a column without an index.
+    plain_join,
 
     pub fn sql(self: Query) []const u8 {
         return switch (self) {
@@ -30,28 +38,46 @@ pub const Query = enum {
             // Without the `ORDER BY`, no order of the groups is promised.
             .group => "SELECT n % 100, count(*), sum(n) FROM t GROUP BY n % 100 ORDER BY n % 100",
             .lookup => "SELECT * FROM t WHERE id = ?1",
+            .index_lookup => "SELECT * FROM u WHERE a = ?1",
+            // One row for all, because the engines read the rows in different orders.
+            .index_range => std.fmt.comptimePrint("SELECT count(*), sum(b) FROM u WHERE a <= {d}", .{conditions.indexed_row_count / 2}),
+            // Without the product, a row that is joined with the wrong one would not change the answer.
+            .index_join => "SELECT count(*), sum(x.id * y.c) FROM u x JOIN u y ON y.a = x.b",
+            .plain_join => "SELECT count(*), sum(x.id * y.id) FROM u x JOIN u y ON y.c = x.b",
+        };
+    }
+
+    /// For a query that looks up one row by `?1`, the highest value to look up. Each one from 1 on has exactly one row.
+    /// null for a query without a variable.
+    pub fn highestKey(self: Query) ?i64 {
+        return switch (self) {
+            .lookup => conditions.row_count,
+            .index_lookup => conditions.indexed_row_count,
+            .all, .filter, .aggregate, .group, .index_range, .index_join, .plain_join => null,
         };
     }
 
     pub fn repeatCount(self: Query) usize {
         return switch (self) {
-            .all, .filter, .aggregate, .group => conditions.scan_count,
-            .lookup => conditions.lookup_count,
+            .all, .filter, .aggregate, .group, .index_range, .index_join, .plain_join => conditions.scan_count,
+            .lookup, .index_lookup => conditions.lookup_count,
         };
     }
 
-    /// How many rows of the table one repeat reads. The answer can have fewer.
+    /// How many rows of the table one repeat reads, or how many it joins. The answer can have fewer.
     pub fn rowsPerRepeat(self: Query) u64 {
         return switch (self) {
             .all, .filter, .aggregate, .group => conditions.row_count,
-            .lookup => 1,
+            .index_range => conditions.indexed_row_count / 2,
+            .index_join, .plain_join => conditions.indexed_row_count,
+            .lookup, .index_lookup => 1,
         };
     }
 };
 
 /// What an engine answers to a query, without any times. The child process passes it to the parent as JSON.
 pub const Answer = struct {
-    /// The number of rows in the answer. For `Query.lookup`, those of all lookups together.
+    /// The number of rows in the answer. For a lookup, those of all lookups together.
     rows: u64,
     /// `Digest.state` after every value of the answer.
     digest: u64,
@@ -61,7 +87,7 @@ pub const Pair = std.enums.EnumArray(Engine, Result);
 pub const Results = std.enums.EnumArray(Query, Pair);
 
 /// Measures every query with both engines. Before the first one is measured, the answers to all of them are compared,
-/// and if any differ, this fails without measuring.
+/// and if any differ, or if a lookup did not find its row, this fails without measuring.
 ///
 /// `runner` has the functions `answer(Engine, Query) !Answer`, `measure(Engine, Query) !Result`, and
 /// `explain(Query, azito: Answer, sqlite: Answer) void`, which tells the user what differs.
@@ -69,9 +95,12 @@ pub fn measureAll(runner: anytype) !Results {
     for (std.enums.values(Query)) |query| {
         const a: Answer = try runner.answer(.azito, query);
         const b: Answer = try runner.answer(.sqlite, query);
-        if (std.meta.eql(a, b)) continue;
-        runner.explain(query, a, b);
-        return error.DifferentAnswers;
+        if (!std.meta.eql(a, b)) {
+            runner.explain(query, a, b);
+            return error.DifferentAnswers;
+        }
+        // Two engines that find nothing agree too, but then there is nothing to measure.
+        if (query.highestKey() != null and a.rows != query.repeatCount()) return error.MissingRow;
     }
     var results: Results = undefined;
     for (std.enums.values(Query)) |query| {
@@ -91,6 +120,8 @@ const FakeRunner = struct {
     digest: u64 = 0,
     /// Whether the difference is there only while measuring.
     only_measured: bool = false,
+    /// A lookup of which neither engine finds one of the rows.
+    missing: ?Query = null,
     answered: usize = 0,
     measured: usize = 0,
     explained: ?Query = null,
@@ -101,7 +132,7 @@ const FakeRunner = struct {
         self.answered += 1;
         const differs = engine == .sqlite and self.wrong == query and !self.only_measured;
         return .{
-            .rows = 10 + if (differs) self.rows else 0,
+            .rows = query.repeatCount() - @intFromBool(self.missing == query) + if (differs) self.rows else 0,
             .digest = @as(u64, 20) + @backingInt(query) + if (differs) self.digest else 0,
         };
     }
@@ -130,12 +161,12 @@ test "bench: every query is measured with both engines after all answers were th
     var runner: FakeRunner = .{};
     const results = try measureAll(&runner);
     const query_count = std.enums.values(Query).len;
-    try testing.expectEqual(5, query_count);
+    try testing.expectEqual(9, query_count);
     try testing.expectEqual(2 * query_count, runner.answered);
     try testing.expectEqual(2 * query_count, runner.measured);
     try testing.expectEqual(null, runner.explained);
     try testing.expectEqual(1, results.get(.all).get(.azito).p50_ns);
-    try testing.expectEqual(10, results.get(.lookup).get(.sqlite).p50_ns);
+    try testing.expectEqual(18, results.get(.plain_join).get(.sqlite).p50_ns);
 }
 
 test "bench: nothing is measured if any answer differs" {
@@ -153,6 +184,16 @@ test "bench: nothing is measured if any answer differs" {
 }
 
 test "bench: an answer that differs only while measuring fails too" {
-    var runner: FakeRunner = .{ .wrong = .group, .digest = 1, .only_measured = true };
-    try testing.expectError(error.DifferentAnswers, measureAll(&runner));
+    for (std.enums.values(Query)) |wrong| {
+        var runner: FakeRunner = .{ .wrong = wrong, .digest = 1, .only_measured = true };
+        try testing.expectError(error.DifferentAnswers, measureAll(&runner));
+    }
+}
+
+test "bench: nothing is measured if both engines miss a row that is looked up" {
+    for ([_]Query{ .lookup, .index_lookup }) |missing| {
+        var runner: FakeRunner = .{ .missing = missing };
+        try testing.expectError(error.MissingRow, measureAll(&runner));
+        try testing.expectEqual(0, runner.measured);
+    }
 }

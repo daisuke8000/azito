@@ -23,7 +23,7 @@ pub fn run(gpa: Allocator, io: Io, source: measurement.LibrarySource, library: [
 
     const program = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(program);
-    const file: harness.TestFile = try .create(gpa, io);
+    const file: harness.TestFile = try .create(gpa, io, .only_t);
     defer file.delete(gpa, io);
 
     var results: report.Results = undefined;
@@ -78,7 +78,7 @@ fn measure(comptime Reader: type, io: Io, scene: Scene, path: [:0]const u8) !Res
     @memset(times, 1);
     const rowids = try gpa.alloc(i64, if (scene == .lookup) times.len else 0);
     defer gpa.free(rowids);
-    harness.fillRowids(rowids);
+    harness.fillKeys(rowids, conditions.row_count);
 
     var digest: Digest = .{};
     var rows: u64 = 0;
