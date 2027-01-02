@@ -72,3 +72,18 @@ $ azito query reserved-0.db "SELECT count(*) FROM empty HAVING count(*) = 0"
 0
 $ azito query reserved-0.db "SELECT group_concat(name), group_concat(DISTINCT name), group_concat(age, ' + ') FROM people"
 bob,Alice,carol,BOB	bob,Alice,carol	30 + 25
+$ azito query reserved-0.db "SELECT name FROM people UNION SELECT age FROM people"
+\N
+25
+30
+Alice
+bob
+carol
+$ azito query reserved-0.db "SELECT name, age FROM people UNION ALL SELECT 'all', count(*) FROM people ORDER BY age DESC LIMIT 3"
+bob	30
+carol	25
+all	4
+$ azito query reserved-0.db "SELECT age FROM people EXCEPT SELECT 30 UNION ALL SELECT 1.5"
+\N
+1.5
+25

@@ -19,6 +19,7 @@ test {
     _ = @import("arithmetic_tests.zig");
     _ = @import("check_tests.zig");
     _ = @import("compare_tests.zig");
+    _ = @import("compound_tests.zig");
     _ = @import("convert_tests.zig");
     _ = @import("cursor_tests.zig");
     _ = @import("data_gen_tests.zig");

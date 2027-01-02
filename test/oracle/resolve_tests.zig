@@ -309,6 +309,8 @@ fn reasonsOf(err: resolve.Error) []const []const u8 {
         error.MisusedAggregate => &.{ "misuse of aggregate function ", "aggregate functions are not allowed in the GROUP BY clause" },
         error.MisusedHaving => &.{"HAVING clause on a non-aggregate query"},
         error.OutOfRange => &.{ " ORDER BY term out of range - should be between 1 and ", " GROUP BY term out of range - should be between 1 and " },
+        error.ColumnCountMismatch => &.{" do not have the same number of result columns"},
+        error.UnmatchedOrderTerm => &.{" ORDER BY term does not match any column in the result set"},
         error.TooManyColumns => &.{ "too many columns in result set", "too many terms in ORDER BY clause", "too many terms in GROUP BY clause" },
         error.StatementTooLarge, error.Unsupported, error.OutOfMemory => &.{},
     };

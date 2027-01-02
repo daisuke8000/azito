@@ -30,6 +30,8 @@ pub const arithmetic = @import("arithmetic.zig");
 pub const check = @import("check.zig");
 /// Compares two values in the order of sqlite3.
 pub const compare = @import("compare.zig");
+/// Combines the rows of several `SELECT`s.
+pub const compound = @import("compound.zig");
 /// Converts values between types as sqlite3 does for columns and `CAST`.
 pub const convert = @import("convert.zig");
 /// Reads `CREATE INDEX` statements.
@@ -100,6 +102,7 @@ test {
     _ = @import("arithmetic.zig");
     _ = @import("check.zig");
     _ = @import("compare.zig");
+    _ = @import("compound.zig");
     _ = @import("conditions.zig");
     _ = @import("convert.zig");
     _ = @import("create_index.zig");

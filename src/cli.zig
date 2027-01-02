@@ -59,15 +59,17 @@ const help =
     \\  count, sum, total, avg, min, max and group_concat make one row from all the
     \\  rows, or one from each group of a GROUP BY. Several tables can be
     \\  joined with a comma, JOIN, CROSS JOIN, LEFT JOIN, RIGHT JOIN, FULL JOIN and
-    \\  NATURAL JOIN, with ON or USING. Joins in parentheses and subqueries are not
-    \\  supported yet. Neither are some other functions, the tables that dump cannot
-    \\  read, and files whose text is UTF-16.
+    \\  NATURAL JOIN, with ON or USING. UNION ALL, UNION, INTERSECT and EXCEPT
+    \\  combine the rows of several SELECTs. Joins in parentheses and subqueries are
+    \\  not supported yet. Neither are some other functions, the tables that dump
+    \\  cannot read, and files whose text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY keeps the rows in memory before the first one is printed,
     \\  unless it has the order of the rowids. DISTINCT keeps every different row in
-    \\  memory, and gives the first of those that are the same. GROUP BY keeps what
-    \\  is known of each group in memory.
+    \\  memory, and gives the first of those that are the same. UNION, INTERSECT and
+    \\  EXCEPT keep such rows too, and print the first one only when all are found.
+    \\  GROUP BY keeps what is known of each group in memory.
     \\
     \\escapes
     \\  Names and text are printed as UTF-8. A backslash is \\, a tab is \t, a line
@@ -458,6 +460,9 @@ fn explain(err: Error) []const u8 {
         error.StatementTooLong => "the SQL is longer than 1000000 bytes",
         error.StatementTooLarge => "the SQL is too large with every name of a column of the answer replaced by its expression",
         error.TooManyColumns => "the answer, the ORDER BY, or the GROUP BY has more than 2000 columns",
+        error.TooManySelects => "the SQL combines more than 500 SELECTs",
+        error.ColumnCountMismatch => "the SELECTs that are combined do not all have the same number of columns",
+        error.UnmatchedOrderTerm => "a term of the ORDER BY is not a column of any of the SELECTs that are combined",
         error.TooManyAggregates => "the SQL has too many aggregate functions",
         error.VariableOutOfRange => "the variables in the SQL can only have the numbers from 1 to 32766",
         error.NoSuchTable, error.UnknownTable => "no such table",

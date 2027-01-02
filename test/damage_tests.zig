@@ -883,13 +883,13 @@ const Target = struct {
 
 /// Words and signs that mean something in a statement.
 const sql_words = [_][]const u8{
-    "SELECT", "DISTINCT", "ALL",   "FROM",   "WHERE",  "GROUP BY", "HAVING", "ORDER BY", "LIMIT",         "OFFSET", "AS",                  "AND",   "OR",      "NOT",    "NULL", "IS",
-    "IN",     "BETWEEN",  "LIKE",  "GLOB",   "ESCAPE", "CASE",     "WHEN",   "THEN",     "ELSE",          "END",    "CAST",                "CAST(", "COLLATE", "nocase", "nope", "ISNULL",
-    "k",      "a",        "t1",    "rowid",  "z",      "*",        ",",      ".",        "(",             ")",      ";",                   "=",     "<",       "||",     "-",    "+",
-    "~",      "->",       "count", "count(", "max(",   "sum(",     "abs(",   "hex(",     "group_concat(", "0x1F",   "9223372036854775808", "1e999", "''",      "'",      "\"",   "x'00'",
-    "x'0",    "?",        "?2",    "?0",     ":a",     "@a",       "--",     "/*",       "*/",            "\x00",   "\xff",
+    "SELECT", "DISTINCT", "ALL",   "FROM",   "WHERE",     "GROUP BY",  "HAVING", "ORDER BY",      "LIMIT",         "OFFSET", "AS",                  "AND",   "OR",      "NOT",    "NULL", "IS",
+    "IN",     "BETWEEN",  "LIKE",  "GLOB",   "ESCAPE",    "CASE",      "WHEN",   "THEN",          "ELSE",          "END",    "CAST",                "CAST(", "COLLATE", "nocase", "nope", "ISNULL",
+    "k",      "a",        "t1",    "rowid",  "z",         "*",         ",",      ".",             "(",             ")",      ";",                   "=",     "<",       "||",     "-",    "+",
+    "~",      "->",       "count", "count(", "max(",      "sum(",      "abs(",   "hex(",          "group_concat(", "0x1F",   "9223372036854775808", "1e999", "''",      "'",      "\"",   "x'00'",
+    "x'0",    "?",        "?2",    "?0",     ":a",        "@a",        "--",     "/*",            "*/",            "\x00",   "\xff",
     "列",
-    "1",      "2",        "0",     "UNION",
+    "1",      "2",        "0",     "UNION",  "UNION ALL", "INTERSECT", "EXCEPT", "UNION SELECT ",
 };
 
 /// Damages `sound` one to four times, mostly once. `other` is a statement that parts can come from.
@@ -984,6 +984,11 @@ const fixed_statements = [_][]const u8{
     "SELECT x.a || y.b, y.k || 'x' FROM t1 x JOIN t1 y ON x.a || '' IS NOT y.b || 'x' WHERE x.b IS NOT 'x' || '' LIMIT 3",
     "SELECT x.a || y.b FROM t1 x CROSS JOIN t1 y WHERE x.rowid IN (1, '2' || '', 3) AND y.rowid < 4 ORDER BY y.a || x.a, 1",
     "SELECT abs(-9223372036854775808 + 0 * k) FROM t1",
+    "SELECT a || 'x', k FROM t1 UNION ALL SELECT k, b || ?1 FROM t1 LIMIT 9 OFFSET '1' || ''",
+    "SELECT a || 'x' AS z, k FROM t1 UNION ALL SELECT DISTINCT b || 'y', max(k) FROM t1 GROUP BY b ORDER BY z DESC, k LIMIT 5 OFFSET 2",
+    "SELECT a || '', b FROM t1 UNION SELECT b, a || '' FROM t1 INTERSECT SELECT a || '', b FROM t1 EXCEPT SELECT b, k FROM t1 UNION ALL SELECT 'z' || a, 1 FROM t1 ORDER BY b",
+    "SELECT x.a || y.b FROM t1 x JOIN t1 y ON x.k = y.a UNION SELECT 1 EXCEPT SELECT 2 COLLATE nope ORDER BY 1 COLLATE nocase",
+    "SELECT 1, 2 UNION SELECT a FROM t1",
     "SELECT nope(a), \"no\"\"pe\" FROM t1",
     "SELECT a FROM t1 WHERE 'open",
     "SELECT 1 + x'00', 'it''s', [a b], ? FROM t1 GROUP",
@@ -1249,6 +1254,15 @@ fn runLongStatements() !void {
         .{ 50_000, error.TooManyColumns, "SELECT name FROM people ORDER BY ", "1,", "1", "", "" },
         .{ 1_999, null, "SELECT name FROM people GROUP BY ", "1,", "1", "", "" },
         .{ 50_000, error.TooManyColumns, "SELECT name FROM people GROUP BY ", "1,", "1", "", "" },
+        // Many `SELECT`s, and many columns or terms in each of them.
+        .{ 499, null, "", "SELECT name, 'x' FROM people UNION ALL ", "SELECT 1, 2", "", "" },
+        .{ 499, null, "", "SELECT name, 'x' FROM people UNION ", "SELECT 1, 2", "", " ORDER BY 1 LIMIT 5" },
+        .{ 499, null, "", "SELECT x.* FROM people x, people y WHERE x.rowid = y.rowid EXCEPT ", "SELECT * FROM people", "", "" },
+        .{ 500, error.TooManySelects, "", "SELECT 1 INTERSECT ", "SELECT 1", "", "" },
+        .{ 20_000, error.TooManySelects, "", "SELECT 1 UNION ", "SELECT 1", "", "" },
+        .{ 1_999, null, "SELECT name FROM people UNION ALL SELECT age FROM people ORDER BY ", "age,", "age", "", " LIMIT 3" },
+        .{ 1_999, null, "SELECT name FROM people UNION SELECT age FROM people ORDER BY ", "age,", "age", "", "" },
+        .{ 50_000, error.TooManyColumns, "SELECT name FROM people UNION SELECT age FROM people ORDER BY ", "1,", "1", "", "" },
         // One long token, and tokens that make no tree.
         .{ max_len - 9, null, "SELECT '", "a", "", "", "'" },
         .{ max_len - 8, error.StatementTooLong, "SELECT '", "a", "", "", "'" },
@@ -1269,6 +1283,12 @@ fn runLongStatements() !void {
         _ = arena_state.reset(.free_all);
         try bounded.expect(expected, try nested(arena_state.allocator(), head, before, count, middle, after, tail));
     }
+
+    // A `*` is short, but it stands for three columns in every `SELECT`.
+    _ = arena_state.reset(.free_all);
+    const wide = try nested(arena_state.allocator(), "SELECT ", "*,", 199, "*", "", " FROM people");
+    const more = try std.mem.concat(arena_state.allocator(), u8, &.{ wide, " UNION ALL " });
+    try bounded.expect(null, try nested(arena_state.allocator(), "", more, 499, wide, "", ""));
 
     // Many names of variables, each of them many times.
     _ = arena_state.reset(.free_all);
