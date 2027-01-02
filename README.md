@@ -36,7 +36,8 @@ carol	1	25
   - [x] Several tables with `,`, `JOIN`, `CROSS JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, and `NATURAL JOIN`, with `ON` and `USING`
   - [ ] Joins in parentheses
   - [x] `UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT`
-  - [ ] Subqueries and `WITH`
+  - [x] A `SELECT` in a `FROM`
+  - [ ] Subqueries anywhere else, and `WITH`
   - [ ] Window, date, JSON, and most math functions
   - [ ] Other functions, such as `printf`, `iif`, and `random`
   - [ ] Views
@@ -94,6 +95,8 @@ while (try rows.next()) |row| {
 ```
 
 `UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT` combine the rows of up to 500 `SELECT`s, from left to right. With only `UNION ALL` and no `ORDER BY`, each row is given as soon as it is found. Otherwise, the rows are compared and sorted in memory before the first one is given.
+
+A `SELECT` in parentheses can stand in the `FROM` like a table, as in `SELECT max(n) FROM (SELECT count(*) AS n FROM people GROUP BY age)`. A column that nobody uses is not computed. Its rows are kept in memory only if they are needed more than once in a join.
 
 A value can be `NULL`, or of another type than its column, so check it where that can happen.
 

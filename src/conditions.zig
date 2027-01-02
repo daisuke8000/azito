@@ -6,6 +6,8 @@
 //! table match. A `LEFT JOIN` has one row of NULLs in the place of its table if none does. A `RIGHT JOIN` gives each row of its table that never
 //! matched with NULLs in the place of all tables before it, and a `FULL JOIN` does both. All other conditions decide whether there is a row at all.
 //!
+//! The `WHERE` of a `SELECT` in the `FROM` whose tables take its place comes before the one of the statement. On the right side of a `LEFT JOIN`, it belongs to that join.
+//!
 //! If another condition cannot be true for that row of NULLs, as in `a LEFT JOIN b ON a.k = b.k WHERE b.id = 1`, sqlite3 takes the
 //! `LEFT JOIN` for an ordinary one. The rows are the same. But then the rowids in the `WHERE` can be looked for, and the order in which the
 //! conditions are computed is another one, which shows if one is refused. In the same way, if the `WHERE` cannot be true for the NULLs of a table,
@@ -53,6 +55,7 @@ pub const Conditions = struct {
     pub fn init(arena: Allocator, query: *const resolve.Query) Allocator.Error!Conditions {
         const joins = try arena.alloc(Outer, query.tables.len);
         var self: Conditions = .{ .joins = joins, .last_right = null };
+        for (query.inner_wheres) |where| try self.add(arena, where);
         if (query.where) |*where| try self.add(arena, where);
         // Every `ON` is in this list once.
         var ons = query.ons;
@@ -66,6 +69,11 @@ pub const Conditions = struct {
                 .full => .{ .is_left = true, .is_right = true },
             };
             const on: Condition.On = .{ .table = i, .is_outer = join.is_left or join.is_right };
+            for (table.inner_where) |where| {
+                var parts: std.ArrayList(*const Expression) = .empty;
+                try resolve.splitOn(arena, where, &parts, &parts);
+                for (parts.items) |part| try self.list.append(arena, .{ .expression = part, .on = on });
+            }
             switch (table.condition) {
                 .none => {},
                 .on => {
@@ -184,6 +192,7 @@ fn isNullWith(expression: *const Expression, table: usize) bool {
             .column => |column| column.table == table,
             .rowid => |index| index == table,
             .merged, .boolean => false,
+            .derived => |derived| (if (derived.presence) |*presence| presence.table == table else false) or isNullWith(derived.expression, table),
             .alias => unreachable, // `inner` is what it stands for.
         },
         .unary => |*unary| return switch (unary.operator) {

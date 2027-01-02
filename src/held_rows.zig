@@ -176,9 +176,9 @@ pub const HeldRows = struct {
         next: ?usize = null,
     };
 
-    /// Where a row is in the file.
+    /// Where a row is found again.
     pub const Place = struct {
-        /// 0 if the table has no rowids.
+        /// 0 if the table has no rowids. For a `SELECT` in the `FROM`, the number of the row, counting from 0.
         rowid: i64,
         /// The place of the row in a `WITHOUT ROWID` table, or of the item that stands for the row. null if the rowid finds it.
         item: ?ItemPlace,
@@ -237,9 +237,20 @@ pub const HeldRows = struct {
         std.debug.assert(self.state == .filling);
         if (!self.plan.canMatch(key)) return;
         const values = try valuesInPage(scratch, content, stored, self.plan.value_count);
+        try self.addOrGiveUp(key, .{ .number = number, .place = place, .values = values });
+    }
+
+    /// Like `add` for a row that is found again by its place.
+    pub fn addPlace(self: *HeldRows, key: []const Value, number: usize, place: Place) Allocator.Error!void {
+        std.debug.assert(self.state == .filling);
+        if (!self.plan.canMatch(key)) return;
+        try self.addOrGiveUp(key, .{ .number = number, .place = place, .values = null });
+    }
+
+    fn addOrGiveUp(self: *HeldRows, key: []const Value, row: Row) Allocator.Error!void {
         // What failed before this was not for a lack of room.
         self.budget.is_full = false;
-        self.addRow(key, .{ .number = number, .place = place, .values = values }) catch |err| switch (self.budget.explain(err)) {
+        self.addRow(key, row) catch |err| switch (self.budget.explain(err)) {
             error.TooBig => self.giveUp(),
             error.OutOfMemory => |e| return e,
         };

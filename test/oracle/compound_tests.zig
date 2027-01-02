@@ -18,7 +18,8 @@ const collect = query_tests.collect;
 const compare = query_tests.compare;
 const create = query_tests.create;
 
-const combined_tables =
+/// Equal values that look different, and columns of every affinity.
+pub const combined_tables =
     \\CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, s TEXT, c TEXT COLLATE NOCASE, r REAL, v);
     \\INSERT INTO t VALUES (1,5,'5','Ab',1.0,5),(2,NULL,NULL,NULL,NULL,NULL),(3,'abc','abc','AB',1.5,'5'),(4,7,'05','b',9007199254740992.0,5.0),(5,5,'5.0','ab',2,x'35'),(6,9007199254740993,'7','B',-0.0,9007199254740993);
     \\CREATE INDEX t_n ON t(n);

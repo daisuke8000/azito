@@ -103,6 +103,7 @@ test {
     _ = @import("check.zig");
     _ = @import("compare.zig");
     _ = @import("compound.zig");
+    _ = @import("subquery.zig");
     _ = @import("conditions.zig");
     _ = @import("convert.zig");
     _ = @import("create_index.zig");

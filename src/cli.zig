@@ -60,9 +60,10 @@ const help =
     \\  rows, or one from each group of a GROUP BY. Several tables can be
     \\  joined with a comma, JOIN, CROSS JOIN, LEFT JOIN, RIGHT JOIN, FULL JOIN and
     \\  NATURAL JOIN, with ON or USING. UNION ALL, UNION, INTERSECT and EXCEPT
-    \\  combine the rows of several SELECTs. Joins in parentheses and subqueries are
-    \\  not supported yet. Neither are some other functions, the tables that dump
-    \\  cannot read, and files whose text is UTF-16.
+    \\  combine the rows of several SELECTs. A SELECT in parentheses can stand in the
+    \\  FROM like a table. Joins in parentheses and subqueries anywhere else are not
+    \\  supported yet. Neither are some other functions, the tables that dump cannot
+    \\  read, and files whose text is UTF-16.
     \\  A variable, such as ?1 or :name, is NULL.
     \\  If a value cannot be computed, the rows before it are printed and the command
     \\  fails. ORDER BY keeps the rows in memory before the first one is printed,

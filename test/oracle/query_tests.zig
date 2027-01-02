@@ -370,7 +370,7 @@ test "query: statements that sqlite3 answers but azito does not are unsupported"
             const sources = [_][]const u8{
                 "SELECT json_group_array(s) FROM t GROUP BY s", "SELECT count(*) FROM t HAVING json_group_array(s)", "SELECT json_group_array(s) FROM t",    "SELECT 1 ORDER BY string_agg(1, 2)",
                 "SELECT 1 FROM t FULL JOIN computed ON 1",      "SELECT 1 FROM t, computed",                         "SELECT 1 FROM t RIGHT JOIN seen ON 1", "SELECT 1 FROM t NATURAL FULL JOIN computed",
-                "SELECT (SELECT 1)",                            "SELECT 1 FROM (SELECT 2)",                          "SELECT 1 UNION VALUES (2)",            "SELECT 1 WHERE EXISTS (SELECT 1)",
+                "SELECT (SELECT 1)",                            "SELECT 1 FROM (VALUES (2))",                        "SELECT 1 UNION VALUES (2)",            "SELECT 1 WHERE EXISTS (SELECT 1)",
                 "SELECT 1 FROM seen",                           "SELECT a FROM computed",                            "SELECT 1 FROM sqlite_schema",          "SELECT 1 FROM t INDEXED BY t_s WHERE s = 'one'",
                 "SELECT count(*) OVER () FROM t",               "SELECT count(DISTINCT s) FILTER (WHERE s) FROM t",  "SELECT a FROM computed GROUP BY a",    "SELECT count(s ORDER BY s) FROM t",
             };

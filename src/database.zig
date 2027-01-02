@@ -44,7 +44,10 @@ const Rows = @import("query.zig").Rows;
 const Scan = @import("scan.zig").Scan;
 const schema_reader = @import("schema.zig");
 const Select = @import("sql_select.zig").Select;
+const PlanRows = @import("query.zig").PlanRows;
 const SelectRows = @import("query.zig").SelectRows;
+const Subquery = @import("subquery.zig").Subquery;
+const SubqueryRun = @import("subquery.zig").Run;
 const Storage = @import("storage.zig").Storage;
 const TableCursor = @import("cursor.zig").Cursor;
 const text = @import("text.zig");
@@ -441,27 +444,60 @@ pub const Statement = struct {
         self.budget = .{ .gpa = gpa, .max = database.max_held };
         const row = try gpa.alloc(Value, self.plan.columns.len);
         errdefer gpa.free(row);
-        const keeps_rows = if (self.plan.combination) |combination| combination.keepsRows() else false;
-        var first = try self.startSelect(&self.plan, keeps_rows);
-        errdefer first.deinit();
-        const combined: ?*CombinedRun = if (self.plan.combination) |combination| combined: {
-            const run: *CombinedRun = try .create(gpa, combination, &self.budget);
-            errdefer run.deinit();
-            for (combination.parts) |*part| run.addPart(try self.startSelect(&part.plan, keeps_rows));
-            run.join(&first);
-            break :combined run;
-        } else null;
+        const all = try self.startAll();
         self.is_running = true;
-        return .{ .statement = self, .owns_statement = false, .first = first, .combined = combined, .row = row };
+        return .{ .statement = self, .owns_statement = false, .all = all, .row = row };
     }
 
-    /// Opens the cursors for one `SELECT`, which hold the lock. Nothing is read yet.
-    fn startSelect(self: *Statement, plan: *Plan, is_kept: bool) Database.QueryError!SelectRows {
+    /// What gives the rows of each `SELECT` in a `FROM`, by `Subquery.index`. null for one that is not read, or that the one around it has taken already.
+    const InnerRuns = []?*SubqueryRun;
+
+    /// Opens the cursors of the whole statement, which hold the lock. Nothing is read yet.
+    fn startAll(self: *Statement) Database.QueryError!PlanRows {
+        const gpa = self.database.gpa;
+        const inner: []const *Subquery = if (self.plan.subqueries) |all| all.list.items else &.{};
+        const runs = try gpa.alloc(?*SubqueryRun, inner.len);
+        defer gpa.free(runs);
+        @memset(runs, null);
+        errdefer for (runs) |run| if (run) |one| one.deinit();
+        // Each one comes after those inside of it, so this does not have to call itself.
+        for (inner, runs) |one, *run| if (one.plan) |plan| {
+            var rows = try self.startPlan(plan, runs, true);
+            errdefer rows.deinit();
+            run.* = try .create(gpa, one, rows, &self.budget);
+        };
+        return self.startPlan(&self.plan, runs, false);
+    }
+
+    /// `is_inner` tells whether `plan` is that of a `SELECT` in a `FROM`.
+    fn startPlan(self: *Statement, plan: *Plan, runs: InnerRuns, is_inner: bool) Database.QueryError!PlanRows {
+        const keeps_rows = if (plan.combination) |combination| combination.keepsRows() else false;
+        var all: PlanRows = .{ .first = try self.startSelect(plan, runs, keeps_rows, is_inner), .combined = null };
+        errdefer all.deinit();
+        if (plan.combination) |combination| {
+            const run: *CombinedRun = try .create(self.database.gpa, combination, &self.budget, is_inner);
+            all.combined = run;
+            for (combination.parts) |*part| run.addPart(try self.startSelect(&part.plan, runs, keeps_rows, is_inner));
+            run.join(&all.first);
+        }
+        return all;
+    }
+
+    fn startSelect(self: *Statement, plan: *Plan, runs: InnerRuns, is_kept: bool, is_inner: bool) Database.QueryError!SelectRows {
         const preferred = plan.preferred();
         var source: Scan = try .init(self.database.gpa, &preferred.source, preferred.keepsRows() or is_kept);
         errdefer source.deinit();
-        for (preferred.source.tables) |*from| source.addCursor((try self.database.choose(from.entry)).startCursor());
-        return .init(plan, source, &self.budget, is_kept);
+        for (preferred.source.tables) |*from| {
+            const inner = from.subquery orelse {
+                source.addOrigin(.{ .cursor = (try self.database.choose(from.entry)).startCursor() });
+                continue;
+            };
+            source.addOrigin(.{ .subquery = runs[inner.index].? });
+            runs[inner.index] = null;
+        }
+        var rows: SelectRows = .init(plan, source, &self.budget, is_kept);
+        rows.is_inner = is_inner;
+        return rows;
     }
 
     fn freeValue(gpa: Allocator, value: record.Value) void {

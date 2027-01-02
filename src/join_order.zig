@@ -77,7 +77,8 @@ fn dependsOnRows(expression: *const Resolved) bool {
     const inner = resolve.withoutAlias(expression);
     switch (inner.*) {
         .call, .match => return true,
-        .null, .number, .text, .blob, .name, .variable => return false,
+        .name => |*reference| return reference.* == .derived and dependsOnRows(reference.derived.expression),
+        .null, .number, .text, .blob, .variable => return false,
         .unary => |*unary| return dependsOnRows(unary.operand),
         .binary => |*binary| return dependsOnRows(binary.left) or dependsOnRows(binary.right),
         .between => |*between| return dependsOnRows(between.value) or dependsOnRows(between.lower) or dependsOnRows(between.upper),

@@ -54,6 +54,11 @@
 //! decides which rows are the same. If rows are left out because they are the same as others, a term with a collation of its own leaves the order open, because that can depend on which one is given.
 //! Then there is no `LIMIT`.
 //!
+//! `generateSubqueries` makes statements with a `SELECT` in the `FROM`, which can have others in its own. Each one reads one to three tables or `SELECT`s, and can have a `DISTINCT`, groups, conditions, an order with a
+//! `LIMIT`, or operators. They are compared without the order of the rows, and like the combined ones without the differences between equal values. But a column that takes one value for several equal ones, as with a
+//! `DISTINCT`, could give different answers in an expression. So outside of its `SELECT`, it is only given, compared with a constant, or grouped. `SubqueryColumn.is_open` marks it. A `LIMIT` comes after an order by all columns.
+//! Only a column of the result is ever refused for the values of a row, and only in a `SELECT` on one table, without a join outside of it. Anywhere else, it depends on the order of the tables and the conditions whether it is computed.
+//!
 //! sqlite3 does not look up the collation of a comparison that it uses to look for a rowid, as in `rowid BETWEEN 1 COLLATE nope AND 5`. So a
 //! condition with a collation that does not exist has a `+` before it. It also leaves out a `LEFT JOIN` whose table is not used and adds no rows,
 //! together with the mistakes in its `ON`, and it can take a `FULL JOIN` for a `LEFT JOIN`. So if there is a mistake in the `ON` of an outer join, a
@@ -88,6 +93,9 @@ pub const join_count = 60;
 
 /// How many statements that combine several `SELECT`s each seed has.
 pub const compound_count = 60;
+
+/// How many statements with `SELECT`s in a `FROM` each seed has.
+pub const subquery_count = 60;
 
 pub const Query = struct {
     /// Has no `;` at the end.
@@ -191,6 +199,42 @@ pub fn generateCompounds(arena: Allocator, seed: u64) !Script {
 
     const queries = try arena.alloc(Query, compound_count);
     for (queries) |*query| query.* = try builder.compound(&tables);
+    return .{ .setup = setup.written(), .queries = queries };
+}
+
+/// Like `generate`, but each statement has a `SELECT` in its `FROM`.
+pub fn generateSubqueries(arena: Allocator, seed: u64) !Script {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var builder: Builder = .{
+        .arena = arena,
+        .random = prng.random(),
+        .expressions = .{ .arena = arena, .random = prng.random() },
+    };
+    var setup: Io.Writer.Allocating = .init(arena);
+    const out = &setup.writer;
+    try out.writeAll(
+        \\BEGIN;
+        \\CREATE TABLE t1(id INTEGER PRIMARY KEY, n INT, s TEXT, c TEXT COLLATE nocase, r REAL, v);
+        \\CREATE TABLE t2(id INTEGER PRIMARY KEY, n INT, s TEXT);
+        \\CREATE TABLE t3(n INT, s TEXT, v, PRIMARY KEY(s, n)) WITHOUT ROWID;
+        \\
+    );
+    if (builder.chance(2, 3)) try out.writeAll("CREATE INDEX t1_n ON t1(n);\nCREATE INDEX t2_s ON t2(s, n);\n");
+    for (Subqueries.tables) |table_of_rows| for (0..2 + builder.below(5)) |_| {
+        try out.print("INSERT OR IGNORE INTO {s} VALUES (", .{table_of_rows.name});
+        for (table_of_rows.columns, 0..) |column, i| {
+            const is_key = table_of_rows.columns.len == 3 and std.mem.eql(u8, table_of_rows.name, "t3") and i < 2;
+            const value = if (std.mem.eql(u8, column, "id")) try builder.format("{d}", .{1 + builder.below(9)}) else if (is_key) builder.pick(&.{ "1", "2", "'a'", "'B'" }) else builder.pick(&Subqueries.constants);
+            try out.print("{s}{s}", .{ if (i == 0) "" else ", ", value });
+        }
+        try out.writeAll(");\n");
+    };
+    try out.writeAll("COMMIT;\n");
+    const queries = try arena.alloc(Query, subquery_count);
+    for (queries) |*query| {
+        var maker: Subqueries = .{ .builder = &builder };
+        query.* = try maker.query();
+    }
     return .{ .setup = setup.written(), .queries = queries };
 }
 
@@ -1812,6 +1856,312 @@ test "query_gen: a seed always makes the same joins, and they have two or three 
     var counts: [2]usize = @splat(0);
     for (first.queries) |query| counts[query.table_count - 2] += 1;
     for (counts) |count| try testing.expect(count > join_count / 5);
+}
+
+/// A column that the `SELECT` around it can use.
+const SubqueryColumn = struct {
+    /// With the name of its table, if it has one.
+    written: []const u8,
+    /// The name that it has outside of its `SELECT`, with quotes if it needs them.
+    name: []const u8,
+    /// Whether the value can be one of several that are equal but look different.
+    is_open: bool,
+};
+
+/// Makes one statement of `generateSubqueries`.
+const Subqueries = struct {
+    builder: *Builder,
+    /// How many items of a `FROM` there are, so that each has its own name.
+    source_count: usize = 0,
+    /// How deep `SELECT`s can be in the outermost one.
+    depth: usize = 0,
+    /// What is wrong with the statement.
+    flaw: Flaw = .none,
+    /// Whether there was a place for `flaw`.
+    has_flaw: bool = false,
+
+    const Flaw = enum {
+        none,
+        /// A column that cannot be computed. If nobody needs it, the statement can still have an answer.
+        computed,
+        name,
+        beside,
+        rowid,
+        count,
+        term,
+        limit,
+        function,
+    };
+    const Made = struct { sql: []const u8, columns: []const SubqueryColumn };
+
+    const tables = [_]struct { name: []const u8, columns: []const []const u8 }{
+        .{ .name = "t1", .columns = &.{ "id", "n", "s", "c", "r", "v" } },
+        .{ .name = "t2", .columns = &.{ "id", "n", "s" } },
+        .{ .name = "t3", .columns = &.{ "n", "s", "v" } },
+    };
+    const constants = [_][]const u8{ "1", "2", "5", "'5'", "'1'", "'a'", "'A'", "'B'", "NULL", "1.5", "2.0", "x'35'", "0", "3" };
+
+    fn query(self: *Subqueries) !Query {
+        const b = self.builder;
+        if (b.chance(1, 4)) self.flaw = b.random.enumValue(Flaw);
+        while (true) {
+            self.has_flaw = false;
+            self.source_count = 0;
+            self.depth = 1 + b.below(3);
+            const made = if (self.flaw == .computed) try self.uncomputed() else try self.select(self.depth, null);
+            const is_right = std.mem.find(u8, made.sql, "(SELECT ") != null and made.sql.len < 2000;
+            if (is_right and (self.flaw == .none or self.has_flaw)) return .{ .sql = made.sql, .column_count = made.columns.len, .is_combined = true };
+        }
+    }
+
+    /// `SELECT`s on one table in each other, with a column that is refused for each row.
+    fn uncomputed(self: *Subqueries) !Made {
+        const b = self.builder;
+        self.has_flaw = true;
+        const values = try b.format("abs(-9223372036854775808 + 0 * length({s})) AS e, {s} AS o", .{ b.pick(&.{ "s", "s", "n" }), b.pick(&.{ "n", "s", "+n" }) });
+        const inner = switch (b.below(6)) {
+            0 => try b.format("SELECT DISTINCT {s} FROM t2", .{values}),
+            1 => try b.format("SELECT {s} FROM t2 UNION ALL SELECT n, s FROM t3", .{values}),
+            2 => try b.format("SELECT {s} FROM t2 UNION SELECT n, s FROM t3", .{values}),
+            3 => try b.format("SELECT {s} FROM t2 LIMIT 9", .{values}),
+            4 => try b.format("SELECT * FROM (SELECT {s} FROM t2)", .{values}),
+            else => try b.format("SELECT {s} FROM t2", .{values}),
+        };
+        const columns = b.pick(&.{ "o", "o", "count(*)", "e", "*", "max(o)" });
+        const limited = if (b.chance(1, 2)) try b.format(" WHERE o {s} {s}", .{ b.pick(&.{ "=", "<", "IS NOT" }), b.pick(&constants) }) else "";
+        const given = try b.arena.alloc(SubqueryColumn, if (std.mem.eql(u8, columns, "*")) 2 else 1);
+        return .{ .sql = try b.format("SELECT {s} FROM ({s}){s}", .{ columns, inner, limited }), .columns = given };
+    }
+
+    /// Whether the flaw should be here. It is in one place only.
+    fn hasHere(self: *Subqueries, flaw: Flaw) bool {
+        if (self.flaw != flaw or self.has_flaw or !self.builder.chance(1, 2)) return false;
+        self.has_flaw = true;
+        return true;
+    }
+
+    /// `wanted` is how many columns it has. null if that does not matter.
+    fn select(self: *Subqueries, depth: usize, wanted: ?usize) anyerror!Made {
+        const b = self.builder;
+        const count: usize = if (b.chance(1, 4)) 2 + b.below(2) else 1;
+        var sql: Io.Writer.Allocating = .init(b.arena);
+        const out = &sql.writer;
+        const first = try self.alone(depth, wanted);
+        try out.writeAll(first.sql);
+        const columns = try b.arena.dupe(SubqueryColumn, first.columns);
+        for (1..count) |_| {
+            const operator = b.pick(&.{ " UNION ALL ", " UNION ALL ", " UNION ", " INTERSECT ", " EXCEPT " });
+            const other = try self.alone(depth, columns.len + @intFromBool(self.hasHere(.count)));
+            try out.print("{s}{s}", .{ operator, other.sql });
+            const is_all = std.mem.eql(u8, operator, " UNION ALL ");
+            for (columns, 0..) |*column, i| column.is_open = column.is_open or !is_all or other.columns[i].is_open;
+        }
+        const has_term = self.hasHere(.term);
+        if (has_term or b.chance(1, 6)) {
+            try out.writeAll(" ORDER BY ");
+            for (columns, 1..) |*column, i| {
+                try out.print("{s}{d}{s}", .{ if (i == 1) "" else ", ", i, b.pick(&.{ "", " DESC" }) });
+                column.is_open = true;
+            }
+            if (has_term) try out.writeAll(b.pick(&.{ ", 99", ", nope(1)", ", 0" }));
+            // Inside, it depends on the order of the tables whether it is computed at all.
+            const has_limit = depth == self.depth and self.hasHere(.limit);
+            if (has_limit or b.chance(1, 2)) try out.print(" LIMIT {s}", .{if (has_limit) "'x'" else b.pick(&.{ "0", "1", "2", "3", "7", "2 OFFSET 1", "3 OFFSET 2", "-1 OFFSET 1" })});
+        }
+        return .{ .sql = sql.written(), .columns = columns };
+    }
+
+    /// One `SELECT` without an operator.
+    fn alone(self: *Subqueries, depth: usize, wanted: ?usize) !Made {
+        const b = self.builder;
+        var sources: std.ArrayList(SubqueryColumn) = .empty;
+        var from: Io.Writer.Allocating = .init(b.arena);
+        const source_count: usize = if (b.chance(1, 12)) 0 else if (b.chance(1, 2)) 1 else 2 + b.below(2);
+        var has_shared = false;
+        for (0..source_count) |i| has_shared = try self.source(&from.writer, if (i == 0 or b.chance(1, 2)) depth else 0, i == 0, &sources) or has_shared;
+
+        var end: Io.Writer.Allocating = .init(b.arena);
+        if (source_count > 0) try end.writer.print(" FROM {s}", .{from.written()});
+        if (b.chance(1, 4)) try end.writer.print(" WHERE {s}", .{try self.condition(sources.items)});
+        var columns: std.ArrayList(SubqueryColumn) = .empty;
+        var sql: Io.Writer.Allocating = .init(b.arena);
+        try sql.writer.writeAll("SELECT ");
+        if (source_count > 0 and b.chance(1, 7)) {
+            try self.groupedColumns(&sql.writer, &end.writer, sources.items, wanted orelse 1 + b.below(3), &columns);
+            return .{ .sql = try std.mem.concat(b.arena, u8, &.{ sql.written(), end.written() }), .columns = columns.items };
+        }
+        const is_distinct = b.chance(1, 8);
+        if (is_distinct) try sql.writer.writeAll("DISTINCT ");
+        // A name that does not exist is not one of those that a `*` gives.
+        if (source_count > 0 and !has_shared and wanted == null and b.chance(1, 4) and haveOwnNames(sources.items) and self.flaw != .name and self.flaw != .rowid) {
+            try sql.writer.writeAll("*");
+            try columns.appendSlice(b.arena, sources.items);
+        } else for (0..wanted orelse 1 + b.below(3)) |i| {
+            const column = try self.resultColumn(sources.items, i, columns.items);
+            try sql.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", column.written });
+            try columns.append(b.arena, column);
+        }
+        if (is_distinct) for (columns.items) |*column| {
+            column.is_open = true;
+        };
+        return .{ .sql = try std.mem.concat(b.arena, u8, &.{ sql.written(), end.written() }), .columns = columns.items };
+    }
+
+    /// Adds an item to the `FROM`, and its columns to `columns`. Returns whether it shares a column with one before.
+    fn source(self: *Subqueries, out: *Io.Writer, depth: usize, is_first: bool, columns: *std.ArrayList(SubqueryColumn)) !bool {
+        const b = self.builder;
+        const alias = try b.format("q{d}", .{self.source_count});
+        self.source_count += 1;
+        const join = if (is_first) "" else b.pick(&.{ " JOIN ", " JOIN ", ", ", " CROSS JOIN ", " LEFT JOIN ", " LEFT JOIN ", " RIGHT JOIN ", " FULL JOIN " });
+        const before = columns.items.len;
+        if (depth == 0 or b.chance(1, 4)) {
+            const table = &tables[b.below(tables.len)];
+            try out.print("{s}{s} AS {s}", .{ join, table.name, alias });
+            for (table.columns) |name| try columns.append(b.arena, .{ .written = try b.format("{s}.{s}", .{ alias, name }), .name = name, .is_open = false });
+        } else {
+            const inner = if (self.hasHere(.beside) and !is_first) Made{ .sql = try b.format("SELECT {s} AS z", .{columns.items[0].written}), .columns = &.{.{ .written = "", .name = "z", .is_open = false }} } else try self.select(depth - 1, null);
+            try out.print("{s}({s}) AS {s}", .{ join, inner.sql, alias });
+            for (inner.columns) |*column| try columns.append(b.arena, .{ .written = try b.format("{s}.{s}", .{ alias, column.name }), .name = column.name, .is_open = column.is_open });
+            // A `SELECT` around this one sees only what is after the last dot.
+            if (self.hasHere(.name)) columns.items[before] = .{ .written = b.pick(&.{ "q99.n", "main.q0.n" }), .name = "n", .is_open = false };
+            if (self.hasHere(.rowid)) columns.items[before] = .{ .written = try b.format("{s}.rowid", .{alias}), .name = "rowid", .is_open = false };
+        }
+        if (is_first) return false;
+        const added = columns.items[before..];
+        if (b.chance(1, 4)) for (added) |*column| {
+            if (countNamed(columns.items[0..before], column.name) != 1 or countNamed(added, column.name) != 1) continue;
+            const other = for (columns.items[0..before]) |*one| {
+                if (std.mem.eql(u8, one.name, column.name)) break one;
+            } else unreachable;
+            if (other.is_open or column.is_open) continue;
+            try out.print(" USING ({s})", .{column.name});
+            return true;
+        };
+        const left = self.closed(columns.items[0..before]);
+        const right = self.closed(added);
+        if (left != null and right != null) {
+            try out.print(" ON {s} {s} {s}", .{ left.?.written, b.pick(&.{ "=", "=", "IS", "<" }), right.?.written });
+            if (b.chance(1, 4)) try out.print(" AND {s}", .{try self.condition(columns.items)});
+        } else if (b.chance(1, 2)) try out.print(" ON {s}", .{try self.condition(added)});
+        return false;
+    }
+
+    fn groupedColumns(self: *Subqueries, out: *Io.Writer, end: *Io.Writer, sources: []const SubqueryColumn, count: usize, columns: *std.ArrayList(SubqueryColumn)) !void {
+        const b = self.builder;
+        const key = &sources[b.below(sources.len)];
+        const has_key = b.chance(2, 3);
+        for (0..count) |i| {
+            const of = &sources[b.below(sources.len)];
+            const is_key = has_key and i == 0;
+            const call = b.below(5);
+            const text = if (is_key) key.written else switch (call) {
+                0 => "count(*)",
+                1 => try b.format("count({s})", .{of.written}),
+                2 => try b.format("count(DISTINCT {s})", .{of.written}),
+                3 => try b.format("min({s})", .{of.written}),
+                else => try b.format("max({s})", .{of.written}),
+            };
+            const name = try b.format("g{d}", .{i});
+            try out.print("{s}{s} AS {s}", .{ if (i == 0) "" else ", ", text, name });
+            try columns.append(b.arena, .{ .written = name, .name = name, .is_open = is_key or call > 2 });
+        }
+        // Without a function there are still groups.
+        if (has_key or count == 0) try end.print(" GROUP BY {s}", .{key.written});
+        if (has_key and b.chance(1, 3)) try end.print(" HAVING count(*) {s}", .{b.pick(&.{ "> 1", "= 1", "< 3" })});
+    }
+
+    fn resultColumn(self: *Subqueries, sources: []const SubqueryColumn, index: usize, before: []const SubqueryColumn) !SubqueryColumn {
+        const b = self.builder;
+        if (self.hasHere(.function)) return .{ .written = "nope(1)", .name = "\"nope(1)\"", .is_open = false };
+        if (sources.len > 0 and b.chance(1, 2)) {
+            const from = &sources[b.below(sources.len)];
+            if (b.chance(1, 2) and countNamed(before, from.name) == 0) return .{ .written = from.written, .name = from.name, .is_open = from.is_open };
+            const name = try b.format("c{d}", .{index});
+            return .{ .written = try b.format("{s} AS {s}", .{ from.written, name }), .name = name, .is_open = from.is_open };
+        }
+        const text = try self.expression(sources, 0);
+        // The text of an expression is a name too. That of a name alone is not, also below a `COLLATE`, and neither is one that is there twice.
+        const quoted = try b.format("\"{s}\"", .{text});
+        if (b.chance(1, 4) and std.mem.findAny(u8, text, "(+|") != null and std.mem.find(u8, text, "COLLATE") == null and countNamed(before, quoted) == 0) return .{ .written = text, .name = quoted, .is_open = false };
+        const name = try b.format("c{d}", .{index});
+        return .{ .written = try b.format("{s} AS {s}", .{ text, name }), .name = name, .is_open = false };
+    }
+
+    /// An expression with the same answer for all values that are equal to an open one.
+    fn expression(self: *Subqueries, sources: []const SubqueryColumn, depth: usize) anyerror![]const u8 {
+        const b = self.builder;
+        const constant = b.pick(&constants);
+        const column = if (self.closed(sources)) |found| found.written else constant;
+        if (depth > 1) return column;
+        return switch (b.below(13)) {
+            0, 1 => b.format("(+{s})", .{column}),
+            2 => b.format("({s}||{s})", .{ try self.expression(sources, depth + 1), constant }),
+            3 => b.format("({s} + {s})", .{ try self.expression(sources, depth + 1), constant }),
+            4 => b.format("CAST({s} AS {s})", .{ try self.expression(sources, depth + 1), b.pick(&.{ "TEXT", "INT", "REAL", "BLOB", "NUMERIC" }) }),
+            5 => b.format("({s} COLLATE {s})", .{ try self.expression(sources, depth + 1), b.pick(&.{ "nocase", "binary", "rtrim" }) }),
+            6, 7 => b.format("typeof({s})", .{column}),
+            8 => b.format("coalesce({s}, {s})", .{ column, try self.expression(sources, depth + 1) }),
+            9 => b.format("CASE WHEN {s} THEN {s} ELSE {s} END", .{ try self.condition(sources), column, try self.expression(sources, depth + 1) }),
+            10 => b.format("({s})", .{try self.condition(sources)}),
+            else => constant,
+        };
+    }
+
+    fn condition(self: *Subqueries, sources: []const SubqueryColumn) anyerror![]const u8 {
+        const b = self.builder;
+        const constant = b.pick(&constants);
+        if (sources.len == 0) return b.format("{s} = {s}", .{ constant, b.pick(&constants) });
+        const column = &sources[b.below(sources.len)];
+        const other = if (self.closed(sources)) |found| found.written else constant;
+        return switch (b.below(8)) {
+            0 => b.format("{s} IS NULL", .{column.written}),
+            1 => b.format("{s} IN ({s}, {s})", .{ column.written, constant, b.pick(&constants) }),
+            2 => b.format("{s} BETWEEN {s} AND {s}", .{ column.written, constant, b.pick(&constants) }),
+            3 => b.format("NOT ({s} = {s})", .{ column.written, constant }),
+            4 => b.format("{s} {s} {s}", .{ other, b.pick(&.{ "=", "IS", "<>", "<=" }), try self.expression(sources, 1) }),
+            else => b.format("{s} {s} {s}", .{ column.written, b.pick(&.{ "=", "=", "<>", "<", ">=", "IS NOT" }), constant }),
+        };
+    }
+
+    /// One of the columns that are not open. null if there is none.
+    fn closed(self: *Subqueries, columns: []const SubqueryColumn) ?*const SubqueryColumn {
+        var found: ?*const SubqueryColumn = null;
+        var count: usize = 0;
+        for (columns) |*column| {
+            if (column.is_open) continue;
+            count += 1;
+            if (self.builder.below(count) == 0) found = column;
+        }
+        return found;
+    }
+
+    fn countNamed(columns: []const SubqueryColumn, name: []const u8) usize {
+        var count: usize = 0;
+        for (columns) |*column| count += @intFromBool(std.mem.eql(u8, column.name, name));
+        return count;
+    }
+
+    fn haveOwnNames(columns: []const SubqueryColumn) bool {
+        for (columns) |*column| if (countNamed(columns, column.name) > 1) return false;
+        return true;
+    }
+};
+
+test "query_gen: a seed always makes the same statements with SELECTs in a FROM, and they have all forms" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try generateSubqueries(arena, 1);
+    try testing.expectEqualDeep(first, try generateSubqueries(arena, 1));
+    try testing.expectEqual(subquery_count, first.queries.len);
+    for ([_][]const u8{ "(SELECT ", " UNION ALL SELECT ", " UNION ", "SELECT DISTINCT ", " GROUP BY ", " LIMIT ", " LEFT JOIN ", " RIGHT JOIN ", " FULL JOIN ", " USING ", " WHERE ", "(SELECT * FROM (SELECT ", "abs(-9223372036854775808 " }) |part| {
+        errdefer std.debug.print("part: {s}\n", .{part});
+        var count: usize = 0;
+        for (0..4) |seed| for ((try generateSubqueries(arena, seed)).queries) |query| {
+            count += @intFromBool(std.mem.find(u8, query.sql, part) != null);
+        };
+        try testing.expect(count > 0);
+    }
 }
 
 test "query_gen: a seed always makes the same combined statements, and they have all operators" {

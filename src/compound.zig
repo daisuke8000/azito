@@ -19,7 +19,7 @@
 //! promises nothing about which one it gives. A `COLLATE` in the `ORDER BY` does not change which rows are the same.
 //!
 //! If there is an operator other than `UNION ALL`, and a `COLLATE` in the `ORDER BY`, sqlite3 sorts the rows in a statement around this one. There, each column of the result has a type like that of a
-//! table. If that is `REAL`, its integers become real numbers before they are sorted, and 5 is given as 5.0. `RealColumn` tells when that is so.
+//! table. If that is `REAL`, its integers become real numbers before they are sorted, and 5 is given as 5.0. `ColumnType` tells when that is so.
 //!
 //! What is kept counts for `Database.Options.max_held`, together with what the current `SELECT` holds, and if there is no room the statement is refused with `error.TooBig`. The
 //! rows that are read add to that limit as in `query.zig`. Those that an index leaves out do not, so if there is no room with one, everything starts again without any.
@@ -45,7 +45,9 @@ const RowContext = @import("distinct.zig").Context;
 const Rows = @import("query.zig").Rows;
 const Select = @import("sql_select.zig").Select;
 const SelectRows = @import("query.zig").SelectRows;
+const scan = @import("scan.zig");
 const sort = @import("sort.zig");
+const subquery = @import("subquery.zig");
 const Storage = @import("storage.zig").Storage;
 const Value = @import("record.zig").Value;
 const WatchedLock = @import("query.zig").WatchedLock;
@@ -109,8 +111,8 @@ pub const Combination = struct {
         }
     };
 
-    /// Makes the plan for a statement that combines several `SELECT`s. The arguments and the result are as for `Plan.init`.
-    pub fn plan(gpa: Allocator, select: *const Select, entries: []const Entry, variables: []const Value) PlanError!Plan {
+    /// Makes the plan for a statement that combines several `SELECT`s. The arguments and the result are as for `Plan.initInner`.
+    pub fn plan(gpa: Allocator, select: *const Select, scope: resolve.Scope, variables: []const Value, demand: subquery.Demand) PlanError!Plan {
         const self = try gpa.create(Combination);
         errdefer gpa.destroy(self);
         self.arena = .init(gpa);
@@ -118,14 +120,9 @@ pub const Combination = struct {
         const arena = self.arena.allocator();
         if (select.order_by.len > resolve.max_columns) return error.TooManyColumns;
 
-        const selects = try arena.alloc(Select, 1 + select.rest.len);
-        selects[0] = select.*;
-        selects[0].rest = &.{};
-        selects[0].order_by = &.{};
-        selects[0].limit = null;
-        for (selects[1..], select.rest) |*one, *operand| one.* = operand.select;
+        const selects = try separate(arena, select);
         const found_columns = try arena.alloc(?usize, select.order_by.len);
-        const columns = try lookUp(gpa, arena, selects, entries, variables, select.order_by, found_columns);
+        const columns = try lookUp(gpa, arena, selects, scope, variables, select.order_by, found_columns);
 
         self.way = try .of(arena, select);
         try self.chooseOrder(arena, select.order_by, found_columns, columns);
@@ -135,7 +132,7 @@ pub const Combination = struct {
         } else false;
         if (self.way == .distinct and has_collation) {
             const becomes_real = try arena.alloc(bool, columns.len);
-            for (becomes_real, columns) |*is_real, *column| is_real.* = column.real.isReal();
+            for (becomes_real, columns) |*is_real, *column| is_real.* = column.type.affinityOfAll() == .real;
             self.becomes_real = becomes_real;
         }
         self.limit = if (select.limit) |*limit| limit: {
@@ -149,17 +146,53 @@ pub const Combination = struct {
             for (selects) |*one| one.order_by = order;
         }
 
-        var first: Plan = try .initAlone(gpa, &selects[0], entries, variables);
+        // A column decides which rows there are, or their order, in all `SELECT`s or in none.
+        const needed: ?[]const bool = if (demand.used) |flags| needed: {
+            const has_only_all = for (select.rest) |*operand| {
+                if (operand.operator != .union_all) break false;
+            } else true;
+            const has_plain = for (selects) |*one| {
+                if (one.is_distinct or subquery.isGrouped(one)) break false;
+            } else true;
+            if (!has_only_all or !has_plain) break :needed null;
+            const needed = try arena.dupe(bool, flags);
+            for (found_columns) |column| needed[column.?] = true;
+            break :needed needed;
+        } else null;
+        var scope_of_each = scope;
+        scope_of_each.is_combined = true;
+        var first: Plan = try .initAlone(gpa, &selects[0], scope_of_each, variables, .{ .used = needed, .inner = demand.inner });
         errdefer first.deinit();
         self.parts = try arena.alloc(Part, select.rest.len);
         var count: usize = 0;
         errdefer for (self.parts[0..count]) |*part| part.plan.deinit();
+        var part_count = first.part_count;
         for (self.parts, selects[1..], select.rest) |*part, *one, *operand| {
-            part.* = .{ .operator = operand.operator, .plan = try .initAlone(gpa, one, entries, variables) };
+            part.* = .{ .operator = operand.operator, .plan = try .initAlone(gpa, one, scope_of_each, variables, .{ .used = needed, .inner = demand.inner, .is_later = true }) };
             count += 1;
+            part_count += part.plan.part_count;
         }
         first.combination = self;
+        first.part_count = part_count;
         return first;
+    }
+
+    /// Returns what is known of each column of the result, and finds mistakes in the names. The result is owned by `arena`.
+    pub fn describe(gpa: Allocator, arena: Allocator, select: *const Select, scope: resolve.Scope, variables: []const Value) PlanError![]const Column {
+        if (select.order_by.len > resolve.max_columns) return error.TooManyColumns;
+        const found_columns = try arena.alloc(?usize, select.order_by.len);
+        return lookUp(gpa, arena, try separate(arena, select), scope, variables, select.order_by, found_columns);
+    }
+
+    /// Each `SELECT` as if it stood alone.
+    fn separate(arena: Allocator, select: *const Select) Allocator.Error![]Select {
+        const selects = try arena.alloc(Select, 1 + select.rest.len);
+        selects[0] = select.*;
+        selects[0].rest = &.{};
+        selects[0].order_by = &.{};
+        selects[0].limit = null;
+        for (selects[1..], select.rest) |*one, *operand| one.* = operand.select;
+        return selects;
     }
 
     /// Frees all memory, also that of `self`.
@@ -176,10 +209,35 @@ pub const Combination = struct {
     }
 
     /// What is known of a column of the result from all `SELECT`s together.
-    const Column = struct {
+    pub const Column = struct {
         /// The name of its collation. null if it has none in any of them.
         collation: ?[]const u8 = null,
-        real: RealColumn = .{},
+        /// The same for the first one alone.
+        first_collation: ?[]const u8 = null,
+        /// Whether any of them has one other than `BINARY`.
+        has_other_collation: bool = false,
+        /// Whether they do not all have the same affinity.
+        has_other_affinity: bool = false,
+        first_affinity: ?Affinity = null,
+        /// How many parts the largest one has, as `resolve.max_parts` counts them.
+        part_count: usize = 0,
+        /// `resolve.Query.Column.outer_name` of the first one.
+        name: []const u8,
+        type: ColumnType = .{},
+
+        /// Adds the column of the next `SELECT`, which `preparer` can prepare.
+        pub fn add(self: *Column, preparer: *evaluate.Preparer, of_select: *const resolve.Query.Column) Allocator.Error!void {
+            const column = &of_select.expression;
+            self.part_count = @max(self.part_count, of_select.part_count);
+            const traits = try preparer.traitsOf(column);
+            self.collation = self.collation orelse traits.collation;
+            if (self.type.count == 0) {
+                self.first_collation = traits.collation;
+                self.first_affinity = traits.affinity;
+            } else if (traits.affinity != self.first_affinity) self.has_other_affinity = true;
+            if (traits.collation) |name| self.has_other_collation = self.has_other_collation or !std.ascii.eqlIgnoreCase(name, "binary");
+            try self.type.add(preparer, column, traits.affinity);
+        }
     };
 
     /// Finds the column for each term of `order_by`. Returns what is known of each column of the result.
@@ -187,7 +245,7 @@ pub const Combination = struct {
         gpa: Allocator,
         arena: Allocator,
         selects: []const Select,
-        entries: []const Entry,
+        scope: resolve.Scope,
         variables: []const Value,
         order_by: []const Select.OrderTerm,
         found_columns: []?usize,
@@ -200,18 +258,16 @@ pub const Combination = struct {
         defer scratch.deinit();
         for (selects, 0..) |*select, i| {
             _ = scratch.reset(.retain_capacity);
-            const query = try combination.resolve(scratch.allocator(), select, entries);
+            const query = try combination.resolve(scratch.allocator(), select, scope);
             if (i == 0) {
                 columns = try arena.alloc(Column, query.columns.len);
-                @memset(columns, .{});
+                for (columns, query.columns) |*column, *of_select| column.* = .{ .name = of_select.outer_name };
             }
             const definitions = try scratch.allocator().alloc(*const Definition, query.tables.len);
             for (definitions, query.tables) |*definition, *table| definition.* = table.definition;
             var preparer: evaluate.Preparer = .{ .arena = scratch.allocator(), .definitions = definitions, .variables = variables };
             for (columns, query.columns) |*column, *of_select| {
-                const traits = try preparer.traitsOf(&of_select.expression);
-                column.collation = column.collation orelse traits.collation;
-                try column.real.add(&preparer, &of_select.expression, traits.affinity, i == 0);
+                try column.add(&preparer, of_select);
             }
         }
         try combination.finish();
@@ -314,26 +370,38 @@ fn haveCollation(expressions: []const Written) bool {
     return false;
 }
 
-/// Finds out whether sqlite3 gives a column of the result the type `REAL`, as it does for the column of a subquery.
+/// Finds out which affinity sqlite3 gives a column of the result, as it does for the column of a `SELECT` in a `FROM`.
 ///
-/// The type is that of the first `SELECT` whose column has one. It does not count if the value of another `SELECT` can be text, or if the column of the first `SELECT` is a `CAST`.
-const RealColumn = struct {
+/// The affinity is that of the first `SELECT` whose column has one. But if another `SELECT` can have a value of a kind that does not go with it, which is a text for a number, or a number for a `TEXT`, it is `blob`. If the
+/// column of the first `SELECT` is a `CAST`, one for numbers changes no value, so it is never `real`.
+pub const ColumnType = struct {
     affinity: ?Affinity = null,
-    can_be_text: bool = false,
+    /// What the values of the `SELECT`s can be, but for the one that `affinity` is from.
+    others: evaluate.Kinds = .{},
     starts_with_cast: bool = false,
+    /// How many `SELECT`s there are.
+    count: usize = 0,
 
     /// Adds the column of the next `SELECT`. `affinity` is its own.
-    fn add(self: *RealColumn, preparer: *evaluate.Preparer, column: *const resolve.Expression, affinity: ?Affinity, is_first: bool) Allocator.Error!void {
-        if (is_first) self.starts_with_cast = column.* == .cast;
+    fn add(self: *ColumnType, preparer: *evaluate.Preparer, column: *const resolve.Expression, affinity: ?Affinity) Allocator.Error!void {
+        if (self.count == 0) self.starts_with_cast = column.* == .cast;
+        self.count += 1;
         if (self.affinity == null and affinity != null) {
             self.affinity = affinity;
             return;
         }
-        self.can_be_text = self.can_be_text or try preparer.canBeText(column);
+        self.others.include(try preparer.kindsOf(column));
     }
 
-    fn isReal(self: *const RealColumn) bool {
-        return self.affinity == .real and !self.can_be_text and !self.starts_with_cast;
+    /// Returns null if there is none.
+    pub fn affinityOfAll(self: *const ColumnType) ?Affinity {
+        const affinity = self.affinity orelse return null;
+        if (self.count == 1) return affinity;
+        return switch (affinity) {
+            .blob => .blob,
+            .text => if (self.others.number) .blob else .text,
+            .integer, .real, .numeric => if (self.others.text) .blob else if (self.starts_with_cast) .numeric else affinity,
+        };
     }
 };
 
@@ -356,6 +424,8 @@ pub const Run = struct {
     current: usize = 0,
     /// `Budget.max` before the first row was read.
     first_max: usize,
+    /// The same as `SelectRows.is_inner`.
+    is_inner: bool,
 
     const State = union(enum) {
         start,
@@ -364,12 +434,12 @@ pub const Run = struct {
     };
 
     /// Makes one without any `SELECT`s. Call `addPart` for each of `Combination.parts`, and then `join`. `budget` has to stay where it is until `deinit`.
-    pub fn create(gpa: Allocator, plan: *const Combination, budget: *evaluate.Budget) Allocator.Error!*Run {
+    pub fn create(gpa: Allocator, plan: *const Combination, budget: *evaluate.Budget, is_inner: bool) Allocator.Error!*Run {
         const self = try gpa.create(Run);
         errdefer gpa.destroy(self);
         const row = try gpa.alloc(Value, @max(plan.keys.len + plan.others.len, plan.places.len));
         errdefer gpa.free(row);
-        self.* = .{ .gpa = gpa, .plan = plan, .parts = try .initCapacity(gpa, plan.parts.len), .kept = .{ .budget = budget }, .row = row, .first_max = budget.max };
+        self.* = .{ .gpa = gpa, .plan = plan, .parts = try .initCapacity(gpa, plan.parts.len), .kept = .{ .budget = budget }, .row = row, .first_max = budget.max, .is_inner = is_inner };
         return self;
     }
 
@@ -394,6 +464,21 @@ pub const Run = struct {
         gpa.destroy(self);
     }
 
+    /// Goes back to the start, like `PlanRows.reset`. Call it before that of `first`.
+    pub fn reset(self: *Run, avoided: scan.Scan.Avoided) void {
+        if (self.sorter) |*sorter| sorter.deinit();
+        self.sorter = null;
+        for (self.parts.items) |*part| part.reset(avoided);
+        self.state = .start;
+        self.window = .{};
+        self.current = 0;
+    }
+
+    /// The `SELECT` that the current row is from, if the rows are given as they are found.
+    pub fn currentPart(self: *Run, first: *SelectRows) *SelectRows {
+        return self.partAt(first, self.current);
+    }
+
     /// Like `Rows.next`. `first` is always the same one. The values are valid until this or `deinit` is called.
     pub fn next(self: *Run, first: *SelectRows) Rows.Error!?[]const Value {
         return self.find(first) catch |err| {
@@ -407,6 +492,7 @@ pub const Run = struct {
         switch (self.state) {
             .start => {
                 self.kept.budget.is_full = false;
+                self.first_max = self.kept.budget.max;
                 // As for one `SELECT`, nothing else is computed if the limit is 0.
                 if (self.plan.limit) |*limit| {
                     var memory: evaluate.Memory = .init(self.kept.budget);
@@ -455,7 +541,7 @@ pub const Run = struct {
     /// Called if `sortAll` failed for `reason`. An index can be why there was no room, because the rows that it leaves out do not add to what the statement can hold. And a `SELECT` that starts again
     /// on its own does not get back what is kept of the rows that it gave already. So this starts again with all of them, if that can help.
     fn sortAgain(self: *Run, first: *SelectRows, reason: Rows.Error) Rows.Error!void {
-        if (reason != error.TooBig) return reason;
+        if (reason != error.TooBig or self.is_inner) return reason;
         for (0..1 + self.parts.items.len) |index| {
             if (self.partAt(first, index).canBePlainer()) break;
         } else return reason;
