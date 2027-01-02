@@ -171,6 +171,7 @@ test "subquery: a condition on combined SELECTs compares in each of them, as sql
 }
 
 test "subquery: a column is computed only where sqlite3 computes it" {
+    const failing_of_o = "abs(-9223372036854775808 + 0 * o)";
     const from_row = failing_row ++ " AS e, id AS o FROM b";
     try compareAll(&.{
         "SELECT o FROM (SELECT " ++ failing ++ " AS e, 1 AS o)",
@@ -190,7 +191,28 @@ test "subquery: a column is computed only where sqlite3 computes it" {
         "SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ ") ORDER BY e) ORDER BY o",
         "SELECT a.id, e FROM a LEFT JOIN (SELECT " ++ from_row ++ ") z ON a.id = z.o AND z.o = 9",
         "SELECT e FROM a CROSS JOIN (SELECT DISTINCT " ++ from_row ++ ") WHERE a.x = 'zz'",
+        // An order from further inside is about other columns than the ones in the same places outside.
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT id AS o FROM b ORDER BY o) LIMIT 9) WHERE o > 0",
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT o FROM (SELECT id AS o FROM b ORDER BY o)) LIMIT 9) WHERE o > 0",
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT id AS o FROM b ORDER BY 1) LIMIT 9) WHERE o > 0",
+        "SELECT o FROM (SELECT o, " ++ failing_of_o ++ " AS e FROM (SELECT k, id AS o FROM b ORDER BY k DESC, 2) LIMIT 9) WHERE o > 0",
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT id AS o FROM b ORDER BY o LIMIT 3))",
+        // An order further inside than a `LIMIT` is ignored if there is another one outside.
+        "SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e) LIMIT 99) ORDER BY o",
+        "SELECT o FROM (SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e) LIMIT 99)) ORDER BY 1 + 1",
+        "SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e) WHERE o > 1 LIMIT 99) ORDER BY o DESC",
+        "SELECT o FROM (SELECT o, " ++ failing_of_o ++ " AS e FROM (SELECT id AS o FROM b LIMIT 99) ORDER BY e) ORDER BY o",
+        "SELECT count(*) FROM (SELECT o, " ++ failing_of_o ++ " AS e FROM (SELECT id AS o FROM b LIMIT 99) ORDER BY e), a",
+        // But not if it is written beside the `LIMIT`, because it tells which rows these are.
+        "SELECT o FROM (SELECT o FROM (SELECT id AS o FROM b ORDER BY id DESC LIMIT 2)) ORDER BY o",
+        "SELECT o FROM (SELECT id AS o FROM b ORDER BY id DESC LIMIT 2) ORDER BY o",
+        "SELECT o FROM (SELECT o FROM (SELECT o FROM (SELECT id AS o FROM b ORDER BY id DESC LIMIT 2)) ORDER BY o) ORDER BY o DESC",
         // These are refused.
+        "SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e LIMIT 99) ORDER BY o",
+        "SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e) LIMIT 99)",
+        "SELECT o FROM (SELECT o FROM (SELECT " ++ from_row ++ " ORDER BY e) LIMIT 99) ORDER BY o LIMIT 9",
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT id AS o FROM b ORDER BY o) ORDER BY e LIMIT 9) WHERE o > 0",
+        "SELECT o FROM (SELECT " ++ failing_of_o ++ " AS e, o FROM (SELECT id AS o FROM b ORDER BY o) ORDER BY 1 LIMIT 9) WHERE o > 0",
         "SELECT e FROM (SELECT " ++ from_row ++ ")",
         "SELECT o FROM (SELECT DISTINCT " ++ from_row ++ ")",
         "SELECT o FROM (SELECT " ++ from_row ++ " UNION SELECT 1, 2)",
@@ -202,6 +224,8 @@ test "subquery: a column is computed only where sqlite3 computes it" {
         "SELECT o FROM (SELECT " ++ from_row ++ " UNION ALL SELECT 1, 2 ORDER BY e)",
         "SELECT x AND e FROM (SELECT 0 AS x, " ++ from_row ++ ")",
         "SELECT e FROM a LEFT JOIN (SELECT " ++ failing ++ " AS e) ON a.id = 9",
+        // `z` is read first, and after the mistake once more in the written order. Then its rows are needed again and again.
+        "SELECT e FROM a JOIN (SELECT " ++ from_row ++ " UNION ALL SELECT 5, id FROM a) z ON a.id = z.o",
         "SELECT * FROM (SELECT DISTINCT " ++ from_row ++ ") WHERE o + 0 = 9",
     });
 }
@@ -329,6 +353,8 @@ test "subquery: with less room, a statement has the same answer or is refused" {
                 "SELECT h.s, z.s FROM h LEFT JOIN (SELECT s, k FROM g UNION SELECT s, n FROM h) z ON z.s = h.s AND z.k < 5 WHERE h.n = 2",
                 "SELECT z.s, count(*) FROM (SELECT s, k FROM g WHERE k < 9 LIMIT -1) z JOIN (SELECT n, max(s) AS m FROM h GROUP BY n) y ON z.k = y.n GROUP BY z.s",
                 "SELECT x.id, z.s FROM (SELECT id, k FROM g WHERE id < 40 LIMIT -1) x FULL JOIN (SELECT s, n FROM h WHERE s < '00000030' LIMIT -1) z ON x.k = z.n",
+                // It is read first as long as there is room for that, and then again in the written order.
+                "SELECT g.s, x FROM g JOIN (SELECT {long} || s AS x, id AS i FROM g WHERE k = 3 UNION ALL SELECT {long} || s, n FROM h WHERE n = 2 AND s < '00000030') z ON g.id = z.i",
                 "SELECT max(x) FROM (SELECT group_concat(s) AS x FROM (SELECT s, k FROM g ORDER BY id) GROUP BY k)",
             }) |form| {
                 const sql = try std.mem.replaceOwned(u8, arena, form, "{long}", "'" ++ @as([3000]u8, @splat('y')) ++ "'");

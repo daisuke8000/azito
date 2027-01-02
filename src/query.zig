@@ -1052,13 +1052,17 @@ pub const PlanRows = struct {
         if (self.combined) |combined| for (combined.parts.items) |*part| part.setKept(is_kept or keeps_rows);
     }
 
-    /// From now on, a column is computed only when `value` is called, where sqlite3 does not compute it for every row either. Call it before the first `next`.
-    pub fn setLazy(self: *PlanRows) void {
-        if (self.combined) |combined| {
-            if (combined.plan.keepsRows() or combined.plan.limit != null) return;
-            for (combined.parts.items) |*part| part.is_lazy = true;
-        } else if (self.first.plan.limit != null or self.first.plan.sorts_one_row) return;
-        self.first.is_lazy = true;
+    /// If `is_wanted`, a column is computed only when `value` is called, where sqlite3 does not compute it for every row either. Otherwise `next` computes all of them. Call it before the first `next`, each
+    /// time that this starts again: the one that asks can read the tables in another order then, and need all values of a row at once.
+    pub fn setLazy(self: *PlanRows, is_wanted: bool) void {
+        const is_lazy = is_wanted and if (self.combined) |combined|
+            !combined.plan.keepsRows() and combined.plan.limit == null
+        else
+            self.first.plan.limit == null and !self.first.plan.sorts_one_row;
+        self.first.is_lazy = is_lazy;
+        if (self.combined) |combined| for (combined.parts.items) |*part| {
+            part.is_lazy = is_lazy;
+        };
     }
 
     /// What `reset` changes if no index is used any more.

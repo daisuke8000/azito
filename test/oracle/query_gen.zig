@@ -1919,12 +1919,15 @@ const Subqueries = struct {
         const b = self.builder;
         self.has_flaw = true;
         const values = try b.format("abs(-9223372036854775808 + 0 * length({s})) AS e, {s} AS o", .{ b.pick(&.{ "s", "s", "n" }), b.pick(&.{ "n", "s", "+n" }) });
-        const inner = switch (b.below(6)) {
+        const inner = switch (b.below(8)) {
             0 => try b.format("SELECT DISTINCT {s} FROM t2", .{values}),
             1 => try b.format("SELECT {s} FROM t2 UNION ALL SELECT n, s FROM t3", .{values}),
             2 => try b.format("SELECT {s} FROM t2 UNION SELECT n, s FROM t3", .{values}),
             3 => try b.format("SELECT {s} FROM t2 LIMIT 9", .{values}),
             4 => try b.format("SELECT * FROM (SELECT {s} FROM t2)", .{values}),
+            // The order is about the columns of `t2`, and not about those of `values` in the same places.
+            5 => try b.format("SELECT {s} FROM (SELECT * FROM t2 ORDER BY {s}, n, s, id){s}", .{ values, b.pick(&.{ "1", "2 DESC", "s", "id DESC" }), b.pick(&.{ "", " LIMIT 9" }) }),
+            6 => try b.format("SELECT {s} FROM (SELECT s, n FROM (SELECT * FROM t2 ORDER BY n DESC, id)) LIMIT 9", .{values}),
             else => try b.format("SELECT {s} FROM t2", .{values}),
         };
         const columns = b.pick(&.{ "o", "o", "count(*)", "e", "*", "max(o)" });

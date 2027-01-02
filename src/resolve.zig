@@ -419,7 +419,7 @@ pub const Query = struct {
     /// One term of `ORDER BY`.
     pub const OrderTerm = struct {
         expression: Expression,
-        /// The index of the column of the result whose name or number is written. null if it is another expression.
+        /// The index of the column of this query's own result whose name or number is written. null if it is another expression, or if the term comes from a `SELECT` in the `FROM` that is inlined.
         column: ?usize,
         is_descending: bool,
         /// Where NULL goes.
@@ -543,7 +543,9 @@ fn isInlined(select: *const Select, index: usize, inner: *const Subquery, is_com
     const has_order = inner.has_order and !inner.losesOrderIn(select);
     if (!has_order and inner.limit == .none) return true;
     // These become those of the whole `SELECT`, so it can have nothing that comes before them.
-    if (is_combined or select.from.len > 1 or select.is_distinct or select.order_by.len > 0 or subquery.isGrouped(select)) return false;
+    if (is_combined or select.from.len > 1 or select.is_distinct or subquery.isGrouped(select)) return false;
+    // The `ORDER BY` of this one takes the place of the other. That is right only if the other does not decide which rows the `LIMIT` lets through. If it does not, any of them will do.
+    if (select.order_by.len > 0 and inner.limit_has_order) return false;
     return switch (inner.limit) {
         .none => true,
         .without_offset => select.where == null and select.limit == null,
@@ -755,9 +757,16 @@ const Joined = struct {
                 .join = undefined,
                 .is_shared = try newFlags(arena, references.len),
             },
-            .order_by = query.order_by,
+            .order_by = try handedOver(arena, query.order_by),
             .limit = query.limit,
         };
+    }
+
+    /// The `ORDER BY` of a `SELECT` that is inlined, for the one around it. The columns whose names or numbers are written are those of its own result, and the one around it can have others in these places.
+    fn handedOver(arena: Allocator, order_by: []const Query.OrderTerm) Allocator.Error![]const Query.OrderTerm {
+        const terms = try arena.dupe(Query.OrderTerm, order_by);
+        for (terms) |*term| term.column = null;
+        return terms;
     }
 
     fn findSource(self: *const Joined, written: *const Select.Source) Error!Query.Table {

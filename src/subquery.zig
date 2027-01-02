@@ -81,6 +81,8 @@ pub const Subquery = struct {
     /// Whether the rows come in a certain order, or are limited. This can also be written in a `SELECT` in its own `FROM` that is inlined, because that one's `ORDER BY` and `LIMIT` become those of this one.
     has_order: bool,
     limit: Limit,
+    /// Whether an `ORDER BY` decides which rows the `LIMIT` lets through. That is so only if both are written in the same `SELECT`. An order from further inside than the `LIMIT` promises nothing.
+    limit_has_order: bool,
     /// How many `SELECT`s inside of it are inlined in each other.
     inlined_depth: usize,
     /// How many parts its largest column has.
@@ -97,9 +99,8 @@ pub const Subquery = struct {
     is_lazy: bool = false,
     /// Whether it is a simple one on the left side of a `RIGHT` or `FULL JOIN`. If it has only one table, sqlite3 puts that in its place, and then computes no condition inside of that one.
     is_before_right: bool = false,
-    /// The conditions from outside that are computed inside too. Its columns are those of the table `pushed_table` there.
+    /// The conditions from outside that are computed inside too. Every column in them is one of this.
     pushed: []const *const Resolved = &.{},
-    pushed_table: usize = undefined,
     /// Whether the `SELECT` around it makes its `ORDER BY` useless.
     loses_order: bool = false,
     /// Whether a plan reads it as a table of its own.
@@ -120,7 +121,7 @@ pub const Subquery = struct {
 
     /// Whether the `ORDER BY` changes nothing in `outer`, which has this in its `FROM`. This is when sqlite3 ignores it.
     pub fn losesOrderIn(self: *const Subquery, outer: *const Select) bool {
-        if (!self.has_order or self.limit != .none) return false;
+        if (!self.has_order or self.limit_has_order) return false;
         return (outer.order_by.len > 0 or outer.from.len > 1) and !callsInResult(outer, needsOrder);
     }
 
@@ -236,6 +237,7 @@ pub const Set = struct {
         const is_simple = isSimple(select);
         var has_order = select.order_by.len > 0;
         var limit = if (select.limit) |*limit| limitOf(limit.offset != null) else .none;
+        var limit_has_order = select.order_by.len > 0 and select.limit != null;
         const described: []const compound.Combination.Column = if (select.rest.len > 0)
             try compound.Combination.describe(self.gpa, scratch, select, scope, variables)
         else columns: {
@@ -264,6 +266,8 @@ pub const Set = struct {
             };
             has_order = query.order_by.len > 0;
             limit = if (query.limit) |*one| limitOf(one.offset != null) else .none;
+            // A `LIMIT` that is not written here comes from the only one in the `FROM`, and so does its order.
+            if (select.limit == null and limit != .none) limit_has_order = scope.subqueries.find(select.from[0].object.select).?.limit_has_order;
             has_presence = query.tables.len == 1 and query.tables[0].subquery == null;
             break :columns columns;
         };
@@ -310,6 +314,7 @@ pub const Set = struct {
             .is_simple = is_simple,
             .has_order = has_order,
             .limit = limit,
+            .limit_has_order = limit_has_order,
             .inlined_depth = inlined_depth,
             .largest_column = largest_column,
             .has_presence = has_presence,
@@ -503,7 +508,6 @@ pub fn pushConditions(arena: Allocator, query: *const resolve.Query, definitions
     const is_before_right = query.tables.len == 1 and if (demand.inner) |around| around.is_before_right else false;
     for (query.tables, 0..) |*table, index| {
         const inner = table.subquery orelse continue;
-        inner.pushed_table = index;
         // Without an operator, it is not inlined only because it is too deep or too large.
         inner.is_lazy = inner.is_flat and (inner.select.rest.len == 0 or (!query.is_distinct and !is_aggregated));
         const has_right_after = if (conditions.last_right) |last| index < last else false;
@@ -749,9 +753,9 @@ pub const Run = struct {
             .passing, .filling => unreachable,
         }
         self.rows.setKept(is_kept or !is_once);
+        self.rows.setLazy(is_once and self.subquery.is_lazy);
         if (is_once) {
             self.state = .passing;
-            if (self.subquery.is_lazy) self.rows.setLazy();
             return try self.rows.next() != null;
         }
         self.state = .filling;
