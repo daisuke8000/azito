@@ -87,3 +87,13 @@ $ azito query reserved-0.db "SELECT age FROM people EXCEPT SELECT 30 UNION ALL S
 \N
 1.5
 25
+$ azito query reserved-0.db "SELECT n, count(*) FROM (SELECT count(*) AS n FROM people GROUP BY age) GROUP BY n"
+1	2
+2	1
+$ azito query reserved-0.db "SELECT name, older FROM people LEFT JOIN (SELECT age AS young, age + 1 AS older FROM people WHERE age < 30) ON young = age"
+bob	\N
+Alice	\N
+carol	26
+BOB	\N
+$ azito query reserved-0.db "SELECT max(z) FROM (SELECT age + 1 AS z FROM people UNION ALL SELECT 7) WHERE z < 20"
+7

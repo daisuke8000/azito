@@ -988,6 +988,9 @@ const fixed_statements = [_][]const u8{
     "SELECT a || 'x' AS z, k FROM t1 UNION ALL SELECT DISTINCT b || 'y', max(k) FROM t1 GROUP BY b ORDER BY z DESC, k LIMIT 5 OFFSET 2",
     "SELECT a || '', b FROM t1 UNION SELECT b, a || '' FROM t1 INTERSECT SELECT a || '', b FROM t1 EXCEPT SELECT b, k FROM t1 UNION ALL SELECT 'z' || a, 1 FROM t1 ORDER BY b",
     "SELECT x.a || y.b FROM t1 x JOIN t1 y ON x.k = y.a UNION SELECT 1 EXCEPT SELECT 2 COLLATE nope ORDER BY 1 COLLATE nocase",
+    "SELECT z || 'y', count(*) FROM (SELECT a || 'x' AS z, k FROM t1 WHERE k < ?1 || '9') WHERE z <> 'x' GROUP BY z",
+    "SELECT x.z, y.m FROM (SELECT DISTINCT a || 'x' AS z, k FROM t1) x LEFT JOIN (SELECT k, max(b || 'y') AS m FROM t1 GROUP BY k UNION ALL SELECT 1, 'z' ORDER BY 1 LIMIT 9) y ON x.k = y.k AND y.m > ''",
+    "SELECT z FROM (SELECT z FROM (SELECT a || 'x' AS z, k FROM t1 UNION ALL SELECT b || 'y', k FROM t1) WHERE k > 1 ORDER BY z LIMIT 5) UNION SELECT 1",
     "SELECT 1, 2 UNION SELECT a FROM t1",
     "SELECT nope(a), \"no\"\"pe\" FROM t1",
     "SELECT a FROM t1 WHERE 'open",
@@ -1109,6 +1112,9 @@ fn runFailingStatements(space: Workspace, sqlite3: oracle.Sqlite3) !void {
         // The rows are kept, all of them or those that an index finds.
         "SELECT y.id, x.id || 'x' FROM t x LEFT JOIN t y ON y.b = x.id || '' WHERE x.id IN (1, 2, 9)",
         "SELECT y.a FROM t x JOIN w y ON y.b IS x.id AND y.a = 1 WHERE x.id IN (1, 2, 9)",
+        // The same through a `SELECT`, and with all of its rows kept.
+        "SELECT b FROM (SELECT b FROM t WHERE a = 1 UNION ALL SELECT id FROM w WHERE a = 1)",
+        "SELECT y.b, x.id || 'x' FROM t x LEFT JOIN (SELECT b, a FROM t LIMIT 300) y ON y.b = x.id AND y.a = 1 WHERE x.id IN (1, 2, 9)",
     }) |sql| try failEveryAllocation(&target, sql);
 }
 
@@ -1555,6 +1561,90 @@ fn runDeepStatements() !void {
         }
         try bounded.expect(error.TooDeep, too_deep);
         try bounded.expect(error.TooDeep, try nested(arena, "SELECT 1 LIMIT ", form[0], max_depth - 1, "1", form[1], ""));
+    }
+}
+
+test "damage: SELECTs deep in each other are answered with a usual stack, and deeper ones are refused" {
+    try withUsualStack(runDeepSelects);
+}
+
+fn runDeepSelects() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const deepest = azito.sql_select.max_select_depth;
+    const row = "SELECT age AS a, rowid AS b FROM people";
+    // What is around each `SELECT`, and the innermost one.
+    for ([_][3][]const u8{
+        .{ "SELECT * FROM (", row, ")" },
+        .{ "SELECT * FROM ((((", row, "))))" },
+        .{ "SELECT a + 1 AS a, b FROM (", row, ") WHERE a IS NOT 1" },
+        .{ "SELECT a + a AS a, a || b AS b FROM (", "SELECT 0 AS a, '' AS b FROM people", ") WHERE b IS NOT 1" },
+        .{ "SELECT DISTINCT * FROM (", row, ")" },
+        .{ "SELECT a, max(b) AS b FROM (", row, ") GROUP BY a" },
+        .{ "SELECT * FROM (", row, ") LIMIT 3" },
+        .{ "SELECT * FROM (", row, ") WHERE a LIMIT 3 OFFSET 0" },
+        .{ "SELECT * FROM (", row, ") ORDER BY b DESC, a LIMIT 9" },
+        .{ "SELECT * FROM (", row, ") UNION ALL SELECT 1, 2" },
+        .{ "SELECT 1, 2 UNION SELECT * FROM (", row, ")" },
+        .{ "SELECT 1, 2 EXCEPT SELECT * FROM (", row, ") ORDER BY 1" },
+        .{ "SELECT x.age AS a, y.b FROM people x LEFT JOIN (", row, ") y ON y.b = x.rowid AND y.b < 3" },
+        .{ "SELECT x.age AS a, y.b FROM people x FULL JOIN (", row, ") y ON y.b = x.rowid WHERE y.b < 3" },
+        .{ "SELECT x.age AS a, y.b FROM people x CROSS JOIN (", "SELECT DISTINCT age AS a, rowid AS b FROM people", " LIMIT 9) y ON y.b = x.rowid" },
+    }) |form| {
+        errdefer std.debug.print("{s}{s}\n", .{ form[0], form[2] });
+        for ([_]struct { usize, ?anyerror }{ .{ 1, null }, .{ 40, null }, .{ deepest, null }, .{ deepest + 1, error.TooDeep }, .{ 9_000, error.TooDeep } }) |case| {
+            _ = arena_state.reset(.free_all);
+            const sql = try nested(arena_state.allocator(), "", form[0], case[0], form[1], form[2], "");
+            const answer: Answer = try .of(bounded.db, sql);
+            // At most 64 tables can be joined, also if they come from `SELECT`s that are in each other.
+            if (case[0] > 40 and case[1] == null) if (answer.refusal) |err| if (err == error.TooManyTables) continue;
+            try testing.expectEqual(case[1], answer.refusal);
+        }
+    }
+    // Statements that never end.
+    for ([_][]const u8{ "SELECT * FROM (", "SELECT 1 UNION SELECT 1 FROM people, (" }) |part| for ([_]usize{ deepest, 9_000 }) |count| {
+        _ = arena_state.reset(.free_all);
+        try bounded.expect(if (count > deepest) error.TooDeep else error.Syntax, try nested(arena_state.allocator(), "", part, count, "", "", ""));
+    };
+}
+
+test "damage: many and wide SELECTs in a FROM are answered or refused with limited memory" {
+    try withUsualStack(runWideSelects);
+}
+
+fn runWideSelects() !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bounded: Bounded = undefined;
+    try bounded.init(azito.evaluate.max_held);
+    defer bounded.deinit();
+    const wide = try nested(arena, "SELECT ", "1, ", 1_999, "age", "", " FROM people");
+    const named = try nested(arena, "SELECT ", "1 AS a, ", 1_999, "1 AS a", "", "");
+    // The `DISTINCT` keeps its tables from being counted outside.
+    const beside = try nested(arena, "SELECT DISTINCT 1 FROM (SELECT 1)", ", (SELECT 1)", 63, "", "", "");
+    for ([_]struct { ?anyerror, []const u8 }{
+        .{ null, beside },
+        .{ error.TooManyTables, try nested(arena, "SELECT 1 FROM (SELECT 1 FROM (SELECT 1)", ", (SELECT 1)", 63, "", "", "), people") },
+        .{ null, try nested(arena, "", "SELECT * FROM (", 40, wide, ")", "") },
+        .{ null, try nested(arena, "", "SELECT DISTINCT * FROM (", 40, wide, ")", "") },
+        .{ error.StatementTooLarge, try nested(arena, "", "SELECT * FROM (", 300, wide, ")", "") },
+        .{ null, try nested(arena, "", "SELECT * FROM (", 2, named, ")", "") },
+        // 60 `SELECT`s, each of which has 60 in its own `FROM`.
+        .{ null, try nested(arena, "SELECT 1 FROM ", try std.mem.concat(arena, u8, &.{ "(", beside, "), " }), 50, "(SELECT 1)", "", "") },
+        .{ error.StatementTooLarge, try nested(arena, "SELECT 1 FROM (SELECT 1 FROM ", try std.mem.concat(arena, u8, &.{ "(", beside, "), " }), 60, "(SELECT 1)", "", try std.mem.concat(arena, u8, &.{ "), ", try nested(arena, "", try std.mem.concat(arena, u8, &.{ "(", beside, "), " }), 60, "(SELECT 1)", "", "") })) },
+        .{ null, try nested(arena, "SELECT * FROM (SELECT 1 AS a", " UNION ALL SELECT age FROM people", 499, "", "", ") WHERE a > 9") },
+        .{ error.TooManySelects, try nested(arena, "SELECT * FROM (SELECT 1 AS a", " UNION ALL SELECT age FROM people", 500, "", "", ") WHERE a > 9") },
+        // Each condition is computed in each of the `SELECT`s too.
+        .{ null, try nested(arena, "SELECT * FROM (SELECT 1 AS a UNION ALL SELECT age FROM people) WHERE a IN (", "1, ", 30_000, "2", "", ")") },
+        .{ null, try nested(arena, "SELECT * FROM (SELECT DISTINCT age AS a FROM people) WHERE a > 1", " AND a <> 2", 900, "", "", "") },
+        .{ error.TooManyTables, try nested(arena, "SELECT 1 FROM (SELECT 1 FROM people", ", people", 62, "", "", "), people, people") },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try bounded.expect(case[0], case[1]);
     }
 }
 

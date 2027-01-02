@@ -13,6 +13,8 @@
 //! * Anywhere else, the expression has to be text for sure: a column with the affinity TEXT, a `CAST` to it, or a `||`.
 //!
 //! A written `0` or `false` stays where it is, unlike `0.0`.
+//!
+//! The same places count if a condition from outside of a `SELECT` in a `FROM` is computed inside of it, before equal rows become one. Then the columns of the `SELECT` are the terms. `subquery.zig` asks for this.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -39,10 +41,19 @@ pub fn divide(arena: Allocator, having: *const Expression, terms: []const *const
     return .{ .rest = rest, .moved = divider.moved.items };
 }
 
+/// Whether the condition has the same answer for equal values of the columns of the table with the index `table`, and needs nothing else. `are_binary` tells of each column whether its collation is `BINARY`. Otherwise the
+/// column does not count.
+pub fn isSameForEqual(condition: *const Expression, definitions: []const *const Definition, table: usize, are_binary: []const bool) bool {
+    const divider: Divider = .{ .arena = undefined, .terms = &.{}, .definitions = definitions, .columns = .{ .table = table, .are_binary = are_binary } };
+    return divider.isMovable(condition, true);
+}
+
 const Divider = struct {
     arena: Allocator,
     terms: []const *const Expression,
     definitions: []const *const Definition,
+    /// More terms: some columns of one table.
+    columns: ?struct { table: usize, are_binary: []const bool } = null,
     moved: std.ArrayList(*const Expression) = .empty,
 
     /// Moves what can be moved, and returns the rest.
@@ -75,9 +86,14 @@ const Divider = struct {
     fn isMovable(self: *const Divider, expression: *const Expression, is_compared: bool) bool {
         const inner = resolve.withoutAlias(expression);
         for (self.terms) |term| if (isSameButCollate(inner, term)) return is_compared or self.isText(inner);
+        if (self.isColumn(resolve.withoutCollate(inner))) return is_compared or self.isText(inner);
         switch (inner.*) {
             .null, .number, .text, .blob, .variable => return true,
-            .name => |*reference| return reference.* == .boolean,
+            .name => |*reference| return switch (reference.*) {
+                .boolean => true,
+                .derived => |derived| derived.presence == null and self.isMovable(derived.expression, is_compared),
+                .column, .rowid, .merged, .alias => false,
+            },
             .unary => |*unary| return self.isMovable(unary.operand, switch (unary.operator) {
                 .not, .is_null, .not_null => true,
                 .negate, .plus, .bit_not => false,
@@ -94,6 +110,14 @@ const Divider = struct {
             .cast => |*cast| return self.isMovable(cast.operand, false),
             .call => |*call| return !resolve.isAggregate(call.name.text, call.arguments.len) and self.areMovable(call.arguments, false),
         }
+    }
+
+    /// Whether the expression is one of `columns`.
+    fn isColumn(self: *const Divider, expression: *const Expression) bool {
+        const columns = self.columns orelse return false;
+        if (expression.* != .name or expression.name != .column) return false;
+        const column = expression.name.column;
+        return column.table == columns.table and columns.are_binary[column.index];
     }
 
     fn areCompared(binary: *const Expression.Binary) bool {

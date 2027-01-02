@@ -32,6 +32,9 @@
 //! anywhere in the table, and then a page is read again and again. So this is done only if the caller needs few rows, or nothing from the table. It ends with `error.OrderNotWorthIt` after
 //! too many pages. Each way to read the rows stays the same until `Scan.restartWithout`.
 //!
+//! A `SELECT` in the `FROM` can be a table too. `subquery.zig` gives its rows then, and there is no rowid and no index to find them with. If it is the first table, its rows pass through one by one. Otherwise all of them
+//! are kept there, so that they are the same each time, in the same order.
+//!
 //! The conditions that belong to a `LEFT JOIN` are computed before the others, and tell which rows of its table match. If there is none for
 //! the current row of the tables before it, a row of NULLs is given in their place. The others are computed for that one too.
 //!
@@ -61,6 +64,7 @@ const Outer = @import("conditions.zig").Outer;
 const record = @import("record.zig");
 const resolve = @import("resolve.zig");
 const rowid_range = @import("rowid_range.zig");
+const subquery = @import("subquery.zig");
 
 /// The maximum amount of memory kept for the next row, so that the memory of a large row is not
 /// held after it has been read.
@@ -274,6 +278,8 @@ pub const Plan = struct {
     /// One of the tables that the rows are made of.
     pub const Table = struct {
         entry: *const Entry,
+        /// What gives the rows, if it is a `SELECT` in the `FROM`.
+        subquery: ?*const subquery.Subquery = null,
         /// Whether the table is read from its last row to its first.
         is_backward: bool,
     };
@@ -309,7 +315,11 @@ pub const Plan = struct {
 };
 
 /// The errors of finding a row and computing its conditions.
-pub const Error = Cursor.Error || evaluate.Error;
+pub const Error = Cursor.Error || evaluate.Error || error{
+    /// The value of a `LIMIT` or `OFFSET` is not an integer, and not a real number or text that equals
+    /// one. sqlite3 refuses it even if there are no rows. This module finds only those in the `FROM`.
+    DatatypeMismatch,
+};
 
 /// The errors of `Scan.next`.
 pub const NextError = Error || error{
@@ -317,17 +327,45 @@ pub const NextError = Error || error{
     OrderNotWorthIt,
 };
 
-/// Gives the rows of a `Plan`. Call `addCursor` for each table, `start` once, and then `next` for each row. After an error, only
+/// What gives the rows of one table.
+///
+/// This is no union, because a debug build puts copies of a union on the stack, and a `Cursor` is large. `SELECT`s can be hundreds deep in each other.
+pub const Origin = struct {
+    /// A `SELECT` in the `FROM`. null for a table.
+    subquery: ?*subquery.Run = null,
+    /// Only for a table.
+    cursor: Cursor = undefined,
+
+    fn deinit(self: *Origin) void {
+        if (self.subquery) |run| run.deinit() else self.cursor.deinit();
+    }
+};
+
+/// What changes if everything is read without an index and in the written order.
+pub const Plainer = enum {
+    nothing,
+    /// The rows are found in another way, but come in the same order.
+    way,
+    /// Their order changes too.
+    order,
+
+    /// The one of the two that changes more.
+    pub fn max(a: Plainer, b: Plainer) Plainer {
+        return if (@backingInt(a) > @backingInt(b)) a else b;
+    }
+};
+
+/// Gives the rows of a `Plan`. Call `addOrigin` for each table, `start` once, and then `next` for each row. After an error, only
 /// `restartWithout` and `deinit` can be called.
 pub const Scan = struct {
     plan: *const Plan,
     /// One for each of `Plan.tables`, once all were added.
-    cursors: std.ArrayList(Cursor),
-    /// One for each of `cursors`. They are there from `start` on.
+    origins: std.ArrayList(Origin),
+    /// One for each of `origins`. They are there from `start` on.
     levels: []Level = &.{},
     /// Whether something of a row is still needed after the next one was read. Then what is read adds to what the statement can hold.
     keeps_rows: bool,
-    /// Owns `levels` and what they point to. Its own allocator has `cursors`, which stay when that is freed.
+    /// Owns `levels` and what they point to. Its own allocator has `origins`, which stay when that is freed.
     arena: std.heap.ArenaAllocator,
     /// Whether the first row was asked for.
     is_started: bool = false,
@@ -449,30 +487,44 @@ pub const Scan = struct {
 
     /// Reads and computes nothing.
     pub fn init(gpa: Allocator, plan: *const Plan, keeps_rows: bool) Allocator.Error!Scan {
-        const cursors: std.ArrayList(Cursor) = try .initCapacity(gpa, plan.tables.len);
-        return .{ .plan = plan, .cursors = cursors, .keeps_rows = keeps_rows, .arena = .init(gpa) };
+        const origins: std.ArrayList(Origin) = try .initCapacity(gpa, plan.tables.len);
+        return .{ .plan = plan, .origins = origins, .keeps_rows = keeps_rows, .arena = .init(gpa) };
     }
 
-    /// Takes `cursor`, which has not been moved yet and is on the next one of `Plan.tables`.
-    pub fn addCursor(self: *Scan, cursor: Cursor) void {
-        self.cursors.appendAssumeCapacity(cursor);
+    /// Takes `origin`, which has not been moved yet and is the one of the next of `Plan.tables`.
+    pub fn addOrigin(self: *Scan, origin: Origin) void {
+        self.origins.appendAssumeCapacity(origin);
+    }
+
+    /// The cursor of the table with this index, which is one of the file.
+    fn cursorOf(self: *const Scan, table: usize) *Cursor {
+        return &self.origins.items[table].cursor;
+    }
+
+    /// What `restartWithout` changes for the `SELECT`s in the `FROM` if no index is used any more.
+    pub fn plainerInside(self: *const Scan) Plainer {
+        var most: Plainer = .nothing;
+        for (self.origins.items) |*origin| if (origin.subquery) |run| {
+            most = .max(most, run.rows.plainer());
+        };
+        return most;
     }
 
     /// Frees the memory and the cursors.
     pub fn deinit(self: *Scan) void {
         // These can have pages too, and the last cursor releases the lock.
         self.freeLevels();
-        for (self.cursors.items) |*cursor| cursor.deinit();
-        self.cursors.deinit(self.arena.child_allocator);
+        for (self.origins.items) |*origin| origin.deinit();
+        self.origins.deinit(self.arena.child_allocator);
         self.arena.deinit();
         self.* = undefined;
     }
 
     /// Forgets everything but the plan and the cursors, so that `start` can be called again. From then on, `avoided` is not used. This can be called after an
-    /// error too.
+    /// error too. The `SELECT`s in the `FROM` start again as well, and use no index either if that is avoided.
     pub fn restartWithout(self: *Scan, avoided: Avoided) void {
         // The pages of the tables can be in the way of the trees that are read first now.
-        self.finish();
+        self.finishWith(avoided);
         self.freeLevels();
         self.is_started = false;
         self.has_no_rows = false;
@@ -489,7 +541,7 @@ pub const Scan = struct {
         @memcpy(left, places);
         for (left, 0..) |*place, i| while (place.* != i) {
             const to = place.*;
-            std.mem.swap(Cursor, &self.cursors.items[i], &self.cursors.items[to]);
+            std.mem.swap(Origin, &self.origins.items[i], &self.origins.items[to]);
             std.mem.swap(usize, place, &left[to]);
         };
         self.plan = plan;
@@ -503,12 +555,22 @@ pub const Scan = struct {
 
     /// Returns the borrowed pages once no more rows are needed. After this, only `restartWithout` and `deinit` can be called.
     pub fn finish(self: *Scan) void {
+        self.finishWith(.nothing);
+    }
+
+    /// `avoided` is for the `SELECT`s in the `FROM`. Each of them starts again only once here, because that goes on for those inside of it.
+    fn finishWith(self: *Scan, avoided: Avoided) void {
+        self.returnPages();
+        for (self.origins.items) |*origin| if (origin.subquery) |run| run.restart(avoided);
+    }
+
+    fn returnPages(self: *Scan) void {
         for (self.levels) |*level| {
             if (level.found == .ordered) level.found.ordered.cursor.path.reset(.none);
             if (level.item_walk) |*walk| walk.cursor.path.reset(.none);
             if (level.held) |*held| held.clear();
         }
-        for (self.cursors.items) |*cursor| switch (cursor.tree) {
+        for (self.origins.items) |*origin| if (origin.subquery == null) switch (origin.cursor.tree) {
             inline else => |*tree| tree.path.reset(.none),
         };
     }
@@ -533,7 +595,7 @@ pub const Scan = struct {
     /// Computes what does not depend on a row. No row is read. `wanted` is how many rows are needed if they come in the order that `Plan.init` was asked for, or null if that is all of
     /// them.
     pub fn start(self: *Scan, memory: *evaluate.Memory, wanted: ?u64) Error!void {
-        self.levels = try self.arena.allocator().alloc(Level, self.cursors.items.len);
+        self.levels = try self.arena.allocator().alloc(Level, self.origins.items.len);
         for (self.levels) |*level| level.* = .{ .memory = .init(memory.budget), .found_memory = .init(memory.budget), .wanted_memory = .init(memory.budget) };
         self.has_no_rows = !try areTrue(memory, self.plan.conditions.constant, &.{});
         // The values for the other tables are computed only if there is a row before them.
@@ -557,7 +619,8 @@ pub const Scan = struct {
             if (self.levels.len == 0) memory.budget.allow(allowance_per_row);
             for (self.levels, 0..) |*level, table| {
                 // Nothing was read for a row of NULLs.
-                if (!level.is_null_row and try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
+                // What is read for the rows of a `SELECT` was counted there.
+                if (!level.is_null_row and self.origins.items[table].subquery == null and try self.countOnce(table, .row)) memory.budget.allow(allowance_per_row);
             }
         }
         return values;
@@ -568,42 +631,52 @@ pub const Scan = struct {
     ///
     /// Every value that is read from a table comes through here, so that it adds to what the statement can hold before anything
     /// copies it.
-    pub fn read(self: *Scan, memory: *evaluate.Memory, needs: *const Needs, values: []record.Value) Cursor.Error!void {
+    pub fn read(self: *Scan, memory: *evaluate.Memory, needs: *const Needs, values: []record.Value) Error!void {
         for (needs.by_table) |*of_table| {
             if (self.levels[of_table.table].is_null_row) {
                 of_table.setNulls(values);
                 continue;
             }
-            const arena = memory.uncounted();
-            const level = &self.levels[of_table.table];
-            const cursor = &self.cursors.items[of_table.table];
-            const held_values = if (level.held_walk) |*walk| walk.row.values else null;
-            if (held_values) |held| of_table.takeHeld(level.held.?.plan, held, level.held_walk.?.row.place.rowid, values) else switch (level.found) {
-                .items => {
-                    const walk = &level.item_walk.?;
-                    try of_table.readItem(arena, &walk.cursor, walk.cover, walk.rowid, values);
-                },
-                .ordered => |*walk| {
-                    const cover = &walk.ordered.cover;
-                    if (of_table.isIn(cover)) {
-                        try of_table.readItem(arena, &walk.cursor, cover, walk.rowid, values);
-                    } else {
-                        try walk.findRow(arena, cursor);
-                        try of_table.read(arena, cursor, values);
-                    }
-                },
-                .anything, .rowids, .rows, .keys => try of_table.read(arena, cursor, values),
+            if (self.origins.items[of_table.table].subquery) |run| {
+                for (of_table.stored) |*stored| values[stored.place] = Cursor.convertStored(try run.value(stored.position), stored.column.*);
+                continue;
             }
-            if (!self.keeps_rows or !try self.countOnce(of_table.table, needs.purpose)) continue;
-            for (of_table.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
-                .text, .blob => |content| allowed_copies *| content.len,
-                .null, .integer, .real => 0,
-            });
+            try self.readTable(memory, needs.purpose, of_table, values);
         }
+    }
+
+    /// The part of `read` for a table of the file.
+    fn readTable(self: *Scan, memory: *evaluate.Memory, purpose: Needs.Purpose, of_table: *const TableNeeds, values: []record.Value) Cursor.Error!void {
+        const arena = memory.uncounted();
+        const level = &self.levels[of_table.table];
+        const cursor = self.cursorOf(of_table.table);
+        const held_values = if (level.held_walk) |*walk| walk.row.values else null;
+        if (held_values) |held| of_table.takeHeld(level.held.?.plan, held, level.held_walk.?.row.place.rowid, values) else switch (level.found) {
+            .items => {
+                const walk = &level.item_walk.?;
+                try of_table.readItem(arena, &walk.cursor, walk.cover, walk.rowid, values);
+            },
+            .ordered => |*walk| {
+                const cover = &walk.ordered.cover;
+                if (of_table.isIn(cover)) {
+                    try of_table.readItem(arena, &walk.cursor, cover, walk.rowid, values);
+                } else {
+                    try walk.findRow(arena, cursor);
+                    try of_table.read(arena, cursor, values);
+                }
+            },
+            .anything, .rowids, .rows, .keys => try of_table.read(arena, cursor, values),
+        }
+        if (!self.keeps_rows or !try self.countOnce(of_table.table, purpose)) return;
+        for (of_table.stored) |stored| memory.budget.allow(allowance_per_value +| switch (values[stored.place]) {
+            .text, .blob => |content| allowed_copies *| content.len,
+            .null, .integer, .real => 0,
+        });
     }
 
     /// Whether the current row of the table with this index did not add to what the statement can hold for this purpose yet. From now on, it did.
     fn countOnce(self: *Scan, table: usize, purpose: Needs.Purpose) Allocator.Error!bool {
+        if (purpose == .one_column) return true;
         const level = &self.levels[table];
         const gpa = level.memory.budget.gpa;
         const purposes = if (self.readsOtherRows(table)) purposes: {
@@ -631,7 +704,7 @@ pub const Scan = struct {
     /// if the row is missed in what the statement can hold, the statement runs again without it.
     fn rowKey(self: *const Scan, table: usize) ?i64 {
         const level = &self.levels[table];
-        const cursor = &self.cursors.items[table];
+        const cursor = self.cursorOf(table);
         const has_rowids = cursor.tree == .rows;
         const place = if (level.found == .items) place: {
             const walk = &level.item_walk.?;
@@ -663,7 +736,7 @@ pub const Scan = struct {
         const level = &self.levels[table];
         if (self.avoided != .nothing or level.first_row_error != null) return false;
         if (level.ranges) |ranges| if (ranges.len == 0) return false;
-        const path = switch (self.cursors.items[table].tree) {
+        const path = switch (self.cursorOf(table).tree) {
             inline else => |*tree| &tree.path,
         };
         // Each of the rows can be on a page of its own, and finding it takes some more.
@@ -671,7 +744,7 @@ pub const Scan = struct {
         var page_limit: ?u64 = null;
         if (!needs_few and !ordered.has_all) {
             const count = wanted orelse return false;
-            page_limit = try OrderedWalk.pageLimit(&self.cursors.items[table]);
+            page_limit = try OrderedWalk.pageLimit(self.cursorOf(table));
             if (count > page_limit.? / 2) return false;
         }
         // The values are needed until the last row, so they stay in `level.found_memory`.
@@ -717,7 +790,7 @@ pub const Scan = struct {
     /// The part of `findWithIndex` that reads the index. Returns null if it should not be used.
     fn searchIndex(self: *Scan, table: usize, search: *const index_search.Search) Error!?Found {
         const level = &self.levels[table];
-        const path = switch (self.cursors.items[table].tree) {
+        const path = switch (self.cursorOf(table).tree) {
             inline else => |*tree| &tree.path,
         };
         // After the last row of a range, it can still have the pages of that one. The index can need the room in the cache.
@@ -843,10 +916,10 @@ pub const Scan = struct {
     /// the first two tables, from the first `LEFT JOIN` on, and for a table without rowids. No cursor of these tables may be at a row that is still
     /// needed.
     fn hasEmptyTable(self: *Scan, table: usize) Error!bool {
-        for (self.plan.conditions.by_table, self.cursors.items, 0..) |*conditions, *cursor, i| {
+        for (self.plan.conditions.by_table, self.origins.items, 0..) |*conditions, *origin, i| {
             if (conditions.matching != null) return false;
-            if (i < @max(table, 2) or cursor.tree == .keys) continue;
-            if (!try cursor.first()) return true;
+            if (i < @max(table, 2) or origin.subquery != null or origin.cursor.tree == .keys) continue;
+            if (!try origin.cursor.first()) return true;
         }
         return false;
     }
@@ -914,7 +987,7 @@ pub const Scan = struct {
             .rowids => |rowids| level.walk = .{ .ranges = rowids, .is_backward = is_backward, .has_every_row = true },
             .items => |items| {
                 const search = &conditions.index.?;
-                const path = switch (self.cursors.items[table].tree) {
+                const path = switch (self.cursorOf(table).tree) {
                     inline else => |*tree| &tree.path,
                 };
                 if (level.item_walk) |*walk| walk.cursor.deinit();
@@ -960,7 +1033,11 @@ pub const Scan = struct {
     /// Moves to the next row of `Level.held_walk`. Returns false when there are no more. The cursor is at the row only if that has to be read.
     fn nextHeld(self: *Scan, table: usize) Error!bool {
         const level = &self.levels[table];
-        const cursor = &self.cursors.items[table];
+        if (self.origins.items[table].subquery) |run| {
+            const row = level.held_walk.?.next(&level.held.?) orelse return false;
+            return run.goTo(@intCast(row.place.rowid));
+        }
+        const cursor = self.cursorOf(table);
         const row = level.held_walk.?.next(&level.held.?) orelse {
             if (level.item_walk) |*walk| walk.cursor.path.reset(.none);
             switch (cursor.tree) {
@@ -1003,11 +1080,13 @@ pub const Scan = struct {
     fn hold(self: *Scan, table: usize, arena: Allocator, key: []const record.Value) Error!void {
         const level = &self.levels[table];
         const held = &level.held.?;
+        // Its rows are in memory already, so only their places are kept.
+        if (self.origins.items[table].subquery != null) return held.addPlace(key, level.row_number, .{ .rowid = @intCast(level.row_number), .item = null });
         if (level.found == .items) {
             const walk = &level.item_walk.?;
             return held.add(arena, key, level.row_number, .{ .rowid = walk.rowid, .item = walk.cursor.itemPlace() }, try walk.cursor.path.contentReader(), held.plan.in_item);
         }
-        const place: HeldRows.Place, const content = switch (self.cursors.items[table].tree) {
+        const place: HeldRows.Place, const content = switch (self.cursorOf(table).tree) {
             .rows => |*rows| .{ .{ .rowid = rows.currentRowid(), .item = null }, try rows.path.contentReader() },
             .keys => |*keys| .{ .{ .rowid = 0, .item = keys.itemPlace() }, try keys.path.contentReader() },
         };
@@ -1019,8 +1098,6 @@ pub const Scan = struct {
     fn advance(self: *Scan, table: usize) NextError!bool {
         const level = &self.levels[table];
         if (!level.is_prepared) try self.prepare(table, null);
-        const cursor = &self.cursors.items[table];
-        const is_backward = self.plan.tables[table].is_backward;
         if (level.is_null_row) {
             level.is_null_row = false;
             level.is_at_row = false;
@@ -1032,17 +1109,13 @@ pub const Scan = struct {
             try self.enter(table);
             if (self.has_no_rows) return false;
         }
-        level.is_at_row = if (level.held_walk != null) try self.nextHeld(table) else switch (level.found) {
-            .anything, .rowids => if (level.walk) |*walk|
-                try walk.next(cursor)
-            else if (is_backward)
-                try if (is_first) cursor.last() else cursor.previous()
-            else
-                try if (is_first) cursor.first() else cursor.next(),
-            .items => try level.item_walk.?.next(),
-            .ordered => |*walk| try walk.next(cursor),
-            inline .rows, .keys => |*rows| try rows.next(&cursor.tree.keys),
-        };
+        level.is_at_row = if (level.held_walk != null)
+            try self.nextHeld(table)
+        else if (self.origins.items[table].subquery) |run|
+            // The first table is read only once.
+            try if (is_first) run.first(table == 0, self.keeps_rows) else run.next()
+        else
+            try self.moveCursor(table, is_first);
         if (!level.is_at_row) {
             if (level.held_walk == null) if (level.held) |*held| held.finish();
             // While the rows that never matched are given, the table is not read for a row before it.
@@ -1054,6 +1127,24 @@ pub const Scan = struct {
         level.row_number = if (level.held_walk) |*walk| walk.row.number else if (is_first) 0 else level.row_number + 1;
         if (table == 0) level.counted.clearRetainingCapacity();
         return level.first_row_error orelse true;
+    }
+
+    /// The part of `advance` that moves the cursor of a table of the file.
+    fn moveCursor(self: *Scan, table: usize, is_first: bool) NextError!bool {
+        const level = &self.levels[table];
+        const cursor = self.cursorOf(table);
+        const is_backward = self.plan.tables[table].is_backward;
+        return switch (level.found) {
+            .anything, .rowids => if (level.walk) |*walk|
+                try walk.next(cursor)
+            else if (is_backward)
+                try if (is_first) cursor.last() else cursor.previous()
+            else
+                try if (is_first) cursor.first() else cursor.next(),
+            .items => try level.item_walk.?.next(),
+            .ordered => |*walk| try walk.next(cursor),
+            inline .rows, .keys => |*rows| try rows.next(&cursor.tree.keys),
+        };
     }
 
     /// Forgets what `memory` has of the previous row. Returns room for the values of the current one, with those of this table and of
@@ -1133,6 +1224,8 @@ pub const Needs = struct {
         arguments,
         /// What is beside the aggregate functions.
         group_values,
+        /// For one column of the result alone. There is only one table then, and this is asked for only once for each row and column, so it always counts.
+        one_column,
     };
 
     /// For the places from `start` to `end`. `sources` are those of all places.
@@ -1143,7 +1236,7 @@ pub const Needs = struct {
     }
 
     /// For some of the places.
-    fn ofPlaces(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, places: []const usize, purpose: Purpose) Allocator.Error!Needs {
+    pub fn ofPlaces(arena: Allocator, definitions: []const *const Definition, sources: []const evaluate.Source, places: []const usize, purpose: Purpose) Allocator.Error!Needs {
         var by_table: std.ArrayList(TableNeeds) = .empty;
         for (definitions, 0..) |definition, table| {
             const found: TableNeeds = try .init(arena, table, definition, sources, places);

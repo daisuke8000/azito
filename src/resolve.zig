@@ -1,6 +1,9 @@
 //! Finds what the names in a `SELECT` statement stand for: a column of one of its tables, the rowid of one, or
 //! another column of the result. The rules are those of sqlite3 3.55.
 //!
+//! A `SELECT` in a `FROM` is like a table whose columns are those of its result. `subquery.zig` tells what these are. It is either a table of `Query.tables`, whose rows somebody else has to find, or its own tables
+//! take its place there. Then a name for one of its columns stands for the expression of that, and its conditions count as part of the `WHERE`. `isInlined` tells when.
+//!
 //! A name that more than one table has is refused, unless a `USING` or a `NATURAL JOIN` makes one column of them. Joins in
 //! parentheses that sqlite3 takes for a table of their own are not supported.
 //!
@@ -24,8 +27,11 @@ const max_depth = @import("sql_expression.zig").max_depth;
 const Name = @import("sql_expression.zig").Name;
 const parseDefinition = @import("create_table.zig").parse;
 const readNumber = @import("sql_token.zig").readNumber;
+const Affinity = @import("create_table.zig").Affinity;
 const Reader = @import("sql_select.zig").Reader;
 const Select = @import("sql_select.zig").Select;
+const subquery = @import("subquery.zig");
+const Subquery = subquery.Subquery;
 const Tree = @import("sql_expression.zig").Tree;
 const Written = @import("sql_expression.zig").Expression;
 const testing = std.testing;
@@ -39,6 +45,8 @@ pub const max_columns = 2000;
 /// counts as all parts of that column. A constant, a name, and an operator are one part each.
 ///
 /// A name that stands for the columns of several tables counts as one part more for each of them.
+///
+/// A name for a column of a `SELECT` in the `FROM` can count as all parts of that column too. Besides, each such `SELECT` counts as `subquery.parts_of_each`, and each of its columns as `subquery.parts_of_column`.
 ///
 /// If `SELECT`s are combined, the parts of all of them count together, and those of the `ORDER BY` once for each `SELECT` that it is looked up in.
 ///
@@ -89,7 +97,7 @@ pub const Error = Allocator.Error || error{
     ColumnCountMismatch,
     /// A term of the `ORDER BY` of combined `SELECT`s is not a column of any of them.
     UnmatchedOrderTerm,
-    /// There is a join in parentheses, `SELECT`s are combined but not looked up one by one with a `Combination`, or a table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
+    /// There is a join in parentheses, `SELECT`s are combined but not looked up one by one with a `Combination`, there is a `SELECT` in the `FROM` that is not in `Scope.subqueries`, or a table is `sqlite_schema`, a view, a virtual table, or one whose statement cannot be read.
     Unsupported,
 };
 
@@ -102,6 +110,9 @@ pub const Reference = union(enum) {
     /// The columns of several tables that a `FULL JOIN` makes one of. The value is that of the first one that is not NULL, but
     /// the affinity and the collation are those of the first one. There are at least two, and each is a `column` or a `rowid`.
     merged: []const Reference,
+    /// A column of a `SELECT` in the `FROM` whose tables took its place. It counts as a column with the affinity and the collation of that one. If it is only the name of a column of a table,
+    /// the name stands for that and not for this.
+    derived: *const Derived,
     /// The word `true` or `false`. It is the number 1 or 0, but right after an `IS` or `IS NOT`, or
     /// with only a `COLLATE` around it there, it asks whether the left side is true or false.
     boolean: bool,
@@ -115,6 +126,25 @@ pub const Reference = union(enum) {
         table: usize = 0,
         /// The index in `Definition.columns`.
         index: usize,
+    };
+
+    /// A column that is computed from those of other tables.
+    pub const Derived = struct {
+        expression: *const Expression,
+        /// null if it has none, as an expression.
+        affinity: ?Affinity,
+        collation: []const u8,
+        /// If the `SELECT` is on the right side of a `LEFT JOIN`, something of its only table that is NULL only in the row of NULLs. Then the column is NULL too. It is a `column` or a `rowid`.
+        presence: ?Presence,
+        /// How many parts `expression` has, as `max_parts` counts them.
+        part_count: usize,
+
+        /// What tells whether there is a row.
+        pub const Presence = struct {
+            reference: Reference,
+            /// The index of its table in `Query.tables`.
+            table: usize,
+        };
     };
 
     /// Writes a column as `c` and its index, whatever its name is, and an alias as what it stands for. Before a column of any table
@@ -137,6 +167,7 @@ pub const Reference = union(enum) {
                 try out.writeByte(')');
             },
             .boolean => |value| try out.writeAll(if (value) "TRUE" else "FALSE"),
+            .derived => |derived| try derived.expression.format(out),
             .alias => |expression| try expression.format(out),
         }
     }
@@ -315,6 +346,8 @@ pub const Query = struct {
     /// Conditions that are written in an `ON`, but count as part of the `WHERE`, even with a `LEFT JOIN`. As in sqlite3, these are the
     /// ones between the outer `AND`s that are only the name of a column of the result, with or without a `COLLATE`.
     moved: []const *const Expression,
+    /// The `WHERE`s of the `SELECT`s whose tables are among `tables`, the innermost first. As in sqlite3, they come before `where`. Those on the right side of a `LEFT JOIN` are in `Table.inner_where`.
+    inner_wheres: []const *const Expression,
     /// Every `ON` as it is written, in the order of the tables. If there is no `LEFT`, `RIGHT`, or `FULL JOIN`, sqlite3 takes the
     /// `WHERE` and then these for one long condition with `AND`s in between.
     ons: []const *const Expression,
@@ -329,12 +362,16 @@ pub const Query = struct {
     /// Empty if there is no `ORDER BY`. For numbers, the same as for `group_by`.
     order_by: []const OrderTerm,
     limit: ?Limit,
+    /// How many parts all expressions have, as `max_parts` counts them, with those of the `SELECT`s before this one.
+    part_count: usize,
 
     /// One column of the result.
     pub const Column = struct {
         expression: Expression,
         /// The name after `AS`, or that of the column if it comes from a `*`. null if there is neither.
         name: ?[]const u8,
+        /// The one that a `SELECT` around this one sees, before equal ones are told apart. `subquery.nameOf` tells what it is.
+        outer_name: []const u8,
         /// Whether there is an aggregate function in `expression`.
         has_aggregate: bool,
         /// How many parts `expression` has, as `max_parts` counts them.
@@ -347,10 +384,16 @@ pub const Query = struct {
     pub const Table = struct {
         entry: *const Entry,
         definition: *const Definition,
+        /// What gives the rows, if it is a `SELECT` in the `FROM`. Then `entry` and `definition` belong to that, and nothing of them is in the file.
+        subquery: ?*Subquery = null,
         index: Select.IndexChoice,
         /// This is `.inner` for the first one.
         join: Select.Join,
         condition: Condition,
+        /// The `ON`, as it is written.
+        on: ?*const Expression = null,
+        /// If this is the only table of a `SELECT` on the right side of a `LEFT JOIN`, the conditions of that. They belong to the join, and come before its own.
+        inner_where: []const *const Expression = &.{},
 
         /// Which rows of the two sides belong together.
         pub const Condition = union(enum) {
@@ -376,6 +419,8 @@ pub const Query = struct {
     /// One term of `ORDER BY`.
     pub const OrderTerm = struct {
         expression: Expression,
+        /// The index of the column of this query's own result whose name or number is written. null if it is another expression, or if the term comes from a `SELECT` in the `FROM` that is inlined.
+        column: ?usize,
         is_descending: bool,
         /// Where NULL goes.
         nulls: @FieldType(Select.OrderTerm, "nulls"),
@@ -400,9 +445,9 @@ pub const Combination = struct {
     /// How many parts all of them have, as `max_parts` counts them.
     part_count: usize = 0,
 
-    /// Like `resolve` for one `SELECT` alone. As in sqlite3, a term of the `ORDER BY` is a column of the first `SELECT` that has one with its name, or else one that is written like it.
-    pub fn resolve(self: *Combination, arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
-        return resolveSelect(arena, select, entries, null, self);
+    /// Like `resolveInOrder` for one `SELECT` alone, in the written order. As in sqlite3, a term of the `ORDER BY` is a column of the first `SELECT` that has one with its name, or else one that is written like it.
+    pub fn resolve(self: *Combination, arena: Allocator, select: *const Select, scope: Scope) Error!Query {
+        return resolveSelect(arena, select, scope, null, self);
     }
 
     /// Checks that every term of the `ORDER BY` was found.
@@ -421,16 +466,32 @@ pub const Combination = struct {
     }
 };
 
+/// What the names of tables are looked up in.
+pub const Scope = struct {
+    /// All rows of `sqlite_schema`.
+    entries: []const Entry,
+    /// Every `SELECT` in a `FROM` of the statement.
+    subqueries: *const subquery.Set = &.none,
+    /// Whether the `SELECT` is one of several that are combined. Then it takes over no `ORDER BY` and no `LIMIT` from one in its `FROM`, as in sqlite3. A condition from outside could not be computed in it otherwise.
+    is_combined: bool = false,
+
+    /// Returns null if the item of the `FROM` is not a `SELECT`.
+    fn subqueryOf(self: Scope, source: *const Select.Source) error{Unsupported}!?*Subquery {
+        return if (source.object != .select) null else self.subqueries.find(source.object.select) orelse error.Unsupported;
+    }
+};
+
 /// Finds what the names in `select` stand for. `entries` are all rows of `sqlite_schema`. The result is
 /// owned by `arena` and also points into `select` and `entries`.
 pub fn resolve(arena: Allocator, select: *const Select, entries: []const Entry) Error!Query {
-    return resolveInOrder(arena, select, entries, null);
+    return resolveInOrder(arena, select, .{ .entries = entries }, null);
 }
 
 /// Like `resolve`, but `Query.tables` are in another order than the written one. `order` has the place where each of them is written, counting from 0. All of them have to be
 /// joined with `.inner`. Everything else is as it is written: the names mean the same, also the one of a `USING`, and so do the order of the columns of a `*` and the two sides of each condition.
-pub fn resolveInOrder(arena: Allocator, select: *const Select, entries: []const Entry, order: ?[]const usize) Error!Query {
-    return resolveSelect(arena, select, entries, order, null);
+/// The tables of a `SELECT` that is inlined count as written in its place.
+pub fn resolveInOrder(arena: Allocator, select: *const Select, scope: Scope, order: ?[]const usize) Error!Query {
+    return resolveSelect(arena, select, scope, order, null);
 }
 
 /// Finds what the names in a `LIMIT` stand for, which cannot be a column.
@@ -443,111 +504,282 @@ pub fn resolveLimit(arena: Allocator, limit: *const Select.Limit) Error!Query.Li
 }
 
 /// `combination` is given if `select` is one of several that are combined.
-fn resolveSelect(arena: Allocator, select: *const Select, entries: []const Entry, order: ?[]const usize, combination: ?*Combination) Error!Query {
-    if (select.rest.len > 0) return error.Unsupported;
-    if (select.from.len > max_read_tables) return error.TooManyTables;
-    for (select.from) |*written| if (written.object == .group) return error.Unsupported;
-    // Of several mistakes, the one that is found first is mostly the same as in sqlite3 with this order.
-    const tables = try arena.alloc(Query.Table, select.from.len);
-    const sources = try arena.alloc(Source, select.from.len);
-    const written_places = try arena.alloc(usize, select.from.len);
-    for (written_places, 0..) |*place, i| place.* = i;
-    if (order) |given| for (given, 0..) |written, place| {
-        written_places[written] = place;
-    };
-    for (tables, sources, select.from, written_places) |*table, *source, *written, place| {
-        table.* = try findTable(&written.object.table, entries);
-        table.join = written.join;
-        const is_shared = try arena.alloc(bool, table.definition.columns.len);
-        @memset(is_shared, false);
-        source.* = .{ .name = written.alias orelse written.object.table.name, .definition = table.definition, .place = place, .join = written.join, .is_shared = is_shared };
-    }
-    var resolver: Resolver = .{ .arena = arena, .sources = sources, .part_count = if (combination) |all| all.part_count else 0 };
-    for (tables, select.from, 0..) |*table, *written, i| table.condition = switch (written.condition) {
-        // The names in an `ON` are looked up together with those in the `WHERE`.
-        .none, .on => .none,
-        .natural => .{ .equal = try resolver.naturalPairs(i) },
-        .using => |names| .{ .equal = try resolver.usingPairs(i, names) },
-    };
-
-    const limit: ?Query.Limit = if (select.limit) |*limit| try resolveLimit(arena, limit) else null;
-
-    // A column of the result cannot use the names of the others, so they are not there yet.
-    resolver.columns = try resolver.resultColumns(select.columns);
-
-    const is_aggregated = select.group_by.len > 0 or for (resolver.columns) |*column| {
-        if (column.has_aggregate) break true;
-    } else false;
-    if (select.having != null and !is_aggregated) return error.MisusedHaving;
-    resolver.allows_aggregate = true;
-    const having = if (select.having) |*having| try resolver.expression(having) else null;
-    resolver.allows_aggregate = false;
-    // sqlite3 refuses one in a `WHERE` right away only if the statement gives a row for each row of the table.
-    resolver.allows_calls = is_aggregated;
-    const where = if (select.where) |*where| try resolver.expression(where) else null;
-    const has_right_join = resolver.lastRightJoin() != null;
-    var moved: std.ArrayList(*const Expression) = .empty;
-    var ons: std.ArrayList(*const Expression) = .empty;
-    var uses_later_table = false;
-    for (tables, select.from, 0..) |*table, *written, i| if (written.condition == .on) {
-        resolver.last_table = 0;
-        const condition = try resolver.node(&written.condition.on);
-        try ons.append(arena, condition);
-        var kept: std.ArrayList(*const Expression) = .empty;
-        try splitOn(arena, condition, &kept, &moved);
-        table.condition = .{ .on = kept.items };
-        // sqlite3 does not look at one that is moved as a whole.
-        if (condition.* == .name and condition.name == .alias) continue;
-        const is_outer = switch (table.join) {
-            .inner, .cross => false,
-            .left, .right, .full => true,
-        };
-        uses_later_table = uses_later_table or (resolver.last_table > i and (is_outer or has_right_join));
-    };
-    resolver.allows_aggregate = true;
-    resolver.allows_calls = true;
-    if (@max(select.order_by.len, select.group_by.len) > max_columns) return error.TooManyColumns;
-    const order_by = try arena.alloc(Query.OrderTerm, select.order_by.len);
-    for (order_by, select.order_by) |*term, *written| term.* = .{
-        .expression = (try resolver.term(&written.expression, .order)).expression,
-        .is_descending = written.is_descending,
-        .nulls = written.nulls,
-    };
-    if (combination) |all| try all.findTerms(&resolver);
-    resolver.allows_aggregate = false;
-    resolver.allows_calls = false;
-    const group_by = try arena.alloc(Expression, select.group_by.len);
-    const group_columns = try arena.alloc(?usize, select.group_by.len);
-    for (group_by, group_columns, select.group_by) |*term, *column, *written| {
-        const resolved = try resolver.term(written, .group);
-        term.* = resolved.expression;
-        column.* = resolved.column;
-        if (resolved.column == null) for (resolver.columns, 0..) |*other, i| {
-            if (isSame(term, &other.expression)) column.* = i;
-        };
-    }
-    // sqlite3 finds these only after all names are known.
-    if (uses_later_table) return error.TableNotJoinedYet;
+fn resolveSelect(arena: Allocator, select: *const Select, scope: Scope, order: ?[]const usize, combination: ?*Combination) Error!Query {
+    const places = if (order) |given| places: {
+        const places = try arena.alloc(usize, given.len);
+        for (given, 0..) |written, place| places[written] = place;
+        break :places places;
+    } else null;
+    var joined: Joined = .{ .arena = arena, .scope = scope, .places = places };
+    var query = try joined.resolve(select, combination, combination != null or scope.is_combined, if (combination) |all| all.part_count else 0);
+    if (combination) |all| all.part_count = query.part_count;
+    const tables = joined.tables.items;
     if (tables.len > max_tables) return error.TooManyTables;
-    if (combination) |all| all.part_count = resolver.part_count;
-
     const placed = try arena.alloc(Query.Table, tables.len);
-    for (tables, written_places) |table, place| placed[place] = table;
-    return .{
-        .is_distinct = select.is_distinct,
-        .columns = resolver.columns,
-        .tables = placed,
-        .written_places = written_places,
-        .where = where,
-        .moved = moved.items,
-        .ons = ons.items,
-        .group_by = group_by,
-        .group_columns = group_columns,
-        .having = having,
-        .order_by = order_by,
-        .limit = limit,
+    const written_places = try arena.alloc(usize, tables.len);
+    var ons: std.ArrayList(*const Expression) = .empty;
+    for (tables, written_places, 0..) |table, *place, number| {
+        place.* = joined.placeOf(number);
+        placed[place.*] = table;
+        if (table.on) |condition| try ons.append(arena, condition);
+    }
+    query.tables = placed;
+    query.written_places = written_places;
+    query.ons = ons.items;
+    query.moved = joined.moved.items;
+    query.inner_wheres = joined.wheres.items;
+    return query;
+}
+
+/// Whether the tables of `subquery`, which is the item with the index `index` in the `FROM` of `select`, take its place. Otherwise it is a table of its own. The rows are the same, but with this, an index
+/// can find them, and an expression is computed only where its value is needed. sqlite3 does this in most of these cases too, so it shows if a value cannot be computed.
+fn isInlined(select: *const Select, index: usize, inner: *const Subquery, is_combined: bool) bool {
+    if (!inner.is_simple or inner.inlined_depth >= subquery.max_inlined_depth or inner.largest_column > subquery.max_inlined_parts) return false;
+    for (select.from) |*source| switch (source.join) {
+        .right, .full => return false,
+        .inner, .cross, .left => {},
+    };
+    if (select.from[index].join == .left and !inner.has_presence) return false;
+    const has_order = inner.has_order and !inner.losesOrderIn(select);
+    if (!has_order and inner.limit == .none) return true;
+    // These become those of the whole `SELECT`, so it can have nothing that comes before them.
+    if (is_combined or select.from.len > 1 or select.is_distinct or subquery.isGrouped(select)) return false;
+    // The `ORDER BY` of this one takes the place of the other. That is right only if the other does not decide which rows the `LIMIT` lets through. If it does not, any of them will do.
+    if (select.order_by.len > 0 and inner.limit_has_order) return false;
+    return switch (inner.limit) {
+        .none => true,
+        .without_offset => select.where == null and select.limit == null,
+        .with_offset => false,
     };
 }
+
+/// The tables of a `SELECT`, with those of each one in its `FROM` that is inlined.
+const Joined = struct {
+    arena: Allocator,
+    scope: Scope,
+    /// For each of `tables`, its index in `Query.tables`. null if they stay in the written order.
+    places: ?[]const usize,
+    /// In the written order.
+    tables: std.ArrayList(Query.Table) = .empty,
+    /// What becomes `Query.inner_wheres`.
+    wheres: std.ArrayList(*const Expression) = .empty,
+    moved: std.ArrayList(*const Expression) = .empty,
+
+    fn placeOf(self: *const Joined, number: usize) usize {
+        return if (self.places) |places| places[number] else number;
+    }
+
+    /// Resolves `select` and adds its tables. `is_combined` is as in `Scope`, but only for `select` itself and not for one that is inlined in it. Nothing of `Query` that is about these is set. The parts are counted from `part_count` on. This calls itself for each `SELECT` that is inlined, which
+    /// is at most `subquery.max_inlined_depth` deep.
+    fn resolve(self: *Joined, select: *const Select, combination: ?*Combination, is_combined: bool, part_count: usize) Error!Query {
+        const arena = self.arena;
+        if (select.rest.len > 0) return error.Unsupported;
+        if (select.from.len > max_read_tables) return error.TooManyTables;
+        for (select.from) |*written| if (written.object == .group) return error.Unsupported;
+        var resolver: Resolver = .{ .arena = arena, .part_count = part_count };
+        // Of several mistakes, the one that is found first is mostly the same as in sqlite3 with this order.
+        const sources = try arena.alloc(Source, select.from.len);
+        const numbers = try arena.alloc(usize, select.from.len);
+        var moved_order: []const Query.OrderTerm = &.{};
+        var moved_limit: ?Query.Limit = null;
+        for (sources, numbers, select.from, 0..) |*source, *number, *written, index| {
+            number.* = self.tables.items.len;
+            const place = number.*;
+            if (try self.scope.subqueryOf(written)) |inner| if (isInlined(select, index, inner, is_combined)) {
+                const inlined = try self.inlineTables(inner, written.join, &resolver);
+                source.* = inlined.source;
+                source.name = written.alias;
+                source.join = written.join;
+                moved_order = if (inner.losesOrderIn(select)) &.{} else inlined.order_by;
+                moved_limit = inlined.limit;
+                continue;
+            };
+            var table = try self.findSource(written);
+            table.join = written.join;
+            if (table.subquery) |inner| inner.loses_order = inner.losesOrderIn(select);
+            try self.tables.append(arena, table);
+            source.* = .{
+                .name = written.alias orelse if (written.object == .table) written.object.table.name else null,
+                .definition = table.definition,
+                .has_rowid = !table.definition.without_rowid,
+                .is_subquery = table.subquery != null,
+                .place = self.placeOf(place),
+                .join = written.join,
+                .is_shared = try newFlags(arena, table.definition.columns.len),
+            };
+        }
+        resolver.sources = sources;
+        for (numbers, select.from, 0..) |number, *written, i| {
+            const condition: Query.Table.Condition = switch (written.condition) {
+                // The names in an `ON` are looked up together with those in the `WHERE`.
+                .none, .on => .none,
+                .natural => .{ .equal = try resolver.naturalPairs(i) },
+                .using => |names| .{ .equal = try resolver.usingPairs(i, names) },
+            };
+            // The first table of a `SELECT` that is inlined has no condition of its own.
+            self.tables.items[number].condition = condition;
+        }
+
+        const limit: ?Query.Limit = if (select.limit) |*limit| try resolveLimit(arena, limit) else null;
+
+        // A column of the result cannot use the names of the others, so they are not there yet.
+        resolver.columns = try resolver.resultColumns(select.columns);
+
+        const is_aggregated = select.group_by.len > 0 or for (resolver.columns) |*column| {
+            if (column.has_aggregate) break true;
+        } else false;
+        if (select.having != null and !is_aggregated) return error.MisusedHaving;
+        resolver.allows_aggregate = true;
+        const having = if (select.having) |*having| try resolver.expression(having) else null;
+        resolver.allows_aggregate = false;
+        // sqlite3 refuses one in a `WHERE` right away only if the statement gives a row for each row of the table.
+        resolver.allows_calls = is_aggregated;
+        const where = if (select.where) |*where| try resolver.expression(where) else null;
+        const has_right_join = resolver.lastRightJoin() != null;
+        var uses_later_table = false;
+        for (numbers, select.from, 0..) |number, *written, i| if (written.condition == .on) {
+            resolver.last_table = 0;
+            const condition = try resolver.node(&written.condition.on);
+            const table = &self.tables.items[number];
+            table.on = condition;
+            var kept: std.ArrayList(*const Expression) = .empty;
+            try splitOn(arena, condition, &kept, &self.moved);
+            table.condition = .{ .on = kept.items };
+            // sqlite3 does not look at one that is moved as a whole.
+            if (condition.* == .name and condition.name == .alias) continue;
+            const is_outer = switch (table.join) {
+                .inner, .cross => false,
+                .left, .right, .full => true,
+            };
+            uses_later_table = uses_later_table or (resolver.last_table > i and (is_outer or has_right_join));
+        };
+        resolver.allows_aggregate = true;
+        resolver.allows_calls = true;
+        if (@max(select.order_by.len, select.group_by.len) > max_columns) return error.TooManyColumns;
+        const order_by = try arena.alloc(Query.OrderTerm, select.order_by.len);
+        for (order_by, select.order_by) |*term, *written| {
+            const resolved = try resolver.term(&written.expression, .order);
+            term.* = .{ .expression = resolved.expression, .column = resolved.column, .is_descending = written.is_descending, .nulls = written.nulls };
+        }
+        if (combination) |all| try all.findTerms(&resolver);
+        resolver.allows_aggregate = false;
+        resolver.allows_calls = false;
+        const group_by = try arena.alloc(Expression, select.group_by.len);
+        const group_columns = try arena.alloc(?usize, select.group_by.len);
+        for (group_by, group_columns, select.group_by) |*term, *column, *written| {
+            const resolved = try resolver.term(written, .group);
+            term.* = resolved.expression;
+            column.* = resolved.column;
+            if (resolved.column == null) for (resolver.columns, 0..) |*other, i| {
+                if (isSame(term, &other.expression)) column.* = i;
+            };
+        }
+        // sqlite3 finds these only after all names are known.
+        if (uses_later_table) return error.TableNotJoinedYet;
+        if (select.from.len > max_tables) return error.TooManyTables;
+        return .{
+            .is_distinct = select.is_distinct,
+            .columns = resolver.columns,
+            .tables = &.{},
+            .written_places = &.{},
+            .where = where,
+            .moved = &.{},
+            .inner_wheres = &.{},
+            .ons = &.{},
+            .group_by = group_by,
+            .group_columns = group_columns,
+            .having = having,
+            .order_by = if (order_by.len > 0) order_by else moved_order,
+            .limit = limit orelse moved_limit,
+            .part_count = resolver.part_count,
+        };
+    }
+
+    /// What `inlineTables` returns.
+    const Inlined = struct {
+        /// Its name and its join are not set.
+        source: Source,
+        order_by: []const Query.OrderTerm,
+        limit: ?Query.Limit,
+    };
+
+    /// Adds the tables of `inner` in its place, and its conditions.
+    fn inlineTables(self: *Joined, inner: *const Subquery, join: Select.Join, outer: *Resolver) Error!Inlined {
+        const arena = self.arena;
+        const number = self.tables.items.len;
+        const where_count = self.wheres.items.len;
+        const query = try self.resolve(inner.select, null, false, outer.part_count);
+        outer.part_count = query.part_count;
+        if (query.where) |where| try self.wheres.append(arena, try outer.keep(where));
+        const first = &self.tables.items[number];
+        first.join = join;
+        var presence: ?Reference.Derived.Presence = null;
+        if (join == .left) {
+            std.debug.assert(self.tables.items.len == number + 1);
+            first.inner_where = try arena.dupe(*const Expression, self.wheres.items[where_count..]);
+            self.wheres.shrinkRetainingCapacity(where_count);
+            const table = self.placeOf(number);
+            // No part of this primary key is ever NULL.
+            const reference: Reference = if (first.definition.without_rowid) .{ .column = .{ .table = table, .index = first.definition.primary_key[0] } } else .{ .rowid = table };
+            presence = .{ .reference = reference, .table = table };
+        }
+        const references = try arena.alloc(Reference, query.columns.len);
+        for (references, query.columns, inner.definition.columns) |*reference, *column, *described| {
+            if (column.expression == .name) switch (column.expression.name) {
+                .column, .rowid => {
+                    reference.* = column.expression.name;
+                    continue;
+                },
+                .derived => if (presence == null) {
+                    reference.* = column.expression.name;
+                    continue;
+                },
+                .merged, .boolean, .alias => {},
+            };
+            const derived = try arena.create(Reference.Derived);
+            derived.* = .{
+                .expression = &column.expression,
+                .affinity = if (described.has_affinity) described.affinity else null,
+                .collation = described.collation,
+                .presence = presence,
+                .part_count = column.part_count,
+            };
+            reference.* = .{ .derived = derived };
+        }
+        return .{
+            .source = .{
+                .name = undefined,
+                .definition = &inner.definition,
+                .references = references,
+                .has_rowid = false,
+                .is_subquery = true,
+                .place = undefined,
+                .join = undefined,
+                .is_shared = try newFlags(arena, references.len),
+            },
+            .order_by = try handedOver(arena, query.order_by),
+            .limit = query.limit,
+        };
+    }
+
+    /// The `ORDER BY` of a `SELECT` that is inlined, for the one around it. The columns whose names or numbers are written are those of its own result, and the one around it can have others in these places.
+    fn handedOver(arena: Allocator, order_by: []const Query.OrderTerm) Allocator.Error![]const Query.OrderTerm {
+        const terms = try arena.dupe(Query.OrderTerm, order_by);
+        for (terms) |*term| term.column = null;
+        return terms;
+    }
+
+    fn findSource(self: *const Joined, written: *const Select.Source) Error!Query.Table {
+        const inner = try self.scope.subqueryOf(written) orelse return findTable(&written.object.table, self.scope.entries);
+        return .{ .entry = &inner.entry, .definition = &inner.definition, .subquery = inner, .index = .any, .join = .inner, .condition = .none };
+    }
+
+    fn newFlags(arena: Allocator, count: usize) Allocator.Error![]bool {
+        const flags = try arena.alloc(bool, count);
+        @memset(flags, false);
+        return flags;
+    }
+};
 
 /// Divides an `ON` into the conditions between its outer `AND`s. Those that count as part of the `WHERE` go into `moved`, and the
 /// others into `kept`.
@@ -599,10 +831,15 @@ const main_schema = "main";
 
 /// What the names of the columns of a table depend on.
 const Source = struct {
-    /// What can come before the dot of a column.
-    name: []const u8,
+    /// What can come before the dot of a column. null for a `SELECT` without a name.
+    name: ?[]const u8,
     definition: *const Definition,
-    /// Its index in `Query.tables`.
+    /// What each of the columns stands for, if it is a `SELECT` that is inlined.
+    references: ?[]const Reference = null,
+    has_rowid: bool,
+    /// Whether it is a `SELECT`. Then no name of a database can come before its own.
+    is_subquery: bool,
+    /// Its index in `Query.tables`. Not set if there are `references`.
     place: usize,
     join: Select.Join,
     /// For each column, whether a `USING` or a `NATURAL JOIN` compares it with one of the tables before this one.
@@ -613,12 +850,17 @@ const Source = struct {
         return null;
     }
 
+    fn isNamed(self: *const Source, name: []const u8) bool {
+        return eqlName(name, self.name orelse return false);
+    }
+
     fn isRightJoin(self: *const Source) bool {
         return self.join == .right or self.join == .full;
     }
 
     /// What a name for the column with this index in `Definition.columns` stands for.
     fn referenceTo(self: *const Source, column: usize) Reference {
+        if (self.references) |references| return references[column];
         return if (self.definition.rowid_alias == column) .{ .rowid = self.place } else .{ .column = .{ .table = self.place, .index = column } };
     }
 };
@@ -646,6 +888,11 @@ const Resolver = struct {
         if (self.part_count > max_parts) return error.StatementTooLarge;
     }
 
+    /// A column of an inlined `SELECT` counts as all of its parts each time.
+    fn addPartsOf(self: *Resolver, reference: Reference) error{StatementTooLarge}!void {
+        if (reference == .derived) try self.addParts(reference.derived.part_count);
+    }
+
     /// The index of the last table that is joined with `RIGHT` or `FULL`.
     fn lastRightJoin(self: *const Resolver) ?usize {
         var last: ?usize = null;
@@ -662,6 +909,7 @@ const Resolver = struct {
         for (source.definition.columns, 0..) |*column, i| {
             const left = try self.leftReference(table, column.name) orelse continue;
             source.is_shared[i] = true;
+            try self.addPartsOf(source.referenceTo(i));
             try pairs.append(self.arena, .{ .left = left, .right = source.referenceTo(i) });
         }
         return pairs.items;
@@ -675,6 +923,7 @@ const Resolver = struct {
             const index = source.columnNamed(name) orelse return error.UnknownJoinColumn;
             const left = try self.leftReference(table, name) orelse return error.UnknownJoinColumn;
             source.is_shared[index] = true;
+            try self.addPartsOf(source.referenceTo(index));
             pair.* = .{ .left = left, .right = source.referenceTo(index) };
         }
         return pairs;
@@ -691,6 +940,7 @@ const Resolver = struct {
         for (self.sources[0..end]) |*source| {
             const index = source.columnNamed(name) orelse continue;
             const reference = source.referenceTo(index);
+            try self.addPartsOf(reference);
             if (first) |before| {
                 if (!source.is_shared[index]) return error.AmbiguousColumn;
                 if (merged.items.len == 0) try merged.append(self.arena, before);
@@ -717,6 +967,7 @@ const Resolver = struct {
                 try columns.append(self.arena, .{
                     .expression = resolved,
                     .name = value.alias,
+                    .outer_name = subquery.nameOf(value),
                     .has_aggregate = self.has_aggregate,
                     .part_count = self.part_count - parts_before,
                     .last_table = self.last_table,
@@ -729,7 +980,7 @@ const Resolver = struct {
             .all_of => |name| {
                 var is_known = false;
                 for (self.sources, 0..) |*source, table| {
-                    if (!eqlName(name, source.name)) continue;
+                    if (!source.isNamed(name)) continue;
                     is_known = true;
                     try self.addColumnsOf(table, true, &columns);
                 }
@@ -748,17 +999,20 @@ const Resolver = struct {
             if (columns.items.len == max_columns) return error.TooManyColumns;
             self.last_table = table;
             const parts_before = self.part_count;
-            const reference = if (self.sources.len == 1) source.referenceTo(i) else reference: {
+            const is_alone = !is_named and self.isMergedLater(table, column.name);
+            // A `SELECT` without a name cannot be taken for another one.
+            const reference = if (self.sources.len == 1 or (source.name == null and !is_alone)) reference: {
+                try self.addPartsOf(source.referenceTo(i));
+                break :reference source.referenceTo(i);
+            } else (try self.tableReference(.{
                 // As in sqlite3, two tables with the same name are refused, and not told apart by their places.
-                const is_alone = !is_named and self.isMergedLater(table, column.name);
-                break :reference (try self.tableReference(.{
-                    .table = if (is_alone) null else .{ .text = source.name },
-                    .column = .{ .text = column.name },
-                })).?;
-            };
+                .table = if (is_alone) null else .{ .text = source.name.? },
+                .column = .{ .text = column.name },
+            })).?;
             try columns.append(self.arena, .{
                 .expression = .{ .name = reference },
                 .name = column.name,
+                .outer_name = column.name,
                 .has_aggregate = false,
                 .part_count = 1 + self.part_count - parts_before,
                 .last_table = self.last_table,
@@ -859,9 +1113,10 @@ const Resolver = struct {
         var rowid_table: usize = 0;
         var rowid_count: usize = 0;
         for (self.sources, 0..) |*source, table| {
-            if (name.table) |part| if (!eqlName(part.text, source.name)) continue;
+            if (name.table) |part| if (!source.isNamed(part.text)) continue;
+            if (name.schema != null and source.is_subquery) continue;
             const index = source.columnNamed(name.column.text) orelse {
-                if (source.definition.without_rowid) continue;
+                if (!source.has_rowid) continue;
                 rowid_table = table;
                 rowid_count += 1;
                 continue;
@@ -900,8 +1155,12 @@ const Resolver = struct {
         }
         if (is_ambiguous) return error.AmbiguousColumn;
         self.last_table = @max(self.last_table, last_table);
-        if (merged.items.len == 0) return found;
+        if (merged.items.len == 0) {
+            try self.addPartsOf(found.?);
+            return found;
+        }
         try self.addParts(merged.items.len);
+        for (merged.items) |reference| try self.addPartsOf(reference);
         return .{ .merged = merged.items };
     }
 
@@ -1487,8 +1746,8 @@ fn orderColumns(arena: Allocator, source: []const u8) ![]const ?usize {
     first.rest = &.{};
     first.order_by = &.{};
     const entries = try testEntries(arena);
-    _ = try combination.resolve(arena, &first, entries);
-    for (select.rest) |*operand| _ = try combination.resolve(arena, &operand.select, entries);
+    _ = try combination.resolve(arena, &first, .{ .entries = entries });
+    for (select.rest) |*operand| _ = try combination.resolve(arena, &operand.select, .{ .entries = entries });
     try combination.finish();
     return columns;
 }

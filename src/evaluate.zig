@@ -102,6 +102,23 @@ pub const Aggregate = struct {
     resolved: *const Resolved.Call,
 };
 
+/// Some of the kinds of values that an expression can have. Nobody asks about NULL and blobs.
+pub const Kinds = struct {
+    number: bool = false,
+    text: bool = false,
+
+    const anything: Kinds = .{ .number = true, .text = true };
+
+    /// Adds those of `other`.
+    pub fn include(self: *Kinds, other: Kinds) void {
+        self.* = self.with(other);
+    }
+
+    fn with(self: Kinds, other: Kinds) Kinds {
+        return .{ .number = self.number or other.number, .text = self.text or other.text };
+    }
+};
+
 /// The calls of aggregate functions in the expressions of a statement. sqlite3 computes all of them, even if the value of
 /// one turns out not to matter. Calls that are the same are here only once.
 pub const Aggregates = struct {
@@ -918,35 +935,39 @@ pub const Preparer = struct {
         return .{ .collation = prepared.collations.name(), .affinity = prepared.affinity };
     }
 
-    /// Whether sqlite3 takes it for possible that the value is text. It does not look at the values of constants, and says so of every function.
-    pub fn canBeText(self: *Preparer, resolved: *const Resolved) Allocator.Error!bool {
+    /// What sqlite3 takes for possible about the value. It does not look at the values of constants, and says of every function that it can give anything.
+    pub fn kindsOf(self: *Preparer, resolved: *const Resolved) Allocator.Error!Kinds {
+        var kinds: Kinds = .{};
         var inner = resolved;
         while (true) switch (inner.*) {
             .collate => |*collate| inner = collate.operand,
             .unary => |*unary| {
-                if (unary.operator != .plus) return false;
+                if (unary.operator != .plus) return kinds.with(.{ .number = true });
                 inner = unary.operand;
             },
             .name => |reference| switch (reference) {
                 .alias => |expression| inner = expression,
-                .boolean => return false,
+                .boolean => return kinds.with(.{ .number = true }),
                 // It is a `coalesce`.
-                .merged => return true,
-                .column, .rowid => break,
+                .merged => return kinds.with(.anything),
+                .column, .rowid, .derived => break,
             },
             .cast => break,
             .case => |*case| {
-                for (case.branches) |*branch| if (try self.canBeText(&branch.then)) return true;
-                inner = case.otherwise orelse return false;
+                for (case.branches) |*branch| kinds.include(try self.kindsOf(&branch.then));
+                inner = case.otherwise orelse return kinds;
             },
-            .binary => |*binary| return binary.operator == .concat,
-            .text, .variable, .call, .match => return true,
-            .null, .number, .blob, .between, .in => return false,
+            .binary => |*binary| return kinds.with(if (binary.operator == .concat) .{ .text = true } else .{ .number = true }),
+            .variable, .call, .match => return kinds.with(.anything),
+            .text => return kinds.with(.{ .text = true }),
+            .null, .blob => return kinds,
+            .number, .between, .in => return kinds.with(.{ .number = true }),
         };
-        return switch ((try self.traitsOf(inner)).affinity orelse .blob) {
-            .integer, .real, .numeric => false,
-            .text, .blob => true,
-        };
+        return kinds.with(switch ((try self.traitsOf(inner)).affinity orelse .blob) {
+            .integer, .real, .numeric => .{ .number = true },
+            .text => .{ .text = true },
+            .blob => .anything,
+        });
     }
 
     /// What an operator needs to know about its operand.
@@ -1093,6 +1114,7 @@ pub const Preparer = struct {
             .column => |column| .{ .column = column },
             .rowid => |table| .{ .rowid = table },
             .merged => |references| return self.mergedPart(references),
+            .derived => |derived| return self.derivedPart(derived),
             .alias => |expression| {
                 const was_outer_join = self.is_outer_join;
                 self.is_outer_join = false;
@@ -1107,10 +1129,36 @@ pub const Preparer = struct {
         result.affinity = .integer;
         if (source == .column) {
             const column = &self.definitions[source.column.table].columns[source.column.index];
-            result.affinity = column.affinity;
+            result.affinity = if (column.has_affinity) column.affinity else null;
             result.collations.column = column.collation;
         }
         return result;
+    }
+
+    /// This is computed like the expression, but everything around it sees only a column, and not what is written in there.
+    fn derivedPart(self: *Preparer, derived: *const resolve.Reference.Derived) PrepareError!*Part {
+        const was_outer_join = self.is_outer_join;
+        self.is_outer_join = false;
+        defer self.is_outer_join = was_outer_join;
+        const operand = try self.part(derived.expression);
+        const result = try self.combine(operand.expression, &.{operand});
+        result.affinity = derived.affinity;
+        result.collations = .{ .column = derived.collation };
+        if (derived.presence) |*presence| try self.addPresence(result, presence);
+        return result;
+    }
+
+    /// Makes the value NULL if there is no row.
+    fn addPresence(self: *Preparer, part_of_column: *Part, presence: *const resolve.Reference.Derived.Presence) PrepareError!void {
+        const row = try self.referencePart(presence.reference);
+        const branches = try self.arena.alloc(Expression.Case.Branch, 1);
+        branches[0] = .{
+            .when = .{ .null_test = .{ .operand = &row.expression, .is_negated = true } },
+            .rule = .{ .conversion = .none, .collation = .binary },
+            .then = part_of_column.expression,
+        };
+        part_of_column.expression = .{ .case = .{ .operand = null, .branches = branches, .otherwise = null } };
+        part_of_column.is_constant = false;
     }
 
     /// As in sqlite3, this is a `coalesce` with the affinity and the collation of its first argument.

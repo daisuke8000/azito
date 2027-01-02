@@ -278,11 +278,11 @@ test "sql_select: what azito does not read yet follows the grammar of sqlite3" {
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
             const sources = [_][]const u8{
-                "SELECT 1 FROM t, (SELECT 2)",                            "SELECT 1 FROM t JOIN t u ON (SELECT 1)",   "SELECT 1 FROM t LEFT JOIN json_each('[]')",
-                "SELECT 1 FROM (SELECT 2)",                               "SELECT 1 FROM ((VALUES (1)))",             "SELECT 1 FROM json_each('[]')",
+                "SELECT 1 FROM t, (VALUES (2))",                          "SELECT 1 FROM t JOIN t u ON (SELECT 1)",   "SELECT 1 FROM t LEFT JOIN json_each('[]')",
+                "SELECT 1 FROM (WITH x AS (SELECT 2) SELECT * FROM x)",   "SELECT 1 FROM ((VALUES (1)))",             "SELECT 1 FROM json_each('[]')",
                 "SELECT (SELECT 1)",                                      "SELECT 1 WHERE EXISTS (SELECT 1)",         "SELECT 1 FROM t WHERE a IN (SELECT 2)",
                 "WITH x AS (SELECT 1) SELECT 2",                          "SELECT 1 UNION VALUES (2)",                "SELECT 1 EXCEPT SELECT (SELECT 2) ORDER BY 1",
-                "SELECT 1 INTERSECT SELECT 2 FROM (SELECT 2)",            "SELECT 1 UNION ALL VALUES (1), (2)",       "SELECT count(*) OVER () FROM t",
+                "SELECT 1 INTERSECT SELECT 2 FROM (SELECT (SELECT 2))",   "SELECT 1 UNION ALL VALUES (1), (2)",       "SELECT count(*) OVER () FROM t",
                 "SELECT count(*) OVER w FROM t WINDOW w AS (ORDER BY a)", "SELECT 1 FROM t WINDOW w AS (ORDER BY a)", "VALUES (1)",
             };
             var log: Io.Writer.Allocating = .init(arena);
@@ -389,10 +389,12 @@ test "sql_select: joins have the same rows after they are written" {
                 for (newer) |from| try sources.append(arena, try std.fmt.allocPrint(arena, "SELECT a.id, a.x, b.id, b.y FROM {s}", .{from}));
             }
             try sources.appendSlice(arena, &.{
-                "SELECT c.id, c.y FROM (a JOIN b USING (k)) AS c",  "SELECT c.id, d.y FROM (a JOIN b USING (k)) AS c JOIN b d ON c.id = d.k",
-                "SELECT c.y FROM ((a JOIN b USING (k)) AS d) AS c", "SELECT c.id FROM ((b) AS d) AS c",
-                "SELECT c.id FROM (b AS c)",                        "SELECT k FROM a JOIN b USING (k)",
-                "SELECT a.id, c.id FROM (a JOIN b ON 1) AS c, t",   "SELECT a.x, left.x FROM a LEFT JOIN a AS left ON left.id = a.k",
+                "SELECT c.id, c.y FROM (a JOIN b USING (k)) AS c",                                 "SELECT c.id, d.y FROM (a JOIN b USING (k)) AS c JOIN b d ON c.id = d.k",
+                "SELECT c.y FROM ((a JOIN b USING (k)) AS d) AS c",                                "SELECT c.id FROM ((b) AS d) AS c",
+                "SELECT c.id FROM (b AS c)",                                                       "SELECT k FROM a JOIN b USING (k)",
+                "SELECT a.id, c.id FROM (a JOIN b ON 1) AS c, t",                                  "SELECT a.x, left.x FROM a LEFT JOIN a AS left ON left.id = a.k",
+                "SELECT z.k, a.x FROM (SELECT k FROM b WHERE id < 3 ORDER BY id LIMIT 1) AS z, a", "SELECT x, k FROM a LEFT JOIN (SELECT 1 AS k UNION ALL SELECT k FROM b) USING (k)",
+                "SELECT max(z) FROM ((SELECT 1 AS z) JOIN (SELECT * FROM (SELECT 2)))",            "SELECT a.x, y FROM a, (b, (SELECT 1))",
             });
             var seen: Seen = .{};
             try compare(arena, space, sqlite3, sources.items, &seen);
@@ -433,6 +435,7 @@ test "sql_select: mistakes in a join are refused at the place where sqlite3 refu
     try forEach(struct {
         fn run(arena: Allocator, space: Workspace, sqlite3: oracle.Sqlite3) !void {
             const sources = [_][]const u8{
+                "(SELECT 1",                 "(SELECT 1;)",              "(SELECT 1) NOT INDEXED",      "(SELECT 1) AS z(a)",
                 "a LEFT b",                  "a LEFT b c",               "a LEFT b JOIN b",             "a FULL",
                 "a OUTER JOIN b",            "a INNER OUTER JOIN b",     "a NATURAL  OUTER JOIN b",     "a LEFT /**/ CROSS JOIN b",
                 "a NATURAL \"LEFT\" JOIN b", "a INNER indexed JOIN (b)", "a FULL \n x INNER JOIN b",    "a LEFT OUTER LEFT LEFT JOIN b",

@@ -47,6 +47,8 @@ pub const Column = struct {
     /// and empty if it is written as `""`.
     declared_type: ?[]const u8,
     affinity: Affinity,
+    /// Whether a comparison sees that the column has the affinity `blob` rather than none. That is so for every column of a table, but not for one of a `SELECT` that is only an expression.
+    has_affinity: bool = true,
     /// The name in the last `COLLATE` of the column, as it is written. Upper and lower case mean the
     /// same. Whether there is such a collation is not checked.
     collation: []const u8 = "BINARY",

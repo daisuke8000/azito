@@ -6,7 +6,10 @@
 //! rows without a group, an `ORDER BY 3` with two columns, or a join of more than 64 tables. Only an
 //! `ON` or `USING` after a `NATURAL JOIN` is refused here, because the tree has no place for it.
 //!
-//! These are refused with `error.Unsupported`: every other statement, `WITH`, `VALUES`, subqueries,
+//! A `SELECT` in parentheses can stand in a `FROM`, where it is read like a table. Such `SELECT`s can be in each other up to
+//! `max_select_depth`.
+//!
+//! These are refused with `error.Unsupported`: every other statement, `WITH`, `VALUES`, subqueries anywhere but in a `FROM`,
 //! table-valued functions, `WINDOW`, and what `sql_expression` refuses so. What comes after such a part is
 //! not read, so a mistake there is not found.
 
@@ -31,6 +34,9 @@ pub const Error = @import("sql_expression.zig").Error || error{
 
 /// The most `SELECT`s that one statement can combine. This is the default limit of sqlite3.
 pub const max_selects = 500;
+
+/// How deep `SELECT`s can be in each other. The one that is the statement itself does not count. How far sqlite3 goes depends on what is written around each of them, and is between 300 and 420 for most.
+pub const max_select_depth = 400;
 
 /// One `SELECT` statement. The names in it have no quotes.
 pub const Select = struct {
@@ -81,6 +87,8 @@ pub const Select = struct {
             expression: Expression,
             /// null if no name is given.
             alias: ?[]const u8 = null,
+            /// The expression as it is written, for a column without an `alias` of a `SELECT` in a `FROM`, because it can be a name there. null for any other.
+            text: ?[]const u8 = null,
         },
     };
 
@@ -96,6 +104,8 @@ pub const Select = struct {
         /// What gives the rows of the item.
         pub const Object = union(enum) {
             table: Table,
+            /// A `SELECT` in parentheses. It has no `variables` of its own.
+            select: *const Select,
             /// Two or more in parentheses, which are joined with each other first. Parentheses that change
             /// nothing are not kept: those around the first items of a list, unless a name follows them,
             /// and those around a single item. As in sqlite3, such an item has only the name that follows
@@ -208,7 +218,7 @@ pub const Select = struct {
     }
 };
 
-/// Calls itself for a group, which the parser keeps from being deeper than `max_depth`.
+/// Calls itself for a group and for a `SELECT`, which the parser keeps from being deeper than `max_depth` and `max_select_depth`.
 fn writeSources(out: *Io.Writer, sources: []const Select.Source) Io.Writer.Error!void {
     for (sources, 0..) |*source, i| {
         if (i > 0) {
@@ -228,6 +238,11 @@ fn writeSources(out: *Io.Writer, sources: []const Select.Source) Io.Writer.Error
                     try out.writeByte('.');
                 }
                 try writeName(out, table.name);
+            },
+            .select => |select| {
+                try out.writeByte('(');
+                try select.format(out);
+                try out.writeByte(')');
             },
             .group => |group| {
                 try out.writeByte('(');
@@ -301,6 +316,8 @@ pub const Reader = struct {
 
 const Parser = struct {
     tokens: Tokens,
+    /// How many `SELECT`s in a `FROM` the current token is in.
+    depth: usize = 0,
 
     /// The words that start a statement which is not read yet.
     const other_statements = [_][]const u8{
@@ -325,10 +342,12 @@ const Parser = struct {
         if (self.isAtAny(&other_statements)) return error.Unsupported;
         try tokens.expectWord("SELECT");
         // Nothing after the `;` is read, because it belongs to the next statement.
-        return try self.select();
+        var result = try self.select();
+        result.variables = tokens.variables();
+        return result;
     }
 
-    /// Reads what follows the first `SELECT` of a statement.
+    /// Reads what follows the first `SELECT` of a statement, or of parentheses in a `FROM`, up to its end.
     fn select(self: *Parser) Error!Select {
         const tokens = &self.tokens;
         var result = try self.selectAlone();
@@ -350,9 +369,9 @@ const Parser = struct {
             result.order_by = try self.list(Select.OrderTerm, orderTerm);
         }
         if (tokens.takeWord("LIMIT")) result.limit = try self.limit();
-        if (!tokens.isTag(.semicolon) and !tokens.isAtEnd()) return error.Syntax;
+        const is_at_end = if (self.depth > 0) tokens.isTag(.right_paren) else tokens.isTag(.semicolon) or tokens.isAtEnd();
+        if (!is_at_end) return error.Syntax;
         if (count > max_selects) return error.TooManySelects;
-        result.variables = tokens.variables();
         return result;
     }
 
@@ -392,8 +411,14 @@ const Parser = struct {
             _ = tokens.takeTag(.star);
             return .{ .all_of = name };
         }
+        const start = if (tokens.current) |first| first.start else 0;
         const value = try self.expression();
-        return .{ .value = .{ .expression = value, .alias = try self.alias() } };
+        const source = tokens.tokenizer.source;
+        // As in sqlite3, this goes up to the next token, so a comment before that is a part of it.
+        const written = source[start..if (tokens.current) |following| following.start else source.len];
+        const name = try self.alias();
+        const text = if (self.depth > 0 and name == null) std.mem.trimEnd(u8, written, &std.ascii.whitespace) else null;
+        return .{ .value = .{ .expression = value, .alias = name, .text = text } };
     }
 
     /// Whether `table.*` starts at the current token.
@@ -430,12 +455,15 @@ const Parser = struct {
         var current: SourceList = .{};
         while (true) {
             if (tokens.takeTag(.left_paren)) {
-                if (tokens.isSubquery()) return error.Unsupported;
-                try outer.append(arena, current);
-                current = .{};
-                continue;
-            }
-            try self.addTable(&current);
+                if (!tokens.isSubquery()) {
+                    try outer.append(arena, current);
+                    current = .{};
+                    continue;
+                }
+                // What is not read yet is a `VALUES` or a `WITH`.
+                if (!tokens.takeWord("SELECT")) return error.Unsupported;
+                try self.addSelect(&current);
+            } else try self.addTable(&current);
             current.next = while (true) {
                 if (try self.operator()) |next| break next;
                 var around = outer.pop() orelse return current.items.toOwnedSlice(arena);
@@ -444,6 +472,18 @@ const Parser = struct {
                 current = around;
             };
         }
+    }
+
+    /// Adds a `SELECT` in parentheses, of which the word itself was just read.
+    fn addSelect(self: *Parser, to: *SourceList) Error!void {
+        if (self.depth == max_select_depth) return error.TooDeep;
+        const tokens = &self.tokens;
+        const inner = try tokens.arena.create(Select);
+        self.depth += 1;
+        inner.* = try self.select();
+        self.depth -= 1;
+        try tokens.expect(.right_paren);
+        try self.addSource(to, .{ .select = inner }, try self.alias());
     }
 
     fn addTable(self: *Parser, to: *SourceList) Error!void {
@@ -712,6 +752,62 @@ test "sql_select: the table" {
     }) |case| try expectTree(case[1], case[0]);
 }
 
+test "sql_select: a SELECT in a FROM" {
+    for ([_][2][]const u8{
+        .{ "SELECT 1 FROM (SELECT 2)", "(SELECT 2)" },
+        .{ "SELECT 1 FROM (select a from t where b limit 1) x", "(SELECT a FROM t WHERE b LIMIT 1) AS x" },
+        .{ "SELECT 1 FROM t, (SELECT 2 UNION SELECT 3 ORDER BY 1) AS x ON 1 LEFT JOIN (SELECT 4) USING (k)", "t JOIN (SELECT 2 UNION SELECT 3 ORDER BY 1 ASC NULLS FIRST) AS x ON 1 LEFT JOIN (SELECT 4) USING (k)" },
+        .{ "SELECT 1 FROM (SELECT * FROM (SELECT ?2) NATURAL JOIN u)", "(SELECT * FROM (SELECT ?2) NATURAL JOIN u)" },
+        // Parentheses around it change nothing, as with a table.
+        .{ "SELECT 1 FROM (((SELECT 2) x))", "(SELECT 2) AS x" },
+        .{ "SELECT 1 FROM ((SELECT 2) JOIN (SELECT 3))", "(SELECT 2) JOIN (SELECT 3)" },
+        .{ "SELECT 1 FROM t, ((SELECT 2) AS x)", "t JOIN (SELECT 2)" },
+        .{ "SELECT 1 FROM t, (u, (SELECT 2))", "t JOIN (u JOIN (SELECT 2))" },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var sql = case[0];
+        // The text of a column is not the same after it was written, but the rest is.
+        for (0..2) |_| {
+            const select = try readOnly(arena.allocator(), sql);
+            sql = try std.fmt.allocPrint(arena.allocator(), "{f}", .{&select});
+            try testing.expectEqualStrings(case[1], std.mem.cutPrefix(u8, try std.mem.replaceOwned(u8, arena.allocator(), sql, "\"", ""), "SELECT 1 FROM ").?);
+        }
+    }
+    for ([_][3][]const u8{
+        .{ "SELECT 1 FROM (SELECT 2", "", "" },
+        .{ "SELECT 1 FROM (SELECT 2 ", ";", ")" },
+        .{ "SELECT 1 FROM (SELECT 2) ", "NOT", " INDEXED" },
+        .{ "SELECT 1 FROM (SELECT 2) AS x ", "(", "a)" },
+        .{ "SELECT 1 FROM (SELECT 2 LIMIT 1 ", "UNION", " SELECT 3)" },
+        .{ "SELECT 1 FROM (", ")", "" },
+    }) |case| try expectRefusal(error.Syntax, case[0], case[1], case[2]);
+}
+
+test "sql_select: the text of a column without a name is kept in a FROM" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const select = try readOnly(arena.allocator(), "SELECT 1+1 FROM (SELECT 1 +  1 , a AS b, c /* d */ FROM t UNION SELECT (2)\n\t, 3, *)");
+    try testing.expectEqual(null, select.columns[0].value.text);
+    const inner = select.from[0].object.select;
+    for (inner.columns, [_]?[]const u8{ "1 +  1", null, "c /* d */" }) |column, expected| try testing.expectEqualDeep(expected, column.value.text);
+    for (inner.rest[0].select.columns[0..2], [_][]const u8{ "(2)", "3" }) |column, expected| try testing.expectEqualStrings(expected, column.value.text.?);
+}
+
+test "sql_select: SELECTs can be only so deep in each other" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]usize{ max_select_depth, max_select_depth + 1, 50_000 }) |depth| {
+        var sql: std.ArrayList(u8) = .empty;
+        for (0..depth) |_| try sql.appendSlice(arena.allocator(), "SELECT 1 FROM (");
+        try sql.appendSlice(arena.allocator(), "SELECT 2");
+        for (0..depth) |_| try sql.appendSlice(arena.allocator(), ")");
+        var reader: Reader = .init(arena.allocator(), sql.items);
+        if (depth > max_select_depth) try testing.expectError(error.TooDeep, reader.next()) else try testing.expect(try reader.next() != null);
+    }
+}
+
 test "sql_select: joined tables" {
     for ([_][2][]const u8{
         .{ "SELECT 1 FROM a, b", "a JOIN b" },
@@ -951,7 +1047,7 @@ test "sql_select: text that cannot be split is refused with its place" {
 
 test "sql_select: what is not read yet is refused as such" {
     for ([_][]const u8{
-        "SELECT 1 FROM (SELECT 2)",                "SELECT 1 FROM ((VALUES (1)))",     "SELECT 1 FROM main.f(2)",               "SELECT 1 FROM t, (with a AS (SELECT 1) SELECT 2)", "SELECT 1 FROM t JOIN f(2)",                "SELECT 1 FROM t JOIN u ON (SELECT 1)",
+        "SELECT 1 FROM (SELECT (SELECT 2))",       "SELECT 1 FROM ((VALUES (1)))",     "SELECT 1 FROM main.f(2)",               "SELECT 1 FROM t, (with a AS (SELECT 1) SELECT 2)", "SELECT 1 FROM t JOIN f(2)",                "SELECT 1 FROM t JOIN u ON (SELECT 1)",
         "SELECT (SELECT 1)",                       "SELECT 1 WHERE EXISTS (SELECT 1)", "SELECT 1 FROM t WHERE a IN (SELECT 2)", "WITH a AS (SELECT 1) SELECT 2",                    "SELECT 1 UNION VALUES (2)",                "SELECT 1 FROM t UNION ALL SELECT (SELECT 2)",
         "SELECT 1 EXCEPT SELECT 2 WINDOW w AS ()", "SELECT count(*) OVER () FROM t",   "SELECT count(*) OVER w FROM t",         "SELECT 1 WINDOW w AS ()",                          "SELECT 1 FROM t WINDOW w AS (ORDER BY a)", "SELECT @a",
         "VALUES (1)",                              "INSERT INTO t VALUES (1)",         "CREATE TABLE t(a)",                     "EXPLAIN SELECT 1",                                 "pragma user_version",

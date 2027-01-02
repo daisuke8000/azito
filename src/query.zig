@@ -3,7 +3,7 @@
 //!
 //! `scan.zig` finds the rows for which the `WHERE` is true. What is made of them, which is the groups, the `DISTINCT`, the
 //! `ORDER BY`, the `LIMIT`, and the columns, is here, and does not depend on where the rows come from.
-//! Everything below is about one `SELECT`. `compound.zig` combines the rows of several with `UNION ALL`, `UNION`, `INTERSECT`, or `EXCEPT`.
+//! Everything below is about one `SELECT`. `compound.zig` combines the rows of several with `UNION ALL`, `UNION`, `INTERSECT`, or `EXCEPT`. A `SELECT` in a `FROM` counts as a table, or its own tables take its place. `subquery.zig` tells more about that.
 //!
 //! The table is read from its first row to its last, with the same cursor as in `database.zig`. Of
 //! each row, only the values that the expressions need are read. If those are all at the start of
@@ -112,7 +112,7 @@
 //! the value and not by the column with that number, `?1 OR x` computes `x` even if the value is 1, and `-?1` is 0.0
 //! and not -0.0 if the value is 0.0.
 //!
-//! These are refused with `error.Unsupported`: joins in parentheses, `INDEXED BY`, tables that `Database.table` refuses so, files
+//! These are refused with `error.Unsupported`: joins in parentheses, subqueries anywhere but in a `FROM`, `INDEXED BY`, tables that `Database.table` refuses so, files
 //! whose text is UTF-16, and what `sql_select`, `resolve`, and `evaluate` refuse so. In UTF-16, sqlite3 puts some
 //! texts in another order.
 //!
@@ -164,6 +164,10 @@
 //! * If a range or a list, as in `b.rowid > a.k` or `b.k IN (a.k, 1)`, needs a value of a table before, sqlite3 looks for these rows too. Then it
 //!   computes that value even if the table has no rows. Here all rows are read, and it is computed for each of them.
 //!
+//! * If a `SELECT` in the `FROM` is joined and its rows are kept here, each of its columns that is needed is computed for every row. sqlite3 can put its tables in its place, and then computes the column only for the rows that match.
+//!   Where several tables or `SELECT`s are in the `FROM`, sqlite3 can also find the rows of another one first, and if there are none, it does not notice what is refused in the rest.
+//! * sqlite3 takes a name in double quotes that nothing has for a text, depending on how it was built. If more than four columns of a `SELECT` in the `FROM` have the same name, the numbers that it puts after them are random.
+//!
 //! sqlite3 also changes some conditions before it starts. After `a = 1`, it can put the 1 in the place
 //! of `a` in the other conditions, and it knows that the rowid is never NULL. After `a.rowid = b.rowid`, it can use what limits one of them for the other. If no column is left in a
 //! condition, it computes that one before the first row. Here it is computed in its place, so it can be
@@ -203,6 +207,7 @@ const sort = @import("sort.zig");
 const sql_select = @import("sql_select.zig");
 const Statement = @import("database.zig").Statement;
 const Storage = @import("storage.zig").Storage;
+const subquery = @import("subquery.zig");
 const tree_fixture = @import("tree_fixture.zig");
 const Value = @import("database.zig").Value;
 const testing = std.testing;
@@ -268,6 +273,14 @@ pub const Plan = struct {
     lacks_memory: bool = false,
     /// What comes after the first `SELECT` of a statement that combines several.
     combination: ?*compound.Combination = null,
+    /// What `column_needs` has for each of `columns` alone. null if there is not one table, or if the columns are not the last thing that is computed of a row.
+    needs_of_each: ?[]const Needs = null,
+    /// Whether sqlite3 sorts the only row that there is without a table, and computes all columns for that.
+    sorts_one_row: bool,
+    /// How many parts the expressions have, as `resolve.max_parts` counts them.
+    part_count: usize,
+    /// Every `SELECT` in a `FROM` of the statement, with its plan. Only the plan of the statement itself has them, and the others point into them.
+    subqueries: ?*subquery.Set = null,
 
     /// Neither of these needs a value of a row.
     pub const Limit = struct {
@@ -323,18 +336,29 @@ pub const Plan = struct {
     /// `variables` has the value of each variable of `select`, and these can change later. The result points into
     /// all three. Call `deinit` when done with it.
     pub fn init(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value) PlanError!Plan {
-        return if (select.rest.len > 0) compound.Combination.plan(gpa, select, entries, variables) else initAlone(gpa, select, entries, variables);
+        const subqueries = try subquery.Set.create(gpa, select, entries, variables) orelse return initInner(gpa, select, .{ .entries = entries }, variables, .{});
+        errdefer subqueries.destroy();
+        var plan: Plan = try .initInner(gpa, select, .{ .entries = entries, .subqueries = subqueries }, variables, .{});
+        errdefer plan.deinit();
+        try subqueries.planAll(entries, variables);
+        plan.subqueries = subqueries;
+        return plan;
     }
 
-    /// Like `init` for a statement that is one `SELECT`, or for one of several that are combined.
-    pub fn initAlone(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value) PlanError!Plan {
+    /// Like `init`, but the result does not own what `scope` has. `demand` is what the `SELECT` around this one asks for.
+    pub fn initInner(gpa: Allocator, select: *const sql_select.Select, scope: resolve.Scope, variables: []const record.Value, demand: subquery.Demand) PlanError!Plan {
+        return if (select.rest.len > 0) compound.Combination.plan(gpa, select, scope, variables, demand) else initAlone(gpa, select, scope, variables, demand);
+    }
+
+    /// Like `initInner` for a statement that is one `SELECT`, or for one of several that are combined.
+    pub fn initAlone(gpa: Allocator, select: *const sql_select.Select, scope: resolve.Scope, variables: []const record.Value, demand: subquery.Demand) PlanError!Plan {
         // This one is always needed, because what it refuses is what counts.
         var better_order: ?[]const usize = null;
-        var plan: Plan = try .initInOrder(gpa, select, entries, variables, null, &better_order);
+        var plan: Plan = try .initInOrder(gpa, select, scope, variables, demand, null, &better_order);
         errdefer plan.deinit();
         const order = better_order orelse return plan;
         defer gpa.free(order);
-        plan.reordered = reorder(gpa, select, entries, variables, order) catch |err| switch (err) {
+        plan.reordered = reorder(gpa, select, scope, variables, demand, order) catch |err| switch (err) {
             // The statement can run without it. If there is too little memory for that too, it is refused then.
             error.OutOfMemory => {
                 plan.lacks_memory = true;
@@ -348,6 +372,7 @@ pub const Plan = struct {
     /// Whether another `init` can give a better plan, for any of the `SELECT`s.
     pub fn canImprove(self: *const Plan) bool {
         if (self.lacks_memory) return true;
+        if (self.subqueries) |subqueries| if (subqueries.canImprove()) return true;
         const combination = self.combination orelse return false;
         for (combination.parts) |*part| if (part.plan.lacks_memory) return true;
         return false;
@@ -372,16 +397,16 @@ pub const Plan = struct {
     }
 
     /// Makes `reordered`. The arguments are those of `initInOrder`.
-    fn reorder(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value, order: []const usize) PlanError!*Plan {
+    fn reorder(gpa: Allocator, select: *const sql_select.Select, scope: resolve.Scope, variables: []const record.Value, demand: subquery.Demand, order: []const usize) PlanError!*Plan {
         const reordered = try gpa.create(Plan);
         errdefer gpa.destroy(reordered);
-        reordered.* = try .initInOrder(gpa, select, entries, variables, order, null);
+        reordered.* = try .initInOrder(gpa, select, scope, variables, demand, order, null);
         return reordered;
     }
 
-    /// Like `init`, for one order of the tables. `order` is as for `resolve.resolveInOrder`. `better` can be given only with the written order. It is set to the one that
+    /// Like `initAlone`, for one order of the tables. `order` is as for `resolve.resolveInOrder`. `better` can be given only with the written order. It is set to the one that
     /// `join_order.choose` finds, and the caller frees that with `gpa`. Nothing of it is in the result, so that this needs no more memory than without it.
-    fn initInOrder(gpa: Allocator, select: *const sql_select.Select, entries: []const Entry, variables: []const record.Value, order: ?[]const usize, better: ?*?[]const usize) PlanError!Plan {
+    fn initInOrder(gpa: Allocator, select: *const sql_select.Select, scope: resolve.Scope, variables: []const record.Value, demand: subquery.Demand, order: ?[]const usize, better: ?*?[]const usize) PlanError!Plan {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -389,7 +414,7 @@ pub const Plan = struct {
 
         // In the arena, because the calls of aggregate functions point into it.
         const query = try arena.create(resolve.Query);
-        query.* = try resolve.resolveInOrder(arena, select, entries, order);
+        query.* = try resolve.resolveInOrder(arena, select, scope, order);
         // The names in the statement are known here, so a mistake in them is found first.
         const definitions = try arena.alloc(*const Definition, query.tables.len);
         for (definitions, query.tables) |*definition, *table| {
@@ -403,6 +428,7 @@ pub const Plan = struct {
         const is_aggregated = is_grouped or for (query.columns) |*column| {
             if (column.has_aggregate) break true;
         } else false;
+        try demand.addConditions(arena, query, definitions, variables, is_aggregated);
 
         var preparer: evaluate.Preparer = .{ .arena = arena, .definitions = definitions, .variables = variables };
         // For what is computed from a group.
@@ -413,6 +439,8 @@ pub const Plan = struct {
         var unused = computed.*;
 
         var conditions: Conditions = try .init(arena, query);
+        // The other order has the same conditions.
+        if (better != null) try subquery.pushConditions(arena, query, definitions, &conditions, is_aggregated, &demand);
         const having: ?*const resolve.Expression = if (query.having) |*all| having: {
             // Without a `GROUP BY`, sqlite3 leaves even a constant where it is.
             if (!is_grouped) break :having all;
@@ -463,9 +491,28 @@ pub const Plan = struct {
         }
         const key_value_count = preparer.columns.items.len;
 
-        if (!has_columns_first) for (columns, query.columns) |*prepared, *column| {
-            prepared.* = try preparer.prepare(&column.expression);
-        };
+        var places_of_each: ?[][]const usize = null;
+        if (!has_columns_first) {
+            if (demand.used != null and query.tables.len == 1) places_of_each = try arena.alloc([]const usize, columns.len);
+            for (columns, query.columns, 0..) |*prepared, *column, i| {
+                if (places_of_each) |places| places[i] = &.{};
+                // As in sqlite3, a column in the `ORDER BY` is computed even if nothing is sorted.
+                const is_ordered_by = for (query.order_by) |*term| {
+                    if (term.column == i) break true;
+                } else false;
+                if (demand.used) |flags| if (!flags[i] and !is_ordered_by) {
+                    _ = unused.prepareTerm(&column.expression, false) catch |err| if (err != error.UnknownCollation or !demand.is_later) return err;
+                    prepared.* = .{ .constant = .null };
+                    continue;
+                };
+                var uses: std.ArrayList(usize) = .empty;
+                if (places_of_each != null) preparer.uses = &uses;
+                defer preparer.uses = null;
+                prepared.* = try preparer.prepare(&column.expression);
+                // A name can be written more than once, but each value is read only once.
+                if (places_of_each) |places| places[i] = withoutRepeats(uses.items);
+            }
+        }
         const aggregation: ?Aggregation = if (is_aggregated) aggregation: {
             const prepared = if (having) |condition| try results.prepare(condition) else null;
             if (aggregates.refusal) |err| return err;
@@ -476,10 +523,18 @@ pub const Plan = struct {
         const source_tables = try arena.alloc(scan.Plan.Table, query.tables.len);
         for (source_tables, query.tables, 0..) |*source_table, *table, i| source_table.* = .{
             .entry = table.entry,
+            .subquery = table.subquery,
             .is_backward = if (aggregation) |*one| one.is_backward else has_table_order and i < order_by.len and order_by[i].is_descending,
         };
 
         const sources = preparer.columns.items;
+        for (query.tables) |*table| if (table.subquery) |inner| {
+            inner.is_read = true;
+        };
+        for ([_][]const evaluate.Source{ sources, results.columns.items }) |part| for (part) |one| switch (one) {
+            .column => |column| if (query.tables[column.table].subquery) |inner| inner.use(column.index),
+            .rowid, .aggregate, .key => {},
+        };
         const wanted_order: ?index_search.Order = if (query.tables.len != 1)
             null
         else if (aggregation) |*one|
@@ -502,8 +557,16 @@ pub const Plan = struct {
         const key_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, distinct_value_count, key_value_count, .keys);
         const column_start, const column_end = if (is_distinct) .{ condition_value_count, distinct_value_count } else .{ key_value_count, sources.len };
         const column_needs: Needs = if (is_aggregated) .none else try .init(arena, definitions, sources, column_start, column_end, .columns);
+        const needs_of_each: ?[]Needs = if (places_of_each) |all| each: {
+            const each = try arena.alloc(Needs, all.len);
+            for (each, all) |*needs, places| needs.* = try .ofPlaces(arena, definitions, sources, places, .one_column);
+            break :each each;
+        } else null;
         return .{
             .arena = arena_state,
+            .needs_of_each = needs_of_each,
+            .part_count = query.part_count,
+            .sorts_one_row = order_by.len > 0 and query.tables.len == 0,
             .source = source,
             .keys = if (is_sorted) keys else &.{},
             .key_terms = if (is_sorted) key_terms else &.{},
@@ -522,6 +585,7 @@ pub const Plan = struct {
     pub fn deinit(self: *Plan) void {
         if (self.combination) |combination| combination.deinit();
         self.freeReordered();
+        if (self.subqueries) |subqueries| subqueries.destroy();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -581,6 +645,18 @@ pub const Plan = struct {
         return .{ .terms = wanted };
     }
 
+    /// Sorts `places` and returns the part at the start that has each of them once.
+    fn withoutRepeats(places: []usize) []const usize {
+        std.mem.sortUnstable(usize, places, {}, std.sort.asc(usize));
+        var count: usize = 0;
+        for (places) |place| {
+            if (count > 0 and places[count - 1] == place) continue;
+            places[count] = place;
+            count += 1;
+        }
+        return places[0..count];
+    }
+
     /// The terms of a `GROUP BY` with the collation `BINARY`.
     fn binaryTerms(arena: Allocator, group_by: []const resolve.Expression, preparer: *evaluate.Preparer) PlanError![]const *const resolve.Expression {
         var terms: std.ArrayList(*const resolve.Expression) = .empty;
@@ -599,7 +675,7 @@ pub const Plan = struct {
             const column = found orelse continue;
             if (keys[column] != null) continue;
             const inner = resolve.withoutCollate(&query.columns[column].expression);
-            if (inner.* != .name or inner.name == .merged) keys[column] = index;
+            if (inner.* != .name or inner.name == .merged or inner.name == .derived) keys[column] = index;
         }
         return keys;
     }
@@ -900,26 +976,18 @@ pub const Rows = struct {
     statement: *Statement,
     /// Whether `statement` is freed together with this.
     owns_statement: bool,
-    /// Gives the rows of the first `SELECT`.
-    first: SelectRows,
-    /// Combines them with those of the others, if there are any.
-    combined: ?*compound.Run,
+    all: PlanRows,
     /// Room for the current row. It is there from the start, so that no memory is needed to give a row that was found.
     row: []Value,
 
     /// The errors of reading and computing a row.
-    pub const Error = scan.Error || error{
-        /// The value of the `LIMIT` or `OFFSET` is not an integer, and not a real number or text that equals
-        /// one. sqlite3 refuses it even if there are no rows.
-        DatatypeMismatch,
-    };
+    pub const Error = scan.Error;
 
     /// Frees the memory and returns the borrowed pages. If no cursor and no other `Rows` is left, this
     /// also releases the lock. After this, a statement from `Database.prepare` can run again. Call it before
     /// `Statement.deinit` and `Database.close`.
     pub fn deinit(self: *Rows) void {
-        if (self.combined) |combined| combined.deinit();
-        self.first.deinit();
+        self.all.deinit();
         self.statement.database.gpa.free(self.row);
         std.debug.assert(self.statement.budget.total == 0);
         self.statement.is_running = false;
@@ -942,10 +1010,76 @@ pub const Rows = struct {
     /// As in sqlite3, the rows before an error are good, but there are none after it: calling this
     /// again gives the same error.
     pub fn next(self: *Rows) Error!?[]const Value {
-        const found = if (self.combined) |combined| combined.next(&self.first) else self.first.next();
-        const values = try found orelse return null;
+        const values = try self.all.next() orelse return null;
         for (self.row, values) |*value, column| value.* = .fromRecord(column, .utf8);
         return self.row;
+    }
+};
+
+/// The rows of all `SELECT`s of a `Plan`, without those in a `FROM`. They can be those of a whole statement, or of a `subquery.Run`.
+pub const PlanRows = struct {
+    /// Gives the rows of the first `SELECT`.
+    first: SelectRows,
+    /// Combines them with those of the others, if there are any.
+    combined: ?*compound.Run,
+    /// What `next` returned last, unless `SelectRows.waiting` stands for it.
+    row: []const record.Value = &.{},
+
+    /// Frees the memory and the cursors.
+    pub fn deinit(self: *PlanRows) void {
+        if (self.combined) |combined| combined.deinit();
+        self.first.deinit();
+        self.* = undefined;
+    }
+
+    /// Like `Rows.next`. After `setLazy`, only `value` tells the values.
+    pub fn next(self: *PlanRows) Rows.Error!?[]const record.Value {
+        const found = if (self.combined) |combined| combined.next(&self.first) else self.first.next();
+        self.row = try found orelse return null;
+        return self.row;
+    }
+
+    /// The value of a column of the current row.
+    pub fn value(self: *PlanRows, column: usize) Rows.Error!record.Value {
+        const current = if (self.combined) |combined| combined.currentPart(&self.first) else &self.first;
+        return try current.waitingValue(column) orelse self.row[column];
+    }
+
+    /// Tells whether something else keeps the rows that this gives. Call it before the first `next`.
+    pub fn setKept(self: *PlanRows, is_kept: bool) void {
+        const keeps_rows = if (self.combined) |combined| combined.plan.keepsRows() else false;
+        self.first.setKept(is_kept or keeps_rows);
+        if (self.combined) |combined| for (combined.parts.items) |*part| part.setKept(is_kept or keeps_rows);
+    }
+
+    /// If `is_wanted`, a column is computed only when `value` is called, where sqlite3 does not compute it for every row either. Otherwise `next` computes all of them. Call it before the first `next`, each
+    /// time that this starts again: the one that asks can read the tables in another order then, and need all values of a row at once.
+    pub fn setLazy(self: *PlanRows, is_wanted: bool) void {
+        const is_lazy = is_wanted and if (self.combined) |combined|
+            !combined.plan.keepsRows() and combined.plan.limit == null
+        else
+            self.first.plan.limit == null and !self.first.plan.sorts_one_row;
+        self.first.is_lazy = is_lazy;
+        if (self.combined) |combined| for (combined.parts.items) |*part| {
+            part.is_lazy = is_lazy;
+        };
+    }
+
+    /// What `reset` changes if no index is used any more.
+    pub fn plainer(self: *const PlanRows) scan.Plainer {
+        var most = self.first.plainer();
+        if (self.combined) |combined| for (combined.parts.items) |*part| {
+            most = .max(most, part.plainer());
+        };
+        return most;
+    }
+
+    /// Goes back to the start and frees everything but the cursors. From then on, no index is used if that is `avoided`, and the tables are read in the written order. What was avoided before still is.
+    /// This changes nothing about how much the statement can hold.
+    pub fn reset(self: *PlanRows, avoided: scan.Scan.Avoided) void {
+        self.row = &.{};
+        if (self.combined) |combined| combined.reset(avoided);
+        self.first.reset(avoided);
     }
 };
 
@@ -959,12 +1093,22 @@ pub const SelectRows = struct {
     window: Plan.Window = .{},
     /// Whether something else keeps the rows that this gives.
     is_kept: bool,
+    /// Whether this is in the `FROM` of another `SELECT`. That one decides when everything starts again without indexes, because only it knows what else is kept. What else the budget has is not known here.
+    is_inner: bool = false,
+    /// Whether the columns of a row are computed only when `waitingValue` asks for them, as far as that is possible.
+    is_lazy: bool = false,
+    /// The values that the columns of the current row are computed from, if they are not computed yet.
+    waiting: ?[]record.Value = null,
+    /// Whether what all columns need of the current row was read.
+    has_read_columns: bool = false,
     /// What the others that run with the same budget keep in it.
     outside: ?*const evaluate.Share = null,
     /// `Budget.max` before the first row was read.
     first_max: usize,
     /// Whether any rows were found with an index since `init`, also if it was not used any more after that.
     used_index: bool = false,
+    /// Whether rows were given in the order of an index, also if nothing is left of that because `finish` was called. Without the index, they would come in another order, or be other ones.
+    gave_ordered: bool = false,
     /// Gives the rows of the tables, joined, for which the `WHERE` is true. Everything else here works on what it gives.
     source: scan.Scan,
     /// Owns the values of the current row, and what was needed to compute them.
@@ -1031,7 +1175,28 @@ pub const SelectRows = struct {
 
     /// Whether `startPlainly` changes anything about how the rows are found.
     pub fn canBePlainer(self: *const SelectRows) bool {
-        return self.plan.order != null or self.used_index or self.source.uses_index or self.source.uses_order;
+        return self.plainer() != .nothing;
+    }
+
+    /// What `startPlainly` or `reset` changes if no index is used any more.
+    pub fn plainer(self: *const SelectRows) scan.Plainer {
+        const own: scan.Plainer = if (self.plan.order != null or self.source.uses_order or self.gave_ordered) .order else if (self.used_index or self.source.uses_index) .way else .nothing;
+        return .max(own, self.source.plainerInside());
+    }
+
+    /// Sets `is_kept`. Call it before the first `next`.
+    pub fn setKept(self: *SelectRows, is_kept: bool) void {
+        self.is_kept = is_kept;
+        self.source.keeps_rows = self.plan.keepsRows() or is_kept;
+    }
+
+    /// Like `PlanRows.reset`.
+    pub fn reset(self: *SelectRows, avoided: scan.Scan.Avoided) void {
+        const is_plain = avoided == .indexes;
+        self.release(if (is_plain) .indexes else self.source.avoided);
+        self.state = .start;
+        self.given_count = 0;
+        if (is_plain) if (self.plan.order) |order| self.useWrittenPlan(order);
     }
 
     /// Goes back to the start, and from then on uses no index and the written order of the tables. Call it only if what this gave is not kept any more, and no other `SELECT` holds anything.
@@ -1045,6 +1210,8 @@ pub const SelectRows = struct {
     pub fn next(self: *SelectRows) Error!?[]const record.Value {
         const budget = self.memory.budget;
         budget.is_full = false;
+        // What was read until now belongs to the `SELECT` around this one.
+        if (self.is_inner and self.state == .start) self.first_max = budget.max;
         const found = self.findRow() catch |err| self.findAgain(budget.explain(err)) catch |last_err| {
             const reason = budget.explain(last_err);
             self.state = .{ .failed = reason };
@@ -1106,9 +1273,14 @@ pub const SelectRows = struct {
     /// So without this, an index could be the only reason to refuse a statement. The rows are the same both times, and so is their order.
     fn findWithoutIndex(self: *SelectRows, reason: Error) Error!?[]const record.Value {
         switch (reason) {
-            error.TooBig, error.CacheFull => if (!self.source.uses_index) return reason,
+            error.TooBig, error.CacheFull => {},
             else => return reason,
         }
+        if (self.is_inner) return reason;
+        const inside = self.source.plainerInside();
+        if (!self.source.uses_index and inside == .nothing) return reason;
+        // It could not be told which rows were given already.
+        if (self.given_count > 0 and inside == .order) return reason;
         self.startAgain(.indexes);
         var to_repeat = self.given_count;
         while (to_repeat > 0) : (to_repeat -= 1) _ = (self.findRow() catch |err| return withoutOrder(err)) orelse return null;
@@ -1126,6 +1298,7 @@ pub const SelectRows = struct {
     fn release(self: *SelectRows, avoided: scan.Scan.Avoided) void {
         // `source` forgets this.
         self.used_index = self.used_index or self.source.uses_index or self.source.uses_order;
+        self.gave_ordered = self.gave_ordered or (self.source.uses_order and self.given_count > 0);
         if (self.sorter) |*sorter| sorter.deinit();
         if (self.seen) |*seen| seen.deinit();
         if (self.groups) |*groups| groups.deinit();
@@ -1134,7 +1307,8 @@ pub const SelectRows = struct {
         self.groups = null;
         self.source.restartWithout(avoided);
         self.memory.reset(.free_all);
-        std.debug.assert(self.memory.budget.total == if (self.outside) |outside| outside.held else 0);
+        self.waiting = null;
+        if (!self.is_inner) std.debug.assert(self.memory.budget.total == if (self.outside) |outside| outside.held else 0);
     }
 
     fn findRow(self: *SelectRows) FindError!?[]const record.Value {
@@ -1162,6 +1336,7 @@ pub const SelectRows = struct {
     }
 
     fn takeRow(self: *SelectRows) FindError!?[]const record.Value {
+        self.waiting = null;
         if (self.sorter) |*sorter| return sorter.next();
         while (try self.nextValues()) |values| {
             // A row that is there twice counts only once for the `OFFSET`.
@@ -1171,9 +1346,26 @@ pub const SelectRows = struct {
                 continue;
             }
             // Without a `DISTINCT`, only now, so that a long value is not read for a row that is left out.
-            return distinct_columns orelse try self.computeColumns(values);
+            if (distinct_columns) |columns| return columns;
+            // sqlite3 computes everything about a group at once.
+            if (!self.is_lazy or self.groups != null) return try self.computeColumns(values);
+            self.waiting = values;
+            self.has_read_columns = false;
+            return &.{};
         }
         return null;
+    }
+
+    /// Computes a column of the current row. Returns null if `next` returned its value already.
+    pub fn waitingValue(self: *SelectRows, column: usize) Error!?record.Value {
+        const values = self.waiting orelse return null;
+        if (self.plan.needs_of_each) |each| {
+            try self.source.read(&self.memory, &each[column], values);
+        } else if (!self.has_read_columns) {
+            try self.source.read(&self.memory, &self.plan.column_needs, values);
+            self.has_read_columns = true;
+        }
+        return try evaluate.evaluate(&self.memory, &self.plan.columns[column], values);
     }
 
     /// Moves to the next row of the tables for which the `WHERE` is true, or to the next group for which the `HAVING` is, and
