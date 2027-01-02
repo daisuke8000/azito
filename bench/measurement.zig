@@ -22,9 +22,24 @@ pub const LibrarySource = enum {
     given,
 };
 
+/// The tables of the file to measure. The SQL benchmark has both, and the read benchmark only `t`.
+pub const tables = struct {
+    /// It has one column for each kind of value. It has no index, because that could change how the statements on it are answered.
+    pub const t = "t(id INTEGER PRIMARY KEY, n INTEGER, r REAL, s TEXT, b BLOB)";
+    /// `a`, `b`, and `c` each have every number from 1 to `conditions.indexed_row_count` once, in an order of their own.
+    pub const u = "u(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, s TEXT)";
+    /// The only index.
+    pub const u_index = "u(a)";
+};
+
+/// Which of `tables` a file has.
+pub const TableSet = enum { only_t, t_and_u };
+
 /// The conditions that are the same everywhere in the benchmark.
 pub const conditions = struct {
     pub const row_count = 1_000_000;
+    /// The rows of the table with an index. Fewer, so that the slowest join does not take most of the time.
+    pub const indexed_row_count = 100_000;
     /// Enough repeats that p99 is not simply the slowest one.
     pub const scan_count = 100;
     pub const lookup_count = 100_000;

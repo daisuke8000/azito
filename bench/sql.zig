@@ -21,16 +21,18 @@ const Result = measurement.Result;
 pub fn run(gpa: Allocator, io: Io, source: measurement.LibrarySource, library: []const u8, child: []const u8) !void {
     // The child processes are linked in the same way and run in the same environment, so they load the same library.
     try sqlite.checkLibrary(io, library);
-    const file: harness.TestFile = try .create(gpa, io);
+    const file: harness.TestFile = try .create(gpa, io, .t_and_u);
     defer file.delete(gpa, io);
-
-    const results = try queries.measureAll(ChildRunner{ .program = child, .gpa = gpa, .io = io, .file = file });
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    const environment = try file.environment(arena.allocator(), io, source);
+    try queries.checkRange(environment.file_bytes);
+    const results = try queries.measureAll(ChildRunner{ .program = child, .gpa = gpa, .io = io, .file = file });
+
     var text: Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
-    try report.writeSql(&text.writer, try file.environment(arena.allocator(), io, source), results);
+    try report.writeSql(&text.writer, environment, results);
     try harness.writeResults(gpa, io, .sql, text.written());
 }
 
@@ -77,7 +79,7 @@ pub fn runMeasurement(io: Io, args: []const [:0]const u8, out: *Io.Writer) !void
     }
 }
 
-/// Runs `query` once, or for a lookup once with each rowid. `Runner` is the one from `azito.zig` or `sqlite.zig`.
+/// Runs `query` once, or for a lookup once with each key. `Runner` is the one from `azito.zig` or `sqlite.zig`.
 fn answerOnce(comptime Runner: type, io: Io, query: Query, path: [:0]const u8) !Answer {
     const gpa = std.heap.page_allocator;
     var runner: Runner = undefined;
@@ -85,12 +87,12 @@ fn answerOnce(comptime Runner: type, io: Io, query: Query, path: [:0]const u8) !
     try runner.checkSettings();
     var digest: Digest = .{};
     var rows: u64 = 0;
-    if (query == .lookup) {
-        const rowids = try gpa.alloc(i64, query.repeatCount());
-        defer gpa.free(rowids);
-        harness.fillRowids(rowids);
-        for (rowids) |rowid| {
-            try runner.bind(rowid);
+    if (query.highestKey()) |highest| {
+        const keys = try gpa.alloc(i64, query.repeatCount());
+        defer gpa.free(keys);
+        harness.fillKeys(keys, highest);
+        for (keys) |key| {
+            try runner.bind(key);
             rows += try runner.run(&digest);
         }
     } else rows = try runner.run(&digest);
@@ -105,20 +107,20 @@ fn measure(comptime Runner: type, io: Io, query: Query, path: [:0]const u8) !Res
     const times = try gpa.alloc(u64, query.repeatCount());
     defer gpa.free(times);
     @memset(times, 1);
-    const rowids = try gpa.alloc(i64, if (query == .lookup) times.len else 0);
-    defer gpa.free(rowids);
-    harness.fillRowids(rowids);
+    const keys = try gpa.alloc(i64, if (query.highestKey() != null) times.len else 0);
+    defer gpa.free(keys);
+    if (query.highestKey()) |highest| harness.fillKeys(keys, highest);
 
     var digest: Digest = .{};
     const start_bytes = try harness.resetPeakMemory(io);
     var runner: Runner = undefined;
     try runner.open(io, path, query.sql());
     try runner.checkSettings();
-    if (query == .lookup) {
+    if (query.highestKey() != null) {
         // The end of one repeat is the start of the next, so that the clock is read less often.
         var start = harness.now(io);
-        for (times, rowids) |*time, rowid| {
-            try runner.bind(rowid);
+        for (times, keys) |*time, key| {
+            try runner.bind(key);
             _ = try runner.run(&digest);
             const end = harness.now(io);
             time.* = end - start;

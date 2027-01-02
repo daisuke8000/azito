@@ -4,6 +4,7 @@ const std = @import("std");
 const measurement = @import("measurement.zig");
 const conditions = measurement.conditions;
 const Digest = measurement.Digest;
+const tables = measurement.tables;
 
 /// Only what is used, copied here so that this builds on machines without `sqlite3.h`. SQLite promises never to change any of it.
 const c = struct {
@@ -151,17 +152,14 @@ fn columnBytes(statement: *c.Statement, index: c_int, pointer: ?[*]const u8) []c
     return bytes[0..@intCast(c.sqlite3_column_bytes(statement, index))];
 }
 
-/// The table to make. It has one column for each kind of value.
-const create_table = "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, r REAL, s TEXT, b BLOB)";
-
 /// Makes the file to measure. Its contents are always the same.
-pub fn createFile(path: [:0]const u8) !void {
+pub fn createFile(gpa: std.mem.Allocator, path: [:0]const u8, set: measurement.TableSet) !void {
     const connection: Connection = try .open(path, c.open_readwrite | c.open_create | c.open_nomutex);
     errdefer _ = c.sqlite3_close(connection.db); // Report the original error.
     try connection.execute(std.fmt.comptimePrint("PRAGMA page_size = {d}", .{conditions.page_size}));
     // A half-made file is never used, so do not wait for writes to reach the disk.
     try connection.execute("PRAGMA synchronous = OFF");
-    try connection.execute("BEGIN; " ++ create_table);
+    try connection.execute("BEGIN; CREATE TABLE " ++ tables.t);
     {
         const insert = try connection.prepare("INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5)");
         defer _ = c.sqlite3_finalize(insert); // `step` has already reported any failure.
@@ -170,8 +168,7 @@ pub fn createFile(path: [:0]const u8) !void {
         var text_buffer: [40]u8 = undefined;
         var blob: [16]u8 = undefined;
         for (1..conditions.row_count + 1) |rowid| {
-            const text = text_buffer[0..random.intRangeAtMost(usize, 8, text_buffer.len)];
-            for (text) |*byte| byte.* = random.intRangeAtMost(u8, 'a', 'z');
+            const text = randomText(random, &text_buffer);
             random.bytes(&blob);
             try connection.check(c.sqlite3_bind_int64(insert, 1, @intCast(rowid)));
             try connection.check(c.sqlite3_bind_int64(insert, 2, random.int(i32)));
@@ -182,8 +179,46 @@ pub fn createFile(path: [:0]const u8) !void {
             try connection.check(c.sqlite3_reset(insert));
         }
     }
+    if (set == .t_and_u) try addIndexedTable(gpa, connection);
     try connection.execute("COMMIT");
     try connection.close();
+}
+
+/// Adds the table `u` and its index.
+fn addIndexedTable(gpa: std.mem.Allocator, connection: Connection) !void {
+    var prng: std.Random.DefaultPrng = .init(2);
+    const random = prng.random();
+    var columns: [3][]i64 = undefined;
+    const numbers = try gpa.alloc(i64, columns.len * conditions.indexed_row_count);
+    defer gpa.free(numbers);
+    for (&columns, 0..) |*column, i| {
+        column.* = numbers[i * conditions.indexed_row_count ..][0..conditions.indexed_row_count];
+        for (column.*, 1..) |*number, n| number.* = @intCast(n);
+        random.shuffle(i64, column.*);
+    }
+
+    try connection.execute("CREATE TABLE " ++ tables.u);
+    {
+        const insert = try connection.prepare("INSERT INTO u VALUES (?1, ?2, ?3, ?4, ?5)");
+        defer _ = c.sqlite3_finalize(insert); // `step` has already reported any failure.
+        var text_buffer: [40]u8 = undefined;
+        for (0..conditions.indexed_row_count) |i| {
+            const text = randomText(random, &text_buffer);
+            try connection.check(c.sqlite3_bind_int64(insert, 1, @intCast(i + 1)));
+            for (columns, 2..) |column, index| try connection.check(c.sqlite3_bind_int64(insert, @intCast(index), column[i]));
+            try connection.check(c.sqlite3_bind_text(insert, 5, text.ptr, @intCast(text.len), null));
+            if (try connection.step(insert)) return error.Sqlite;
+            try connection.check(c.sqlite3_reset(insert));
+        }
+    }
+    try connection.execute("CREATE INDEX u_a ON " ++ tables.u_index);
+}
+
+/// Fills the start of `buffer` with 8 or more letters.
+fn randomText(random: std.Random, buffer: []u8) []const u8 {
+    const text = buffer[0..random.intRangeAtMost(usize, 8, buffer.len)];
+    for (text) |*byte| byte.* = random.intRangeAtMost(u8, 'a', 'z');
+    return text;
 }
 
 /// Every setting stays at the SQLite default. Statements that change settings would add to the time of opening.

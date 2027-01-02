@@ -9,7 +9,6 @@ const machine = @import("machine.zig");
 const measurement = @import("measurement.zig");
 const report = @import("report.zig");
 const sqlite = @import("sqlite.zig");
-const conditions = measurement.conditions;
 
 /// `zig build` runs this in the root of the repository.
 const results_path = "bench/RESULTS.md";
@@ -26,7 +25,7 @@ pub const TestFile = struct {
     const folder_len = prefix.len + 2 * random_len;
 
     /// Makes the file with SQLite. Call `delete` when done with it.
-    pub fn create(gpa: Allocator, io: Io) !TestFile {
+    pub fn create(gpa: Allocator, io: Io, tables: measurement.TableSet) !TestFile {
         var random: [random_len]u8 = undefined;
         io.random(&random);
         const folder = prefix.* ++ std.fmt.bytesToHex(random, .lower);
@@ -38,8 +37,8 @@ pub const TestFile = struct {
         const self: TestFile = .{ .parent = parent, .folder = folder, .path = path };
         errdefer self.deleteFolder(io);
 
-        std.log.info("making a file with {d} rows", .{conditions.row_count});
-        try sqlite.createFile(path);
+        std.log.info("making a file", .{});
+        try sqlite.createFile(gpa, path, tables);
         // Keep leftover writes from running during the measurements.
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
         defer file.close(io);
@@ -134,10 +133,10 @@ pub fn writeResults(gpa: Allocator, io: Io, part: report.Part, text: []const u8)
     std.log.info("wrote {s}", .{results_path});
 }
 
-/// Random rowids of the test file. They are the same on every call.
-pub fn fillRowids(rowids: []i64) void {
+/// Random numbers from 1 to `highest`, to look up in the test file. They are the same on every call.
+pub fn fillKeys(keys: []i64, highest: i64) void {
     var prng: std.Random.DefaultPrng = .init(1);
-    for (rowids) |*rowid| rowid.* = prng.random().intRangeAtMost(i64, 1, conditions.row_count);
+    for (keys) |*key| key.* = prng.random().intRangeAtMost(i64, 1, highest);
 }
 
 /// The nanoseconds of a clock that only goes forward.
